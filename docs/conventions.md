@@ -1,5 +1,7 @@
 # 项目约定
 
+> 本文件只收已确定约定；`TECH.md` 是计划书，未定项留在 `TECH.md` / `plan/`，确定后再迁进来。
+>
 > link-video 的项目约定：技术栈、目录、命令、编码规则与测试分层。
 > 治理流程（开工确认 / 体检 / ADR / 债务 / 交付）见 [governance.md](governance.md)。
 > 产品行为见 `PRD.md`，技术设计与分层见 `TECH.md`。
@@ -27,8 +29,9 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 
 | Path                | Owns                                                                                                                                                                                  |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/`              | React 前端源码（TSX 组件、页面、样式）；Vite 入口 `index.html`，静态资源在 `public/`                                                                                                 |
-| `src-tauri/src/`    | Rust 后端：`main.rs` 为入口，`lib.rs` 注册 Tauri 命令与插件；命令通过 `invoke` 从前端调用                                                                                              |
+| `src/`              | React 前端源码（TSX 组件、页面、样式），不含 `src/api/`；Vite 入口 `index.html`，静态资源在 `public/`                                                                                 |
+| `src/api/`          | TS 契约层：命令与事件的 TypeScript 类型、`invoke` / `listen` 的唯一封装                                                                                                                |
+| `src-tauri/src/`    | Rust 后端：`main.rs` 为入口，`lib.rs` 注册命令与插件；下分 `domain/`、`app/`、`adapters/`、`commands/`；不拆 `crates/link-core`，等真有第二个消费者再拆 |
 | `src-tauri/capabilities/` | 权限清单 `default.json`，定义窗口可用的 Tauri 权限（core、opener 等）                                                                                                         |
 | `src-tauri/tauri.conf.json` | Tauri 配置：productName、identifier、窗口、前端构建命令与 `frontendDist`（`../dist`）、打包图标                                                                             |
 | `src-tauri/Cargo.toml` | Rust 依赖（tauri、tauri-plugin-opener、serde 等）与 release profile                                                                                                                |
@@ -42,8 +45,13 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 
 ## 具体约定
 
+- **分层。** React 视图（`src/`）→ TS 契约（`src/api/`）→ Tauri 适配层（`src-tauri/src/lib.rs` 及 `commands/`）→ Rust 应用服务/领域（`app/`、`domain/`）→ 端口/适配器（`adapters/`）。依赖只能朝这个方向走。端口只给 HTTP 和时钟抽 trait，fs / log 用具体模块，不一次抽六个。
+- **依赖红线。** React 不读盘、不发请求、不存任务表；`invoke` / `listen` 只允许出现在 `src/api/`，用 grep 或 ESLint 规则钉住；Rust 领域不依赖 Tauri / HTTP / fs；Tauri 命令只做参数转换、调用服务、错误映射；适配器实现端口，不反向依赖应用层。命令层不阻塞 UI 线程：`import`、`plan`、`publish`、`recover` 等超过几十毫秒的命令统一 `spawn_blocking` 或后台队列后立即返回。脚手架 `App.tsx` 的直接 `invoke` 在首个能力落地时删除。
+- **单真值。** 任务状态只在 Rust `AppState` + `logs/`；React 只放一个投影 store，不存第二份任务表。GUI 读快照只走 Tauri 命令 `get_state`；本机 HTTP `/state` 只给脚本，两者调同一个 service，React 不直接 `fetch`。事件只当失效通知，收到后合并到投影；断线、异常、窗口重新聚焦时重拉 `get_state`。发布可乐观清空待发，但任务中心必须用后端返回的 id 和状态，不能本地先标“已发布”。
+- **契约。** 命令参数/返回、事件 payload、错误码在 `src/api/` 有唯一 TypeScript 类型，组件里不出现字符串错误；Rust 侧 serde 类型与之对应。命令名 `snake_case`（`get_state`、`create_tasks`）；事件名 `domain:event`（`task:updated`、`publish:progress`）；DTO 全部 `#[serde(rename_all = "camelCase")]`；字段只增不改名，未知字段忽略；错误统一 `AppError { code, message, details? }`，TS 侧一份联合类型。
+- **构建。** Vite SPA；`npm run tauri dev` 起完整窗口；`npm run build` 含 `tsc`；`cd src-tauri && cargo check`；不引入 Next / SSR。
 - **Environment.** 密钥只放被忽略的 `.env`（如 `LINKFOX_API_KEY`），绝不提交；前端包里不带任何密钥。
-- **Tauri 命令。** Rust 侧新增命令写在 `src-tauri/src/lib.rs`，用 `#[tauri::command]` 标注并加入 `generate_handler!`，前端通过 `@tauri-apps/api` 的 `invoke` 调用；命令参数与返回值用 serde 可序列化类型。
+- **Tauri 命令。** Rust 侧新增命令写在 `src-tauri/src/commands/`（在 `lib.rs` 的 `generate_handler!` 注册），用 `#[tauri::command]` 标注；前端只能经 `src/api/` 的封装调用，不在组件里直接 `invoke`；命令参数与返回值用 serde 可序列化类型，长命令按依赖红线走 `spawn_blocking` 或后台队列。
 - **权限。** 新增插件能力时在 `src-tauri/capabilities/default.json` 里加对应 permission，只授予窗口实际需要的最小权限。
 - **前端。** React 组件用 `.tsx` 放 `src/`，样式与组件同目录；严禁 `.jsx`/`.js` 写组件。`npm run build` 内含 `tsc` 类型检查（strict），类型不过则构建失败；用 `npm run dev` 起纯前端调试，用 `npm run tauri dev` 起完整桌面窗口。
 - **配置。** 窗口、identifier、前端构建命令改 `src-tauri/tauri.conf.json`；改 identifier 会影响系统应用标识，需谨慎。
@@ -53,6 +61,8 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 ## 测试
 
 只有当测试的期望值来自独立于代码的来源（需求、验收标准、成文契约或领域规则，并在实现之前写下），这个测试才值得维护。从实现反推出来的测试只是复述代码，什么也抓不到。
+
+测试边界：Rust 纯逻辑写单测；React 只测组件行为和纯函数；跨层调用不在前端 mock 里断言，必须走真实 Tauri 窗口。
 
 - Cover a change with the broadest test that reaches it. 纯逻辑（命名、价格、状态机、解析）在 Rust 侧写成单元测试（与源码同文件 `#[cfg(test)]` 或 `tests/`）；跨前端与 Rust 的调用做端到端验证。
 - Test behavior at the boundary that owns it: the exported Tauri command, the Rust module, the React component. A test that breaks under a behavior-preserving refactor is pinned to the implementation; move it to that boundary.
