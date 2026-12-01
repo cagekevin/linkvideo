@@ -1057,7 +1057,7 @@ if (hasCoverage) {
   console.log(
     "   ⚠️ 覆盖率**不可用**：没找到 `coverage/lcov.info` ⇒ CRAP 退化为 CC²+CC，下表**只反映复杂度**。",
   );
-  console.log("   ↳ 生成覆盖率：`vp test --coverage`（脚手架已配好 lcov reporter）。");
+  console.log("   ↳ 本项目暂无 lcov 覆盖率报告；接入 Vitest 并开启 coverage 后放到 `coverage/lcov.info`。");
 }
 
 console.log("");

@@ -38,7 +38,7 @@
 |---|---|---|
 | 外壳 | Tauri 2 | 单文件二进制，用户不用装 Node |
 | 后端 | Rust | 队列长期跑，无 GC 停顿 |
-| 前端 | 原生 JS，无框架无构建 | 改一行就跑 |
+| 前端 | React + Vite + TypeScript/TSX（Tauri 官方 react-ts 脚手架） | 标准脚手架，组件化、类型安全；`npm run build` 含 `tsc` 检查 |
 | HTTP | `reqwest` blocking | 并发 ≤ 10，全程等 API，tokio 用不上 |
 | 本机接口 | `tiny_http` | 只服务本机，不需要 hyper |
 
@@ -50,7 +50,7 @@
 
 ### 1.2 前端是编译期嵌入的
 
-`frontendDist: "../ui"`，运行时**不读磁盘上的 `ui/`**。改过 `ui/` 必须重新编译。
+`frontendDist: "../dist"`，前端由 Vite 构建进 `dist/`，Tauri 打包时嵌入。改过前端源码必须重新 `npm run build`（或 `npm run tauri dev` 热更新）。
 
 ### 1.3 分层
 
