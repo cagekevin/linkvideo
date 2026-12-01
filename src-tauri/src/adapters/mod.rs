@@ -1,0 +1,10 @@
+//! 端口与具体适配器。P0 落时钟、fs、锁、root、日志。
+
+pub mod clock;
+pub mod fs;
+pub mod lock;
+pub mod log;
+pub mod root;
+
+#[cfg(test)]
+pub(crate) mod test_support;

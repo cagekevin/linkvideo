@@ -14,14 +14,14 @@
 
 | 原语            | 是什么                                       | 唯一入口                                             | 禁止                                                   | 违反时怎么看见                                             |
 | --------------- | -------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
-| 任务写入        | 把一条记录落到 `logs/<id>.json`              | `write()`                                            | 其他代码写日志文件；写到一半                                | 出现第二个写者，或 `logs/` 里读到半截 JSON                 |
-| 快照            | 给界面与脚本的只读全量视图                   | `view()`                                             | `get_state` / `/state` 手拼 JSON；两边各自过滤          | 两个出口字段或过滤不同；`view()` 之外出现 JSON 序列化      |
-| 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `write()` 前校验                  | 直接给 `status` 赋值                                    | `grep '.status ='` 有命中；日志里出现非法迁移或回退         |
-| 定价            | 一次发布或一条任务花多少点                   | `price()`                                            | UI 和命令层算价                                         | `price()` 之外出现价格计算；报价与 `spent` 不一致          |
-| 出网            | 一切上游 HTTP 请求                           | `http` 模块                                          | 其他代码建 client、直接 `reqwest`                       | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 有命中   |
-| 事件            | 状态变更通知                                 | `EVENTS.emit`                                        | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
-| 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` 的 `generate_handler!` + `src/api/`         | 组件 `invoke` / `listen`；别处注册命令                  | 出现第二个 `invoke`；命令未注册或前端调用不存在的命令      |
-| 配置            | 应用配置与默认值的读写                       | `config` 模块                                        | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `config` 之外被打开；两套默认值或两个写入口 |
+| 任务写入        | 把一条记录落到 `logs/<id>.json`              | `AppState::write` / `write_many` / `delete`          | 其他代码写日志文件；写到一半                                | 出现第二个写者，或 `logs/` 里读到半截 JSON                 |
+| 快照            | 进程内只读全量视图                           | `Snapshot` 的 `load` / `upsert` / `merge` / `remove` / `replace_all`；`AppState::load_all` 从 `logs/` 重读 | 绕过 `Snapshot` 直接改内存；另建第二份任务表            | 出现第二个 `Arc<Vec<TaskRecord>>`，或直接改内部 `RwLock`    |
+| 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `AppState::write` 落盘前校验      | 直接给 `status` 赋值                                    | `AppState::write` 之外出现状态赋值；日志里出现非法迁移或回退 |
+| 定价            | 一次发布或一条任务花多少点                   | P1 起：`price()`                                     | UI 和命令层算价                                         | `price()` 之外出现价格计算；报价与 `spent` 不一致          |
+| 出网            | 一切上游 HTTP 请求                           | P1 起：`http` 模块                                   | 其他代码建 client、直接 `reqwest`                       | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 有命中   |
+| 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
+| 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（当前空骨架，未注册命令）     | 组件直接 `invoke` / `listen`；别处注册命令              | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
+| 配置            | 应用配置与默认值的读写                       | `ConfigStore`（`load` / `get` / `save` / `reload`）  | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `ConfigStore` 之外被打开；两套默认值或两个写入口 |
 
 本机 HTTP `/tasks` 是第 9 个入口：默认关闭，或要求 token；不能只靠约定挡网页 POST。
 
@@ -29,21 +29,24 @@
 
 根只放**长期存在**的东西，其余一律有归属。
 
-| 放什么   | 例                                                                                                       |
-| -------- | -------------------------------------------------------------------------------------------------------- |
-| 配置与锁 | `package.json`、`pnpm-workspace.yaml`、`vite.config.ts`、`tsconfig.json`、`knip.json`、`vibestart.jsonc` |
-| 入口文档 | `README.md`、`AGENTS.md`                                                                                 |
-| 目录     | `apps/`、`packages/`、`scripts/`、`docs/`、`daily/`                                                      |
-| 部署     | `Dockerfile`、`docker-compose.yml`、`.dockerignore`                                                      |
+| 放什么     | 例                                                                     |
+| ---------- | ---------------------------------------------------------------------- |
+| 前端       | `src/`、`public/`、`index.html`、`vite.config.ts`、`tsconfig.json`、`tsconfig.node.json` |
+| 后端       | `src-tauri/`                                                           |
+| 文档       | `docs/`、`daily/`、`README.md`、`AGENTS.md`                            |
+| 脚本       | `scripts/`、`setup.sh`                                                 |
+| 依赖与锁   | `package.json`、`package-lock.json`                                    |
 
 **不放**：临时文件、构建产物、本地数据、一次性脚本、随手写的 `test-*.ts`。
 
 | 东西                 | 去哪                                            | 已被忽略 |
 | -------------------- | ----------------------------------------------- | -------- |
+| 依赖                 | `node_modules/`                                 | 是       |
+| 构建与测试产物       | `dist/`、`coverage/`、`release/`、`test-results/`、`playwright-report/`、`*.tsbuildinfo` | 是       |
 | 临时文件、导出、抓包 | `.tmp/`                                         | 是       |
-| 构建产物             | `dist/`、`coverage/`、`.vite/`、`*.tsbuildinfo` | 是       |
 | 本地数据库           | `*.db`、`*.sqlite`、`*.sqlite3`                 | 是       |
 | 日志、备份           | `*.log`、`*.bak`                                | 是       |
+| 环境、编辑器与缓存   | `.env`、`.env.*`、`.DS_Store`、`.idea`、`.vscode/`（`settings.json`、`extensions.json` 例外）、`.vitest/`、`.tanstack/`、`scripts/.probe`、`.metrics`、`*.local`、`__pycache__/`、`*.pyc` | 是       |
 | 一次性的验证脚本     | `scripts/`，用完删                              | 否       |
 
 `.tmp/` 里的东西随时可以删：要留下的是结论，不是文件。
@@ -52,7 +55,7 @@
 
 ## 分层
 
-目标分层与目录已定：`src-tauri/src/` 下分 `domain/`、`app/`、`adapters/`、`commands/`；不拆 `crates/link-core`，等真有第二个消费者再拆。当前仓库仍是脚手架（`greet`、`App.tsx` 直接 `invoke`），这些目录尚未建出；首个真实能力落地时按此建，并随同一次改动删净脚手架残留。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`AppState` 持有 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<()>`；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`run()` 在 `tauri::Builder` 之前调 `boot()`，并持有返回的 `Boot`（内含 `AppState` 与 `FileLock`）直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -84,25 +87,23 @@
 ## 依赖方向
 
 ```
-React 视图 ──▶ src/api/ ──▶ commands/ ──▶ app/ ──▶ domain/
-                                          │
-                                          ▼
-                                  端口（HTTP / 时钟）◀── adapters/
+domain ◀── app ──▶ adapters
 ```
+
+`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `lock` / `log` / `root`；HTTP 端口还没写，依赖到 P1 起再补。
 
 （允许谁 import 谁；反过来会坏在哪。只写会被违反的那几条。）
 
 | 允许                                        | 反过来 / 越级会坏在哪                                              |
 | ------------------------------------------- | ------------------------------------------------------------------ |
-| `src/` → `src/api/`                         | 组件直接引 `@tauri-apps/api`：命令名与 payload 散落，契约失去唯一入口 |
-| `src/api/` → `@tauri-apps/api`              | `src/api/` 引组件：契约层被视图污染，无法单独复用与测试            |
-| 命令 → 应用服务                             | 命令调领域/适配器：绕过服务编排与校验，入口各写一套                |
-| 命令层长任务 → `spawn_blocking` / 后台队列  | 命令层同步跑 `import` / `plan` / `publish` / `recover`：阻塞 UI 线程 |
-| 应用服务 → 领域、应用服务 → 端口            | 服务直接依赖具体适配器：换 HTTP/时钟实现要改业务代码               |
-| 适配器 → 端口                               | 适配器引服务/领域：外界依赖反向决定业务，测试无法替换              |
-| 领域 → 值类型与标准库                       | 领域引 Tauri/HTTP/fs：纯逻辑带上运行时依赖，无法单测、无法换壳     |
+| `app/` → `domain/`                          | 领域引应用层：纯规则带上运行时依赖，无法单测                        |
+| `app/` → `adapters`（`clock` / `fs` / `lock` / `log` / `root`） | 适配器反向引 `app/` / `domain/`：外界依赖反向决定业务，测试无法替换 |
+| `domain/` → 标准库与领域值类型               | 领域引 Tauri / HTTP / fs：纯逻辑带上运行时依赖，无法单测、无法换壳  |
+| `commands/` → `app/`（P4 起，当前为空骨架）  | 命令调领域或适配器：绕过服务编排与校验，入口各写一套                |
 
 ## 跨模块不变量
+
+> **目标态 · P1 起**
 
 必须全仓一直成立、且类型与测试表达不了的约束。每条一句话，并写清**违反时怎么发现**。
 
@@ -116,6 +117,8 @@ React 视图 ──▶ src/api/ ──▶ commands/ ──▶ app/ ──▶ dom
 - 适配器不反向依赖应用层。违反时：`adapters/` 出现 `use crate::app` 或 `use crate::domain`。
 
 ## 数据流
+
+> **目标态 · P1 起**
 
 主路径：从哪进 → 在哪变形 → 落到哪 → 谁读回。每一步写「谁写、谁读、失败停在哪」。
 

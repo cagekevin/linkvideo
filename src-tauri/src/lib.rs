@@ -1,14 +1,21 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+//! Tauri 入口：先 `boot()` 再建窗口；本段不注册业务命令。
+pub mod adapters;
+pub mod app;
+pub mod commands;
+pub mod domain;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _boot = match app::startup::boot() {
+        Ok(boot) => boot,
+        Err(failure) => {
+            eprintln!("{}", failure.report());
+            std::process::exit(failure.exit_code);
+        }
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

@@ -199,16 +199,32 @@ fn create_exclusive(path: &Path) -> io::Result<File> {
 ```rust
 #[cfg(windows)]
 fn long_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if s.len() > 240 && !s.starts_with(r"\\?\") {
-        PathBuf::from(format!(r"\\?\{}", p.display()))
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    if !p.is_absolute() {
+        return p.to_path_buf();
+    }
+
+    let wide: Vec<u16> = p.as_os_str().encode_wide().collect();
+    let long_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if wide.len() <= 240 || wide.starts_with(&long_prefix) {
+        return p.to_path_buf();
+    }
+
+    if wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        let mut prefixed = OsString::from(r"\\?\UNC\");
+        prefixed.push(OsString::from_wide(&wide[2..]));
+        PathBuf::from(prefixed)
     } else {
-        p.to_path_buf()
+        let mut prefixed = OsString::from(r"\\?\");
+        prefixed.push(p.as_os_str());
+        PathBuf::from(prefixed)
     }
 }
 ```
 
-**不截短路径**：截短会让两个不同任务算出同一个文件名，后一个覆盖前一个。`\\?\` 把上限提到 32767。
+**示例用 `OsString` 前缀，保留非 UTF-8，并补 UNC：** `\\server\share` 转 `\\?\UNC\server\share`；非绝对路径原样返回，不拼 `\\?\`。**不截短路径**：截短会让两个不同任务算出同一个文件名，后一个覆盖前一个。`\\?\` 把上限提到 32767。
 
 **`long_path()` 必须在所有落盘点调用**，否则定义了也不用：
 
@@ -267,7 +283,7 @@ pub state_since_wall: u64,            // 落盘
 | 重启后显示 | `wall_ms() - state_since_wall` |
 | 排序比较 | `state_since_wall` |
 
-启动时补基准：`state_since_mono = Some(clock.mono_ms() - (wall_now - state_since_wall))`。
+P0 读回后不补基准：`state_since_mono = None`，重启后的「已持续」只用 `state_since_wall`（墙钟）。补基准留给 P3 的恢复流程，且不落盘。
 
 #### 时钟回拨
 
@@ -386,6 +402,8 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
 
 **`can_*` 是布尔，不是 `"播放、打开文件夹"` 这种字符串** —— 前端要 `disabled={!can_retry}`，加 i18n 不用拆中文。
 
+**`can_delete` 是单条能力。** 提交中 / 生成中 / 超时都可单条删除（与 PRD §10 一致）；PRD §12 的「批量删除跳过这三类」是 P5 的批量动作规则，不是 `can_delete` 为 false。
+
 `match` 穷尽 —— 加状态编译器直接报错。
 
 ### 2.5 槽位：从状态派生，无信号量
@@ -450,7 +468,7 @@ pub struct TaskRecord {
     pub gone_count: u32,             // 连续「上游明确说不存在」的次数
     pub ready_at: u64,
 
-    pub snapshot: TaskSnapshot,
+    pub snapshot: Option<TaskSnapshot>,  // draft 为 None；入队时 Some
 
     pub created_at: u64,
     pub submitted_at: Option<u64>,
@@ -502,9 +520,16 @@ pub enum AttemptStatus { Submitting, Accepted, Failed }
 | `failed` | 无 |
 | `expired` | `task_id.is_some()` |
 
+`snapshot` 是额外不变量：`draft` 必须 `None`，其余状态必须 `Some`。
+
 ```rust
-fn check_invariants(r: &TaskRecord) -> Result<(), Problem> {
-    let err = |m: &str| Err(Problem::internal(m));
+fn check_invariants(r: &TaskRecord, now: u64) -> Result<(), Problem> {
+    let err = |m: &str| Err(Problem::internal_at(now, m));
+    if r.status == Draft {
+        if r.snapshot.is_some() { return err("draft 不该有 snapshot"); }
+    } else if r.snapshot.is_none() {
+        return err("非 draft 必须有 snapshot");
+    }
     match r.status {
         Draft => {
             if r.task_id.is_some() { return err("draft 不该有 task_id"); }
@@ -518,11 +543,16 @@ fn check_invariants(r: &TaskRecord) -> Result<(), Problem> {
         Submitting => {
             if r.task_id.is_some() { return err("submitting 不该有 task_id"); }
         }
-        Running | Timeout | Unresolved | DownloadFailed => {
+        Running | Unresolved | DownloadFailed => {
             if r.task_id.is_none() { return err("该状态必须有 task_id"); }
         }
-        // Expired 不要求 task_id：可能是「上游说不存在」（有），
-        // 也可能是「用户删了运行中的任务」（有），理论上都有，但不强制
+        Timeout => {
+            if r.task_id.is_none() { return err("timeout 必须有 task_id"); }
+            if r.timeout_count < 1 { return err("timeout 的 timeout_count 必须 >= 1"); }
+        }
+        Expired => {
+            if r.task_id.is_none() { return err("expired 必须有 task_id"); }
+        }
         Done => {
             if r.files.is_empty() && !r.lost { return err("done 必须有产物"); }
         }
@@ -574,12 +604,26 @@ pub struct Config {
     pub confirm_preset_overwrite: bool,
     pub confirm_delete_running: bool,
     pub notify_on_finish: bool,
-    pub sound_on_finish: bool,
+    pub sound_on_finish: SoundOnFinish,
 
     pub last_notified_batch: Option<String>,   // 通知去重
 }
 
 pub enum NameFormat { SummaryId, IdOnly, Custom }
+
+pub enum SoundOnFinish {
+    Off,                       // 关
+    SystemDefault,             // 系统默认
+    Custom { path: String },   // 自定义文件
+}
+
+/// P0 的唯一配置持有者：`load` / `get` / `save` / `reload`。
+pub struct ConfigStore {
+    path: PathBuf,
+    inner: RwLock<Arc<Config>>,
+}
+
+// inner 的 read/write 中毒用 unwrap_or_else(|e| e.into_inner())，不能永久拒绝配置读写。
 
 /// 新建一条时编辑区的初始值，取值与 PRD §16「默认参数」一致。
 pub struct Defaults {
@@ -606,6 +650,8 @@ impl TaskSnapshot {
 }
 ```
 
+**P0 的 `Config` / `Defaults` 反序列化同时用 `#[serde(default)]` + `#[serde(deny_unknown_fields)]`：** 缺字段走默认，拼错键（如 `concurreny`）报错，不静默落回默认。
+
 **两类参数的边界：**
 
 | 类别 | 参数 | 生效方式 |
@@ -622,12 +668,12 @@ impl TaskSnapshot {
 ```rust
 pub struct Spec {
     pub source: Source,
-    pub kind: Kind,
+    pub kind: MediaKind,
     pub size_at_admit: Option<u64>,   // 入队时的大小，上传前比对
 }
 
 pub enum Source { Local(PathBuf), Url(String) }
-pub enum Kind { Image, Video, Audio }
+pub enum MediaKind { Image, Video, Audio }
 
 pub struct Wish {
     pub images: Vec<Spec>,
@@ -667,7 +713,7 @@ pub struct Plan {
 
 ```rust
 pub struct Problem {
-    pub kind: Kind,
+    pub kind: ProblemKind,
     pub message: String,            // 人话，直接显示
     pub detail: Option<String>,     // 上游原文 / HTTP 状态码 / 具体数字
     pub retryable: bool,
@@ -678,7 +724,7 @@ pub struct Problem {
     pub at: u64,                    // 毫秒
 }
 
-pub enum Kind {
+pub enum ProblemKind {
     Invalid, Missing, NotFound, TooLarge,               // 输入
     Network, Upstream5xx, Upstream4xx, Auth,            // 网络
     ContentReview, NoArtifact, Expired,                // 上游语义
@@ -706,6 +752,8 @@ Seedance 2.0 mini 不支持分辨率 4K
 **`subject` 解决「index 相对谁」** —— 之前一个 `usize` 在三个边界有三种含义。
 
 **`kind` 是落盘字段**，重启后还能「按类处理」：`retryable: true` 才显示重试按钮，`kind: ContentReview` 显示「改提示词」。
+
+**`Problem::internal_at(now, message)`** 是领域内部错误构造：`at = now`，不读全局钟、不填 0；调用方把 `Clock.wall_ms()` 传进来。
 
 **文案在构造时写死，不在界面层拼。** 校验错误的 `message` 由 `validate` 生成（它知道模型名和允许值），网络错误的由 `task` 生成（它知道状态码）。
 
@@ -833,7 +881,7 @@ pub struct Preset {
 
 pub struct PresetAsset {
     pub file: String,              // 相对 data/presets/ 的文件名
-    pub kind: Kind,                // Image | Video | Audio
+    pub kind: MediaKind,                // Image | Video | Audio
 }
 ```
 
@@ -1010,6 +1058,9 @@ pub fn resolve_output(root: &Path, dir: &str) -> PathBuf {
 
 pub fn load_one(root: &Path, id: &str) -> Result<TaskRecord, Problem>;
 pub fn load_all(root: &Path) -> Result<Vec<TaskRecord>, Problem>;
+```
+
+`load_all` 返回顺序固定 `(created_at ASC, seq ASC [None 在后], id ASC)`；不依赖目录枚举。`records::load_all` 反序列化时跳过坏文件并记日志；`AppState::load_all` 再跑 `check_invariants`，不变量失败的记录也跳过。`AppState::load_one` 读一条并跑不变量，失败返回 `Problem`；`load_one` 入口先 `is_valid_id`，不拼 `../`。
 pub fn load_config(root: &Path) -> Result<Config, Problem>;
 ```
 
@@ -1162,20 +1213,39 @@ pub fn to_export(record: &TaskRecord) -> serde_json::Value;
 ### 3.1 唯一写入口
 
 ```rust
-pub fn write(root: &Path, id: &str, change: Change) -> Result<TaskRecord, Problem> {
-    let _guard = WRITE_LOCK.lock();
+pub fn write(state: &AppState, id: &str, change: Change) -> Result<TaskRecord, Problem> {
+    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_valid_id(id) {
+        return Err(Problem::invalid("id 非法"));
+    }
 
     let record = match change {
         Change::Create(r) => {
-            if paths::task(root, id).exists() {
+            if r.status != TaskStatus::Draft {
+                return Err(Problem::invalid("Create 只接受 Draft"));
+            }
+            if r.id != id || !is_valid_id(id) {
+                return Err(Problem::internal("id 不一致或格式非法"));
+            }
+            if paths::task(&state.root, id).exists() {
                 return Err(Problem::internal("id 已存在"));
+            }
+            if let Some(seq) = r.seq {
+                if seq_taken(&state.root, None, seq) {
+                    return Err(Problem::internal("seq 已存在"));
+                }
             }
             r
         }
         Change::Patch(p) => {
-            let mut r = load_one(root, id)?;   // 文件不存在 ⇒ NotFound
+            let mut r = state.load_one(id)?;   // 文件不存在 ⇒ NotFound；已跑不变量
             let from = r.status;
-            apply(&mut r, p)?;
+            apply(&mut r, p, state.clock.as_ref())?;
+            if let Some(seq) = r.seq {
+                if seq_taken(&state.root, Some(id), seq) {
+                    return Err(Problem::internal("seq 已存在"));
+                }
+            }
             // 状态变了才查迁移合法性（其他字段的修改不受限）
             if r.status != from && !can_transition(from, r.status) {
                 return Err(Problem::internal(format!(
@@ -1184,29 +1254,40 @@ pub fn write(root: &Path, id: &str, change: Change) -> Result<TaskRecord, Proble
             }
             r
         }
-        Change::Delete => {
-            let r = load_one(root, id)?;
-            std::fs::remove_file(paths::task(root, id))
-                .map_err(Problem::storage)?;
-            SNAPSHOT.remove(id);
-            EVENTS.emit_deleted(id);
-            return Ok(r);
-        }
     };
 
-    check_invariants(&record)?;
-    save(root, &record, durable_for(&change))?;
-    SNAPSHOT.upsert(record.clone());
-    EVENTS.emit(&record);
+    check_invariants(&record, state.clock.wall_ms())?;
+    save(&state.root, &record, durable_for(&change))?;
+    state.snapshot.upsert(record.clone());
+    state.events.changed(&record);
     Ok(record)
 }
 
 pub enum Change {
     Create(TaskRecord),
     Patch(RecordPatch),
-    Delete,
+}
+
+impl AppState {
+    /// 删除不 load：坏 JSON 也能删；文件不存在 ⇒ NotFound；仍持 write_lock
+    pub fn delete(&self, id: &str) -> Result<(), Problem> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_valid_id(id) {
+            return Err(Problem::invalid("id 非法"));
+        }
+        let path = paths::task(&self.root, id);
+        if !path.exists() {
+            return Err(Problem::not_found("任务不存在"));
+        }
+        remove_file_durable(&path).map_err(Problem::storage)?;
+        self.snapshot.remove(id);
+        self.events.deleted(id);
+        Ok(())
+    }
 }
 ```
+
+`seq` 是 Draft 的全局唯一键：`Create` / `Patch` 设置 `seq` 时用 `seq_taken(root, except_id, seq)` 查 `logs/`；`Delete` 走 raw `load_one`（只读盘、不跑不变量），让坏记录也能删。
 
 **`Create` 不 load** —— 记录还不存在。之前写成先 `load` 再判断，`Create` 一定失败。
 
@@ -1257,7 +1338,8 @@ pub enum Clear { TaskId, Files, Seq, Error, Ratio, RelocatedFrom }
 #### `apply` 是唯一把 patch 落到字段上的地方
 
 ```rust
-fn apply(r: &mut TaskRecord, p: RecordPatch) -> Result<(), Problem> {
+fn apply(r: &mut TaskRecord, p: RecordPatch, clock: &dyn Clock) -> Result<(), Problem> {
+    let from = r.status;
     for c in &p.clear {
         match c {
             Clear::TaskId => r.task_id = None,
@@ -1292,14 +1374,14 @@ fn apply(r: &mut TaskRecord, p: RecordPatch) -> Result<(), Problem> {
     if let Some(v) = p.ready_at { r.ready_at = v; }
     if let Some(v) = p.submitted_at { r.submitted_at = Some(v); }
     if let Some(v) = p.seq { r.seq = Some(v); }
-    if let Some(v) = p.snapshot { r.snapshot = v; }
+    if let Some(v) = p.snapshot { r.snapshot = Some(v); }
     if let Some(a) = p.attempt { r.attempts.push(a); }
 
-    if p.status.is_some() {
-        r.state_since_wall = now_ms();
-        r.state_since_mono = Some(mono_ms());
+    if r.status != from {
+        r.state_since_wall = clock.wall_ms();
+        r.state_since_mono = Some(clock.mono_ms());
     }
-    r.updated_at = now_ms();
+    r.updated_at = clock.wall_ms();
     Ok(())
 }
 ```
@@ -1338,7 +1420,6 @@ fn durable_for(change: &Change) -> bool {
     match change {
         // draft 不是花钱边界 —— 丢了重新导入即可
         Change::Create(r) => r.status != Draft,
-        Change::Delete => true,
         Change::Patch(p) => {
             p.status == Some(Running)      // 花钱边界
                 || p.task_id.is_some()      // 拿到任务号 = 花钱边界
@@ -1390,35 +1471,87 @@ pub struct Snapshot {
 impl Snapshot {
     /// 读：clone 一个 Arc 出来，锁只持有这一瞬
     pub fn load(&self) -> Arc<Vec<TaskRecord>> {
-        Arc::clone(&self.inner.read().unwrap())
+        Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// 新建或更新一条
+    /// 新建或更新一条；先按 id 移除旧项再插入，避免 seq 变化后留下旧键
     pub fn upsert(&self, record: TaskRecord) {
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let v = Arc::make_mut(&mut guard);
-        match v.iter_mut().find(|r| r.id == record.id) {
-            Some(slot) => *slot = record,
-            None => v.push(record),
+        v.retain(|r| r.id != record.id);
+        v.push(record);
+        v.sort_by(|a, b| {
+            (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id)
+                .cmp(&(b.created_at, b.seq.unwrap_or(u32::MAX), &b.id))
+        });
+    }
+
+    /// 批量合并；write_many 写完后调用一次，避免逐条排序
+    pub fn merge(&self, records: Vec<TaskRecord>) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let v = Arc::make_mut(&mut guard);
+        for record in records {
+            v.retain(|r| r.id != record.id);
+            v.push(record);
         }
+        v.sort_by(|a, b| {
+            (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id)
+                .cmp(&(b.created_at, b.seq.unwrap_or(u32::MAX), &b.id))
+        });
     }
 
     /// 删除一条
     pub fn remove(&self, id: &str) {
-        let mut guard = self.inner.write().unwrap();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         Arc::make_mut(&mut guard).retain(|r| r.id != id);
     }
 
-    /// 整体替换（启动扫描完）
-    pub fn replace_all(&self, records: Vec<TaskRecord>) {
-        *self.inner.write().unwrap() = Arc::new(records);
+    /// 整体替换（启动扫描完）；先排序
+    pub fn replace_all(&self, mut records: Vec<TaskRecord>) {
+        records.sort_by(|a, b| {
+            (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id)
+                .cmp(&(b.created_at, b.seq.unwrap_or(u32::MAX), &b.id))
+        });
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(records);
     }
 }
 
-static SNAPSHOT: Lazy<Snapshot> = Lazy::new(Snapshot::default);
+pub struct AppState {
+    pub root: PathBuf,
+    pub config: ConfigStore,        // P0 见 plan：load / get / save / reload
+    pub snapshot: Snapshot,
+    pub events: Events,
+    pub log: LogSink,
+    pub clock: Arc<dyn Clock>,
+    write_lock: Mutex<()>,
+}
+
+impl AppState {
+    /// 读一条 + 跑不变量；与 load_all 的判定一致
+    pub fn load_one(&self, id: &str) -> Result<TaskRecord, Problem> {
+        let r = load_one(&self.root, id)?;
+        check_invariants(&r, self.clock.wall_ms())?;
+        Ok(r)
+    }
+
+    /// 读全部 + 跑不变量；坏 JSON 由自由函数 load_all 跳过并记日志
+    pub fn load_all(&self) -> Result<Vec<TaskRecord>, Problem> {
+        let records = load_all(&self.root)?;   // 坏文件已跳过
+        let mut good = Vec::with_capacity(records.len());
+        for r in records {
+            match check_invariants(&r, self.clock.wall_ms()) {
+                Ok(()) => good.push(r),
+                Err(p) => self.log.line(Level::Warn, &r.id, "invariant", &[("msg", &p.message)]),
+            }
+        }
+        Ok(good)
+    }
+}
 ```
 
-**为什么要包一个类型：** `RwLock<Arc<Vec>>` 本身没有 `load` / `upsert` / `remove` 这些方法 —— 直接写 `static SNAPSHOT: RwLock<...>` 的话，调用处那些方法无处安放。
+**为什么要包一个类型：** `RwLock<Arc<Vec>>` 本身没有 `load` / `upsert` / `remove` 这些方法 —— 直接写裸锁的话，调用处那些方法无处安放。
+
+**P0 起不再有进程级 `SNAPSHOT` / `EVENTS` / `WRITE_LOCK` / `LOG_SINK`：** 它们是 `AppState` 的 `snapshot` / `events` / `write_lock` / `log` 字段；生产只建一个 `AppState`，测试每个用例一个。后文旧片段里的旧名字按这个映射读。`ConfigStore` 的入口是 `load` / `get` / `save` / `reload`；手改文件只在下一次启动或显式 `reload` 生效。`AppState::new` 在 `replace_all` 前逐条跑 `check_invariants`，坏记录跳过并记日志。
 
 **读锁只持有 clone 那一瞬** —— `Arc::clone` 之后就放锁，之后遍历的是自己的 `Arc`，不阻塞写。
 
@@ -1429,14 +1562,22 @@ pub enum Event {
     Changed { id: String, status: TaskStatus },
     Deleted { id: String },
     BulkChanged,
-    PublishProgress { batch_id: String, done: u32, total: u32 },
-    PublishDone { batch_id: String },
+    PublishProgress {
+        #[serde(rename = "batchId")] batch_id: String,
+        done: u32,
+        total: u32,
+    },
+    PublishDone {
+        #[serde(rename = "batchId")] batch_id: String,
+    },
     StorageFailed(Problem),
     Paused(PauseReason),
     Resumed,
     OnlineChanged { online: bool },
 }
 ```
+
+`#[serde(rename_all = "camelCase")]` 放在 enum 上只改 variant，不改字段；`PublishProgress` / `PublishDone` 的 `batch_id` 必须单独写 `rename = "batchId"`。P0 的 `write_many` 成功/部分成功后发一次 `BulkChanged`，不逐条发 `Changed`。
 
 | 情况 | 合并成 |
 |---|---|
@@ -1575,7 +1716,7 @@ pub fn publish(root: &Path, ids: &[String], catalog: &Catalog, config: &Config)
             Ok(r) => {
                 if r.status != Draft {
                     problems.push(Problem {
-                        kind: Kind::Invalid,
+                        kind: ProblemKind::Invalid,
                         message: format!("这条不是待发状态（当前 {:?}），不能发布", r.status),
                         subject: Some(Subject::DraftOrder(i)),
                         ..Default::default()
@@ -2592,40 +2733,28 @@ pub enum Action {
 
 ### 5.7 删除
 
-**占槽状态禁止删除。**
+**单删不禁止占槽状态；批量删除（P5）跳过占槽。**
 
 ```rust
-pub fn delete(root: &Path, id: &str) -> Result<(), Problem> {
-    let r = load_one(root, id)?;
-
-    if row(r.status).holds_slot {
-        return Err(Problem {
-            kind: Kind::Invalid,
-            message: "上游还在跑，等它结束再删".into(),
-            retryable: false,
-            subject: Some(Subject::Task(id.to_string())),
-            ..Default::default()
-        });
-    }
-    write(root, id, Change::Delete)
-}
+// 单删唯一入口；不另起 free fn
+state.delete(id)
 ```
 
-| 删什么状态 | 动作 |
+| 删什么状态 | 单删动作 |
 |---|---|
 | `draft` / `pending` / `unresolved` | 真删 |
 | `done` / `failed` / `no_artifact` / `download_failed` / `expired` | 真删 |
-| **`submitting` / `running` / `timeout`** | **拒绝**，返回 `Invalid` |
+| **`submitting` / `running` / `timeout`** | **真删**（单删允许） |
 
-**为什么禁止而不是留幽灵记录：**
+**P5 批量删除才跳过 `holds_slot` 的状态。**
 
 | 方案 | 问题 |
 |---|---|
 | 留幽灵记录占槽 | 等于把刚删掉的墓碑概念换个名字加回来 |
 | 接受短时超并发 | 「2 在跑」长期不准，用户无法理解；撞 402 后整批退避变慢 |
-| **禁止删除** | 最诚实 —— 上游还在跑，本地就不该假装它不存在 |
+| **批量跳过占槽条目** | 单删照删；批量动作不把占槽的算进批量，避免一次删太多导致并发位瞬间空出 |
 
-**`holds_slot` 是唯一判据**，不写死状态列表 —— 加状态时自动正确。
+**`holds_slot` 是 P5 批量跳过判据，不是单删判据。**
 
 **没有「取消」接口** —— 上游不提供，所以「想立刻停」这件事本期做不到。
 
@@ -2671,7 +2800,7 @@ write(root, id, Change::Patch(RecordPatch {
 | 变更 | 意图 | 提交 | 清理 |
 |---|---|---|---|
 | 发布 | `status: draft → pending` | 后台逐条写 | `clear: [Seq]` |
-| 删除 | `Change::Delete` | 删文件 | — |
+| 删除 | `AppState::delete` | 删文件，不 load | — |
 | 重试 | `status: failed → pending` | 一次写 | `clear: [TaskId, Files, Error]`；重置 `attempt_count` / `upload_attempts` / `timeout_count` / `busy_retries` / `ready_at` |
 
 **崩溃恢复只有一条规则**：扫记录，`recover()` 决定动作。没有跨文件事务。
@@ -3322,23 +3451,22 @@ struct LogSink {
     file: Mutex<Option<File>>,
 }
 
-static LOG_SINK: OnceLock<LogSink> = OnceLock::new();
+impl LogSink {
+    pub fn line(&self, level: Level, code: &str, event: &str, fields: &[(&str, &str)]) {
+        let text = format_line(level, code, event, fields);   // 锁外格式化
 
-pub fn line(level: Level, code: &str, event: &str, fields: &[(&str, &str)]) {
-    let Some(sink) = LOG_SINK.get() else { return };
-    let text = format_line(level, code, event, fields);   // 锁外格式化
+        // 中毒不 panic —— 日志是旁路，任何失败都不许影响跑批
+        let Ok(mut guard) = self.file.lock() else { return };
 
-    // 中毒不 panic —— 日志是旁路，任何失败都不许影响跑批
-    let Ok(mut guard) = sink.file.lock() else { return };
+        // 句柄为空 ⇒ 重开（上次写失败过）
+        if guard.is_none() {
+            *guard = open_log(&self.path).ok();
+        }
+        let Some(f) = guard.as_mut() else { return };
 
-    // 句柄为空 ⇒ 重开（上次写失败过）
-    if guard.is_none() {
-        *guard = open_log(&sink.path).ok();
-    }
-    let Some(f) = guard.as_mut() else { return };
-
-    if f.write_all(text.as_bytes()).is_err() {
-        *guard = None;   // 丢句柄，下一行重开
+        if f.write_all(text.as_bytes()).is_err() {
+            *guard = None;   // 丢句柄，下一行重开
+        }
     }
 }
 ```

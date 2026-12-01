@@ -8,9 +8,9 @@ link-video 是 Tauri 2 桌面应用：React/TSX 前端 + Rust 后端，由官方
 
 ## 怎么干活
 
-1. **开工**：先读 `docs/context.md`、本次能力对应的 `docs/spec/<能力>.md`、`docs/conventions.md` 和相关 ADR；第一句回复确认读了什么、最相关条款是什么。找不到 spec 就先说明，不许假装读过。
-2. **改码**：先写 `docs/plan/<日期>-<能力>.md` 再动代码；改行为先改 spec 再改代码；分层、依赖方向或跨模块不变量变了，同步改 `docs/architecture.md`。卡住时先想能不能造工具、攻前提，而不是试第三种修法。
-3. **体检**：动手前对照 spec / conventions / ADR / architecture 找偏差，只出清单不改行为；动手后确认删净、分环验证、出回执（含怎么撤）。`npm run build` 和 `cargo check` 全绿不等于体检通过。
+1. **开工**：先读 `docs/PRD.md`、`docs/conventions.md` 和相关 ADR；第一句回复确认读了什么、最相关条款是什么。找不到 PRD 就先说明，不许假装读过。
+2. **改码**：先写 `docs/plan/<日期>-<能力>.md` 再动代码；改行为先改 PRD 再改代码；分层、依赖方向或跨模块不变量变了，同步改 `docs/architecture.md`。卡住时先想能不能造工具、攻前提，而不是试第三种修法。
+3. **体检**：动手前对照 PRD / conventions / ADR / architecture 找偏差，只出清单不改行为；动手后确认删净、分环验证、出回执（含怎么撤）。`npm run build` 和 `cargo check` 全绿不等于体检通过。
 4. **检查**：复杂度看 `node scripts/scan.mjs`（只出事实，不进门禁），决定性检查用 `node scripts/probe.mjs`（注入→跑→断言→无条件还原）。
 5. **交付**：回答四问——动了哪个入口、旧入口消费者迁完没、同一能力有几个入口、下一个智能体看不看得懂。出现两条线就不许说完成。
 
@@ -25,7 +25,8 @@ link-video 是 Tauri 2 桌面应用：React/TSX 前端 + Rust 后端，由官方
 5. **适配器**：HTTP / fs，把上游未知形状收成领域类型。
 6. **Tauri 命令 / 事件**：薄适配，只做参数转换、调服务、错误映射。
 7. **React store 和界面**：只消费快照和事件，不另存任务表。
-8. **端到端**：真实 Tauri 窗口走一遍用户路径。
+
+   <br />
 
 ## 沟通
 

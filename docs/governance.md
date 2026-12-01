@@ -7,8 +7,7 @@
 
 约定按**变化速度**分层，慢的改得少、是快的依据：
 
-- 意图：`docs/context.md`
-- 行为：`docs/spec/`
+- 行为：`docs/PRD.md`
 - 实现：`docs/architecture.md`（代码的摘要）
 - 准则：`docs/adr/`（见下方 ADR 章节）
 - 施工图：`docs/plan/`（一次性，落地即作废）
@@ -31,7 +30,7 @@ node scripts/adr.mjs audit
 
 ## 债务账本（`daily/架构日志/债务.md`）
 
-碰到既有代码违反 conventions / ADR / spec 或 architecture：**先登记债，继续手上的活**，不许顺手改，也不许只在回答里提一句。
+碰到既有代码违反 conventions / ADR / PRD 或 architecture：**先登记债，继续手上的活**，不许顺手改，也不许只在回答里提一句。
 
 - 唯一账本 `daily/架构日志/债务.md`，唯一写入口 `scripts/debt.mjs`；**禁手写表格行**。
 - 摘要 ≤120 字，禁裸 `|`，引号用「」。审计可以结论「无债」，不许为凑数登记假债。

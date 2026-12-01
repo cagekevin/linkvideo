@@ -1,0 +1,272 @@
+//! fs 具体适配：原子写、长路径、故障注入。返回 io::Result，不返回领域 Problem。
+
+#[cfg(test)]
+use std::cell::Cell;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailMode {
+    None,
+    BeforeRename,
+    FailAfterWrites(usize),
+    DeleteFile,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_MODE: Cell<FailMode> = const { Cell::new(FailMode::None) };
+    static FAIL_WRITES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn set_fail_mode(mode: FailMode) {
+    FAIL_MODE.with(|m| m.set(mode));
+    FAIL_WRITES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub fn clear_fail_mode() {
+    set_fail_mode(FailMode::None);
+}
+
+#[cfg(test)]
+fn should_fail_before_rename() -> bool {
+    FAIL_MODE.with(|m| m.get() == FailMode::BeforeRename)
+}
+
+#[cfg(test)]
+fn should_fail_write() -> bool {
+    FAIL_MODE.with(|m| match m.get() {
+        FailMode::FailAfterWrites(after) => {
+            let count = FAIL_WRITES.with(Cell::get);
+            FAIL_WRITES.with(|counter| counter.set(count + 1));
+            count >= after
+        }
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+fn should_fail_delete() -> bool {
+    FAIL_MODE.with(|m| m.get() == FailMode::DeleteFile)
+}
+
+/// 原子写但不 fsync；draft 导入用。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_impl(path, bytes, false)
+}
+
+/// 先写同目录 tmp，fsync 文件，再 rename，最后 fsync 目录。
+pub fn write_atomic_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_impl(path, bytes, true)
+}
+
+fn write_atomic_impl(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
+    let path = long_path(path);
+    let tmp = long_path(&sibling_tmp(&path));
+
+    #[cfg(test)]
+    if should_fail_write() {
+        return Err(io::Error::other("injected write failure"));
+    }
+
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        if durable {
+            sync_file(&file)?;
+        }
+    }
+
+    #[cfg(test)]
+    if should_fail_before_rename() {
+        let _ = fs::remove_file(&tmp);
+        return Err(io::Error::other("injected failure before rename"));
+    }
+
+    replace_file(&tmp, &path)?;
+    if durable {
+        sync_dir(path.parent())?;
+    }
+    Ok(())
+}
+
+/// 删除文件并刷父目录；坏 JSON 也能删。
+pub fn remove_file_durable(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if should_fail_delete() {
+        return Err(io::Error::other("injected delete failure"));
+    }
+
+    let path = long_path(path);
+    fs::remove_file(&path)?;
+    sync_dir(path.parent())
+}
+
+/// 删除 `logs/` 与 `data/` 下的 `*.tmp`；锁已持有，无并发写者。
+/// 返回删除失败的路径与错误，由调用方记日志后继续。
+pub fn cleanup_orphan_tmp(root: &Path) -> Vec<(PathBuf, io::Error)> {
+    let mut failures = Vec::new();
+    for name in ["logs", "data"] {
+        let dir = long_path(&root.join(name));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = long_path(&entry.path());
+            if path.extension().and_then(|value| value.to_str()) != Some("tmp") {
+                continue;
+            }
+            if let Err(error) = fs::remove_file(&path) {
+                failures.push((path, error));
+            }
+        }
+    }
+    failures
+}
+
+fn sibling_tmp(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}.{:08x}.tmp",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    path.with_file_name(name)
+}
+
+#[cfg(windows)]
+pub fn long_path(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let long_prefix = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if wide.len() <= 240 || wide.starts_with(&long_prefix) {
+        return path.to_path_buf();
+    }
+
+    if wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        let mut prefixed = OsString::from(r"\\?\UNC\");
+        prefixed.push(OsString::from_wide(&wide[2..]));
+        PathBuf::from(prefixed)
+    } else {
+        let mut prefixed = OsString::from(r"\\?\");
+        prefixed.push(path.as_os_str());
+        PathBuf::from(prefixed)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn long_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
+fn sync_file(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+
+        let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+        if ret == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_file(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: Option<&Path>) -> io::Result<()> {
+    let Some(dir) = dir else { return Ok(()) };
+    match File::open(dir).and_then(|d| d.sync_all()) {
+        Ok(()) => Ok(()),
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: Option<&Path>) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::adapters::test_support::TempDir;
+
+    #[test]
+    fn atomic_write_failure_before_rename_keeps_old_target() {
+        let dir = TempDir::new("atomic");
+        let target = dir.path().join("record.json");
+        fs::write(&target, b"old").unwrap();
+
+        set_fail_mode(FailMode::BeforeRename);
+        let result = write_atomic_durable(&target, b"new");
+        clear_fail_mode();
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        let has_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "rename 前失败应删掉 tmp");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn long_path_handles_relative_and_unc() {
+        use std::path::Path;
+
+        assert_eq!(
+            long_path(Path::new(r"relative\file.txt")),
+            Path::new(r"relative\file.txt")
+        );
+
+        let long_unc = format!(r"\\server\share\{}", "x".repeat(260));
+        let converted = long_path(Path::new(&long_unc));
+        assert!(converted.to_string_lossy().starts_with(r"\\?\UNC\"));
+    }
+}

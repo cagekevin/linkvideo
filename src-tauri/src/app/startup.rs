@@ -1,0 +1,412 @@
+//! 启动顺序：root → mkdir → lock → log → 清 tmp → load_all → config → AppState。
+//! `Boot` 持有单实例锁直到进程退出；失败经 `BootFailure` 带到 `run()`。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::adapters::clock::{Clock, RealClock};
+use crate::adapters::fs::{cleanup_orphan_tmp, long_path};
+use crate::adapters::lock::FileLock;
+use crate::adapters::log::{Level, LogSink};
+use crate::adapters::root::choose_root;
+use crate::app::config::ConfigStore;
+use crate::app::events::Events;
+use crate::app::records::{self, AppState};
+use crate::domain::problem::Problem;
+
+pub struct Boot {
+    pub state: AppState,
+    _lock: FileLock,
+}
+
+#[derive(Debug)]
+pub struct BootFailure {
+    pub step: &'static str,
+    pub problem: Problem,
+    pub exit_code: i32,
+}
+
+impl BootFailure {
+    fn new(step: &'static str, problem: Problem, exit_code: i32) -> Self {
+        Self {
+            step,
+            problem,
+            exit_code,
+        }
+    }
+
+    /// stderr 一行的固定文案；P6 再换系统对话框。
+    pub fn report(&self) -> String {
+        match self.problem.detail.as_deref() {
+            Some(detail) if !detail.is_empty() => format!(
+                "link-video 启动失败: {}: {} ({detail})",
+                self.step, self.problem.message
+            ),
+            _ => format!(
+                "link-video 启动失败: {}: {}",
+                self.step, self.problem.message
+            ),
+        }
+    }
+}
+
+pub fn boot() -> Result<Boot, BootFailure> {
+    let candidates = root_candidates();
+    let root = resolve_root(&candidates)?;
+    boot_at(&root)
+}
+
+/// 生产与测试共用 root 探测；失败列出全部候选路径，退出码 2。
+pub fn resolve_root(candidates: &[PathBuf]) -> Result<PathBuf, BootFailure> {
+    choose_root(candidates).map_err(|error| {
+        let now = RealClock.wall_ms();
+        let list = candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        BootFailure::new(
+            "root",
+            Problem::storage_at(
+                now,
+                format!("没有可写的数据目录，候选: {list}"),
+                Some(error.to_string()),
+            ),
+            2,
+        )
+    })
+}
+
+/// 测试入口：不探测 root，直接按写死顺序启动。
+pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
+    let now = RealClock.wall_ms();
+    let data_dir = root.join("data");
+    let logs_dir = root.join("logs");
+
+    for dir in [&data_dir, &logs_dir] {
+        std::fs::create_dir_all(long_path(dir)).map_err(|error| {
+            BootFailure::new(
+                "mkdir",
+                Problem::storage_at(
+                    now,
+                    format!("创建目录失败: {}", dir.display()),
+                    Some(error.to_string()),
+                ),
+                3,
+            )
+        })?;
+    }
+
+    let lock_path = long_path(&data_dir.join("lock"));
+    let lock = FileLock::acquire(&lock_path).map_err(|error| {
+        BootFailure::new(
+            "lock",
+            Problem::storage_at(now, "已有另一个 link-video 在运行", Some(error.to_string())),
+            4,
+        )
+    })?;
+
+    let log_path = logs_dir.join("run.log");
+    let log = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(long_path(&log_path))
+    {
+        Ok(_) => LogSink::new(log_path),
+        Err(error) => {
+            eprintln!(
+                "link-video: 无法打开日志文件 {}（继续运行）: {error}",
+                log_path.display()
+            );
+            LogSink::disabled()
+        }
+    };
+
+    for (path, error) in cleanup_orphan_tmp(root) {
+        log.line(
+            Level::Warn,
+            "",
+            "cleanup",
+            &[(
+                "detail",
+                &format!("删除临时文件失败 {}: {error}", path.display()),
+            )],
+        );
+    }
+
+    let records = records::load_all(root, &log)
+        .map_err(|problem| BootFailure::new("load_all", problem, 6))?;
+
+    let config =
+        ConfigStore::load(root).map_err(|problem| BootFailure::new("config", problem, 7))?;
+
+    let state = AppState::new(
+        root.to_path_buf(),
+        config,
+        Events::noop(),
+        log,
+        Arc::new(RealClock),
+        records,
+    );
+
+    Ok(Boot { state, _lock: lock })
+}
+
+fn root_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        candidates.push(exe_dir);
+    }
+
+    if let Some(dir) = platform_data_dir() {
+        if !candidates.contains(&dir) {
+            candidates.push(dir);
+        }
+    }
+
+    candidates
+}
+
+fn platform_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|value| PathBuf::from(value).join("link-video"))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(|value| PathBuf::from(value).join("Library/Application Support/link-video"))
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::adapters::test_support::TempDir;
+    use crate::app::records::Change;
+    use crate::domain::record::TaskRecord;
+    use crate::domain::status::TaskStatus;
+
+    fn draft(id: &str, seq: u32) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            batch_id: None,
+            task_id: None,
+            status: TaskStatus::Draft,
+            seq: Some(seq),
+            prompt: "测试".into(),
+            model: "GEMINI_OMNI_FLASH_1_1".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+            images: vec![],
+            files: vec![],
+            files_missing: false,
+            relocated_from: None,
+            lost: false,
+            error: None,
+            attempts: vec![],
+            attempt_count: 0,
+            upload_attempts: 0,
+            download_attempts: 0,
+            timeout_count: 0,
+            busy_retries: 0,
+            gone_count: 0,
+            ready_at: 0,
+            snapshot: None,
+            created_at: 10,
+            submitted_at: None,
+            state_since_wall: 10,
+            state_since_mono: None,
+            updated_at: 10,
+        }
+    }
+
+    fn write_record(root: &Path, record: &TaskRecord) {
+        fs::create_dir_all(root.join("logs")).unwrap();
+        let bytes = serde_json::to_vec(record).unwrap();
+        fs::write(root.join("logs").join(format!("{}.json", record.id)), bytes).unwrap();
+    }
+
+    #[test]
+    fn restart_reads_all_records() {
+        let dir = TempDir::new("boot-restart");
+
+        let first = boot_at(dir.path()).unwrap();
+        first
+            .state
+            .write("a3f9c1e2", Change::Create(draft("a3f9c1e2", 0)))
+            .unwrap();
+        first
+            .state
+            .write("b7d21f04", Change::Create(draft("b7d21f04", 1)))
+            .unwrap();
+        assert_eq!(first.state.snapshot.load().len(), 2);
+        drop(first);
+
+        let second = boot_at(dir.path()).unwrap();
+        let records = second.state.load_all().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|record| record.state_since_mono.is_none())
+        );
+        assert_eq!(second.state.snapshot.load().len(), 2);
+    }
+
+    #[test]
+    fn startup_cleans_orphan_tmp_in_logs_and_data() {
+        let dir = TempDir::new("boot-clean-tmp");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("logs/orphan.tmp"), b"x").unwrap();
+        fs::write(dir.path().join("data/orphan.tmp"), b"x").unwrap();
+        write_record(dir.path(), &draft("a3f9c1e2", 0));
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(!dir.path().join("logs/orphan.tmp").exists());
+        assert!(!dir.path().join("data/orphan.tmp").exists());
+        assert!(dir.path().join("logs/a3f9c1e2.json").exists());
+        assert_eq!(boot.state.snapshot.load().len(), 1);
+    }
+
+    #[test]
+    fn bad_record_skipped_and_logged() {
+        let dir = TempDir::new("boot-bad-json");
+        write_record(dir.path(), &draft("a3f9c1e2", 0));
+        fs::write(dir.path().join("logs/d4d4d4d4.json"), b"{not json").unwrap();
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert_eq!(boot.state.snapshot.load().len(), 1);
+        let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
+        let reason = serde_json::from_str::<TaskRecord>("{not json")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            log.contains("d4d4d4d4"),
+            "日志应带文件 id 短码，实际: {log}"
+        );
+        assert!(log.contains("parse_failed"));
+        assert!(log.contains(&reason), "日志应带解析原因，实际: {log}");
+    }
+
+    #[test]
+    fn boot_skips_invariant_invalid_record() {
+        let dir = TempDir::new("boot-invariant");
+        let mut invalid = draft("c3c3c3c3", 0);
+        invalid.seq = None;
+        write_record(dir.path(), &invalid);
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(boot.state.snapshot.load().is_empty());
+        let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
+        assert!(log.contains("invariant"));
+        assert!(log.contains("msg="), "日志应带原因字段，实际: {log}");
+        assert!(log.contains("seq"), "日志应带 seq 原因，实际: {log}");
+    }
+
+    #[test]
+    fn old_record_missing_required_field_is_skipped() {
+        let dir = TempDir::new("boot-old-record");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+
+        let mut value = serde_json::to_value(draft("a3f9c1e2", 0)).unwrap();
+        value.as_object_mut().unwrap().remove("prompt");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let path = dir.path().join("logs/a3f9c1e2.json");
+        fs::write(&path, &bytes).unwrap();
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(boot.state.snapshot.load().is_empty());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "跳过时不得补默认或重写文件"
+        );
+        let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
+        let reason = serde_json::from_slice::<TaskRecord>(&bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(log.contains("parse_failed"));
+        assert!(
+            log.contains("a3f9c1e2"),
+            "日志应带文件 id 短码，实际: {log}"
+        );
+        assert!(log.contains(&reason), "日志应带缺失字段原因，实际: {log}");
+    }
+
+    #[test]
+    fn boot_failure_maps_exit_codes() {
+        // root: 两个候选都不可用。
+        let first = TempDir::new("boot-root-a");
+        let second = TempDir::new("boot-root-b");
+        let a = first.path().join("file");
+        let b = second.path().join("file");
+        fs::write(&a, b"x").unwrap();
+        fs::write(&b, b"x").unwrap();
+        let failure = resolve_root(&[a.clone(), b.clone()]).unwrap_err();
+        assert_eq!(failure.step, "root");
+        assert_eq!(failure.exit_code, 2);
+        let report = failure.report();
+        assert!(report.starts_with("link-video 启动失败: root:"));
+        assert!(report.contains(&a.display().to_string()));
+
+        // mkdir: data 被普通文件占住。
+        let dir = TempDir::new("boot-mkdir");
+        fs::write(dir.path().join("data"), b"x").unwrap();
+        let failure = boot_at(dir.path()).err().unwrap();
+        assert_eq!((failure.step, failure.exit_code), ("mkdir", 3));
+        assert!(failure.report().contains("data"));
+
+        // lock: 先持锁再启动。
+        let dir = TempDir::new("boot-lock");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        let _held = FileLock::acquire(&dir.path().join("data/lock")).unwrap();
+        let failure = boot_at(dir.path()).err().unwrap();
+        assert_eq!((failure.step, failure.exit_code), ("lock", 4));
+        assert!(failure.report().contains("已有另一个 link-video 在运行"));
+        drop(_held);
+
+        // load_all: logs 目录不可读。root 不受 chmod 000 限制，跳过该分支。
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = TempDir::new("boot-load-all");
+            fs::create_dir_all(dir.path().join("data")).unwrap();
+            let logs = dir.path().join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            fs::set_permissions(&logs, fs::Permissions::from_mode(0o000)).unwrap();
+            let failure = boot_at(dir.path()).err().unwrap();
+            fs::set_permissions(&logs, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!((failure.step, failure.exit_code), ("load_all", 6));
+            assert!(failure.report().contains("logs"));
+        }
+
+        // config: 越界值不静默重置。
+        let dir = TempDir::new("boot-config");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/config.json"), br#"{"concurrency":0}"#).unwrap();
+        let failure = boot_at(dir.path()).err().unwrap();
+        assert_eq!((failure.step, failure.exit_code), ("config", 7));
+        assert!(failure.report().contains("concurrency"));
+    }
+}

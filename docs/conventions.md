@@ -38,7 +38,7 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 | `vite.config.ts`    | Vite 配置（React 插件、开发端口 1420）                                                                                                                                                |
 | `package.json`      | 前端依赖与脚本：`dev` / `build` / `preview` / `tauri`                                                                                                                                  |
 | `setup.sh`          | 一键安装：npm 装前端依赖 + 校验 Tauri CLI 与 Rust 工具链                                                                                                                              |
-| `docs`              | 项目记录：`context.md`、`PRD.md`、`TECH.md`、`conventions.md`、`governance.md`、`spec/`、`plan/`、`architecture.md`、`adr/`；`README.md` 说明冲突时谁赢                              |
+| `docs`              | 项目记录：`PRD.md`、`TECH.md`、`conventions.md`、`governance.md`、`plan/`、`architecture.md`、`adr/`；`README.md` 说明冲突时谁赢                              |
 | `daily/架构日志`    | 区域日志、债务账本与索引（`scripts/arch-index.mjs` 生成）                                                                                                                             |
 
 开发流程：`bash setup.sh` 装齐依赖 → `npm run tauri dev` 启动（Vite dev server :1420 + Tauri 窗口）。前端改动在 dev 下热更新；Rust 改动需重新编译。发布构建：`npm run tauri build`，前端先由 `npm run build` 产出 `dist/`，Tauri 将其嵌入单文件二进制。
