@@ -1,4 +1,7 @@
 //! 一条任务的持久形状。恢复读取与落盘使用同一个 serde 形状。
+//!
+//! 持久类型一律 `deny_unknown_fields`：v1 的未知字段是错误，不是可忽略的扩展。
+//! 新增、改名或删除任何持久字段，都必须同时 bump `CURRENT_SCHEMA_VERSION`。
 
 use serde::{Deserialize, Serialize};
 
@@ -6,9 +9,19 @@ use crate::domain::problem::Problem;
 use crate::domain::spec::Spec;
 use crate::domain::status::TaskStatus;
 
+/// 持久记录的唯一版本号；探针先读它，未来版本直接拒，不进严格解析。
+pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+/// P0 落盘的记录没有这个字段，缺省按当前版本读。
+fn default_schema_version() -> u32 {
+    CURRENT_SCHEMA_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskRecord {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub id: String,
     pub batch_id: Option<String>,
     pub task_id: Option<String>,
@@ -49,7 +62,7 @@ pub struct TaskRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileEntry {
     pub path: String,
     pub name: String,
@@ -57,7 +70,7 @@ pub struct FileEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attempt {
     pub at: u64,
     pub task_id: Option<String>,
@@ -75,7 +88,7 @@ pub enum AttemptStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskSnapshot {
     pub task_timeout_min: u32,
     pub max_timeouts: u32,
@@ -85,6 +98,19 @@ pub struct TaskSnapshot {
     pub download_retries: u32,
     pub concurrency: usize,
     pub taken_at: u64,
+}
+
+/// 一条记录在当前状态里已经持续多久（毫秒）。
+///
+/// 单调钟只在同一次进程启动内有意义：有 `state_since_mono` 就用它做差，重启后为 `None`
+/// 时退回墙钟。一律 `saturating_sub`，墙钟回拨返回 0，不返回负数。
+/// 调用方若发现 `now_wall < state_since_wall` 且 `state_since_mono.is_none()`，
+/// 应记一条 WARN —— 那是墙钟被回拨过，读数只能当下限用。
+pub fn elapsed_since_state(record: &TaskRecord, now_wall: u64, now_mono: u64) -> u64 {
+    match record.state_since_mono {
+        Some(mono) => now_mono.saturating_sub(mono),
+        None => now_wall.saturating_sub(record.state_since_wall),
+    }
 }
 
 /// 每个状态的额外约束；`now` 由调用方的 Clock 传入。
@@ -155,6 +181,19 @@ pub fn check_invariants(record: &TaskRecord, now: u64) -> Result<(), Problem> {
         TaskStatus::Failed => {}
     }
 
+    // 记录自洽：调度按 `attempt_count` 判上限，账本按 `attempts` 求和，两边必须是同一件事。
+    // 不是相等：上传失败 / AuthFailed / Hard / Concurrency / RateLimit 只追加 `attempts`，
+    // 只有 Transient 增加 `attempt_count`；重试会重置 `attempt_count` 而保留 `attempts`。
+    if u64::from(record.attempt_count) > record.attempts.len() as u64 {
+        return err("attempt_count 不能大于 attempts 长度");
+    }
+    if record.created_at > record.updated_at {
+        return err("created_at 不能晚于 updated_at");
+    }
+    if record.state_since_wall > record.updated_at {
+        return err("state_since_wall 不能晚于 updated_at");
+    }
+
     Ok(())
 }
 
@@ -166,6 +205,7 @@ mod tests {
 
     fn draft() -> TaskRecord {
         TaskRecord {
+            schema_version: CURRENT_SCHEMA_VERSION,
             id: "a3f9c1e2".into(),
             batch_id: None,
             task_id: None,
@@ -300,10 +340,92 @@ mod tests {
         assert!(check_invariants(&non_draft(TaskStatus::Failed), now).is_ok());
     }
 
+    fn attempt(at: u64) -> Attempt {
+        Attempt {
+            at,
+            task_id: None,
+            status: AttemptStatus::Accepted,
+            error: None,
+            points: None,
+        }
+    }
+
+    #[test]
+    fn elapsed_uses_mono_within_process() {
+        let mut record = draft();
+        record.state_since_mono = Some(1_000);
+        record.state_since_wall = 5;
+
+        // 进程内只认单调钟：墙钟差 9994 被忽略。
+        assert_eq!(elapsed_since_state(&record, 9_999, 1_500), 500);
+    }
+
+    #[test]
+    fn elapsed_falls_back_to_wall_after_restart() {
+        let mut record = draft();
+        record.state_since_mono = None;
+        record.state_since_wall = 1_000;
+
+        assert_eq!(elapsed_since_state(&record, 1_750, 42), 750);
+    }
+
+    #[test]
+    fn elapsed_clamps_on_clock_rollback() {
+        let mut record = draft();
+        record.state_since_mono = None;
+        record.state_since_wall = 2_000;
+
+        assert_eq!(elapsed_since_state(&record, 1_500, 0), 0);
+    }
+
+    #[test]
+    fn invariants_attempt_count_not_above_attempts() {
+        let now = 42;
+
+        let mut record = draft();
+        record.attempt_count = 2;
+        let problem = check_invariants(&record, now).unwrap_err();
+        assert!(problem.message.contains("attempt_count"));
+
+        record.attempts = vec![attempt(1), attempt(2)];
+        assert!(check_invariants(&record, now).is_ok());
+
+        // 上传失败只追加 attempts、不加 attempt_count：2 次尝试、1 次计数合法。
+        record.attempt_count = 1;
+        assert!(check_invariants(&record, now).is_ok());
+    }
+
+    #[test]
+    fn invariants_timestamps_ordered() {
+        let now = 42;
+
+        let mut late_created = draft();
+        late_created.created_at = late_created.updated_at + 1;
+        let problem = check_invariants(&late_created, now).unwrap_err();
+        assert!(problem.message.contains("created_at"));
+
+        let mut late_state = draft();
+        late_state.state_since_wall = late_state.updated_at + 1;
+        let problem = check_invariants(&late_state, now).unwrap_err();
+        assert!(problem.message.contains("state_since_wall"));
+    }
+
+    #[test]
+    fn record_missing_schema_version_defaults_to_v1() {
+        let mut value = serde_json::to_value(draft()).unwrap();
+        value.as_object_mut().unwrap().remove("schemaVersion");
+
+        let record: TaskRecord = serde_json::from_value(value).unwrap();
+
+        assert_eq!(record.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(serde_json::to_value(record).unwrap()["schemaVersion"], 1);
+    }
+
     #[test]
     fn record_serde_camel_case_and_status_wire() {
         let value = serde_json::to_value(draft()).unwrap();
 
+        assert_eq!(value["schemaVersion"], 1);
         assert_eq!(value["id"], "a3f9c1e2");
         assert_eq!(value["batchId"], Value::Null);
         assert_eq!(value["taskId"], Value::Null);

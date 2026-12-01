@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 pub enum FailMode {
     None,
     BeforeRename,
+    /// 只让 durable 写在 fsync 之前失败；用来验证"哪些写必须 fsync"。
+    BeforeSync,
     FailAfterWrites(usize),
     DeleteFile,
 }
@@ -50,6 +52,11 @@ fn should_fail_write() -> bool {
 }
 
 #[cfg(test)]
+fn should_fail_before_sync() -> bool {
+    FAIL_MODE.with(|m| m.get() == FailMode::BeforeSync)
+}
+
+#[cfg(test)]
 fn should_fail_delete() -> bool {
     FAIL_MODE.with(|m| m.get() == FailMode::DeleteFile)
 }
@@ -77,6 +84,12 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()>
         let mut file = File::create(&tmp)?;
         file.write_all(bytes)?;
         if durable {
+            #[cfg(test)]
+            if should_fail_before_sync() {
+                // 与 BeforeRename 一致：注入失败不留 tmp，否则后续按目录内容计数的测试会莫名多一个文件。
+                let _ = fs::remove_file(&tmp);
+                return Err(io::Error::other("injected failure before sync"));
+            }
             sync_file(&file)?;
         }
     }

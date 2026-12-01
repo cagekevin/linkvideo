@@ -11,11 +11,13 @@ use crate::adapters::log::{Level, LogSink};
 use crate::adapters::root::choose_root;
 use crate::app::config::ConfigStore;
 use crate::app::events::Events;
-use crate::app::records::{self, AppState};
+use crate::app::records::{self, AppState, BootLoad, SkippedRecord};
 use crate::domain::problem::Problem;
 
 pub struct Boot {
     pub state: AppState,
+    /// 启动时被跳过的记录。诊断的唯一载体，不再由别的模块二次扫描推导。
+    pub skipped: Vec<SkippedRecord>,
     _lock: FileLock,
 }
 
@@ -134,8 +136,10 @@ pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
         );
     }
 
-    let records = records::load_all(root, &log)
+    let BootLoad { report, index } = records::load_boot(root, RealClock.wall_ms())
         .map_err(|problem| BootFailure::new("load_all", problem, 6))?;
+    // 跳过清单只在启动处写一次日志；装载器与运行期重读都不写。
+    records::log_skipped(&log, &report.skipped);
 
     let config =
         ConfigStore::load(root).map_err(|problem| BootFailure::new("config", problem, 7))?;
@@ -146,10 +150,15 @@ pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
         Events::noop(),
         log,
         Arc::new(RealClock),
-        records,
+        report.records,
+        index,
     );
 
-    Ok(Boot { state, _lock: lock })
+    Ok(Boot {
+        state,
+        skipped: report.skipped,
+        _lock: lock,
+    })
 }
 
 fn root_candidates() -> Vec<PathBuf> {
@@ -195,12 +204,25 @@ mod tests {
 
     use super::*;
     use crate::adapters::test_support::TempDir;
-    use crate::app::records::Change;
+    use crate::app::records::{DraftInput, SkipReason};
     use crate::domain::record::TaskRecord;
     use crate::domain::status::TaskStatus;
 
+    fn input() -> DraftInput {
+        DraftInput {
+            prompt: "测试".into(),
+            model: "GEMINI_OMNI_FLASH_1_1".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+            images: vec![],
+        }
+    }
+
     fn draft(id: &str, seq: u32) -> TaskRecord {
         TaskRecord {
+            schema_version: crate::domain::record::CURRENT_SCHEMA_VERSION,
             id: id.into(),
             batch_id: None,
             task_id: None,
@@ -246,19 +268,13 @@ mod tests {
         let dir = TempDir::new("boot-restart");
 
         let first = boot_at(dir.path()).unwrap();
-        first
-            .state
-            .write("a3f9c1e2", Change::Create(draft("a3f9c1e2", 0)))
-            .unwrap();
-        first
-            .state
-            .write("b7d21f04", Change::Create(draft("b7d21f04", 1)))
-            .unwrap();
+        first.state.create_draft(input()).unwrap();
+        first.state.create_draft(input()).unwrap();
         assert_eq!(first.state.snapshot.load().len(), 2);
         drop(first);
 
         let second = boot_at(dir.path()).unwrap();
-        let records = second.state.load_all().unwrap();
+        let records = second.state.load_all().unwrap().records;
         assert_eq!(records.len(), 2);
         assert!(
             records
@@ -316,6 +332,9 @@ mod tests {
         let boot = boot_at(dir.path()).unwrap();
 
         assert!(boot.state.snapshot.load().is_empty());
+        assert_eq!(boot.skipped.len(), 1);
+        assert_eq!(boot.skipped[0].reason, SkipReason::Invariant);
+        assert_eq!(boot.skipped[0].id.as_deref(), Some("c3c3c3c3"));
         let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
         assert!(log.contains("invariant"));
         assert!(log.contains("msg="), "日志应带原因字段，实际: {log}");
@@ -336,6 +355,9 @@ mod tests {
         let boot = boot_at(dir.path()).unwrap();
 
         assert!(boot.state.snapshot.load().is_empty());
+        assert_eq!(boot.skipped.len(), 1);
+        assert_eq!(boot.skipped[0].reason, SkipReason::ParseFailed);
+        assert_eq!(boot.skipped[0].id.as_deref(), Some("a3f9c1e2"));
         assert_eq!(
             fs::read(&path).unwrap(),
             bytes,
@@ -351,6 +373,62 @@ mod tests {
             "日志应带文件 id 短码，实际: {log}"
         );
         assert!(log.contains(&reason), "日志应带缺失字段原因，实际: {log}");
+    }
+
+    #[test]
+    fn startup_logs_skipped_record_with_reason() {
+        let dir = TempDir::new("boot-log-reason");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+
+        // 未来版本：探针先判 unsupported_schema，不进 v1 严格解析。
+        let mut future = serde_json::to_value(draft("a3f9c1e2", 0)).unwrap();
+        future["schemaVersion"] = serde_json::json!(99);
+        fs::write(
+            dir.path().join("logs/a3f9c1e2.json"),
+            serde_json::to_vec(&future).unwrap(),
+        )
+        .unwrap();
+
+        // v1 顶层未知字段：严格解析判 unknown_field。
+        let mut unknown = serde_json::to_value(draft("b7d21f04", 1)).unwrap();
+        unknown["surprise"] = serde_json::json!(true);
+        fs::write(
+            dir.path().join("logs/b7d21f04.json"),
+            serde_json::to_vec(&unknown).unwrap(),
+        )
+        .unwrap();
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(boot.state.snapshot.load().is_empty());
+        let reasons: Vec<_> = boot
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.id.clone(), skipped.reason))
+            .collect();
+        assert!(
+            reasons.contains(&(Some("a3f9c1e2".into()), SkipReason::UnsupportedSchema)),
+            "未来版本应以 unsupported_schema 跳过，实际: {reasons:?}"
+        );
+        assert!(
+            reasons.contains(&(Some("b7d21f04".into()), SkipReason::UnknownField)),
+            "未知字段应以 unknown_field 跳过，实际: {reasons:?}"
+        );
+
+        let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
+        assert!(
+            log.contains("a3f9c1e2"),
+            "日志应带文件 id 短码，实际: {log}"
+        );
+        assert!(
+            log.contains("unsupported_schema"),
+            "日志应带版本原因，实际: {log}"
+        );
+        assert!(
+            log.contains("unknown_field"),
+            "日志应带字段原因，实际: {log}"
+        );
+        assert!(log.contains("surprise"), "日志应带未知字段名，实际: {log}");
     }
 
     #[test]

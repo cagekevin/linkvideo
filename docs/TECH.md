@@ -20,7 +20,7 @@
 
 | 层 | 原语 |
 |---|---|
-| 存储 | `load_one` / `load_all` / `write` / `view` |
+| 存储 | `load_one` / `load_all` / `view` + 写入口 `create_draft` / `create_drafts` / `patch` / `delete` |
 | 校验 | `admit` / `collect` / `price` / `preflight` |
 | 标识与命名 | `new_id` / `file_name`（含 `slugify`） |
 | 时间 | `clock`（wall + mono） |
@@ -285,6 +285,19 @@ pub state_since_wall: u64,            // 落盘
 
 P0 读回后不补基准：`state_since_mono = None`，重启后的「已持续」只用 `state_since_wall`（墙钟）。补基准留给 P3 的恢复流程，且不落盘。
 
+**唯一算法入口**（纯函数，不碰 `Clock` trait）：
+
+```rust
+pub fn elapsed_since_state(record: &TaskRecord, now_wall: u64, now_mono: u64) -> u64 {
+    match record.state_since_mono {
+        Some(mono) => now_mono.saturating_sub(mono),
+        None => now_wall.saturating_sub(record.state_since_wall),
+    }
+}
+```
+
+一律 `saturating_sub`：墙钟回拨时返回 0，不返回负数或巨大值。调用方若发现 `now_wall < state_since_wall` 且 `state_since_mono.is_none()`，另记一条 WARN —— 读数只能当下限。**不许各自拿两个钟相减**，否则同一条记录在不同界面显示不同「已持续」。
+
 #### 时钟回拨
 
 ```rust
@@ -439,6 +452,7 @@ loop {
 
 ```rust
 pub struct TaskRecord {
+    pub schema_version: u32,             // 持久形状版本；缺省按 1 读，新记录写 1
     pub id: String,                      // 8 位短码，永不变
     pub batch_id: Option<String>,        // 发布时才有
     pub task_id: Option<String>,         // 上游 19 位，提交成功才有
@@ -479,6 +493,8 @@ pub struct TaskRecord {
 ```
 
 **没有 `deleted` 字段。** 删除就是删文件 —— 见 §5.7。
+
+**持久形状严格解析。** `TaskRecord` / `TaskSnapshot` / `Attempt` / `FileEntry` / `Problem` / `Spec` / `Source` 全部 `deny_unknown_fields`：v1 遇到未知字段是错误，进 `LoadReport.skipped`（原因 `unknown_field`），不静默忽略、不补默认、不改文件。新增、改名或删除任何持久字段，都必须同一提交 bump `CURRENT_SCHEMA_VERSION`；不支持的版本（`0` 或高于当前）先由探针判 `unsupported_schema` 拒掉，不落进 v1 的严格解析。
 
 ```rust
 pub struct FileEntry {
@@ -561,14 +577,30 @@ fn check_invariants(r: &TaskRecord, now: u64) -> Result<(), Problem> {
         }
         Failed => {}
     }
+    // 记录自洽（与状态无关）
+    if u64::from(r.attempt_count) > r.attempts.len() as u64 {
+        return err("attempt_count 不能大于 attempts 长度");
+    }
+    if r.created_at > r.updated_at { return err("created_at 不能晚于 updated_at"); }
+    if r.state_since_wall > r.updated_at { return err("state_since_wall 不能晚于 updated_at"); }
     Ok(())
 }
 ```
 
+**记录自洽**（与状态无关，每个状态都查）：
+
+| 规则 | 为什么 |
+|---|---|
+| `attempt_count <= attempts.len()` | 调度按 `attempt_count` 判上限，账本按 `attempts` 求和。**不是相等**：上传失败 / `AuthFailed` / `Hard` / `Concurrency` / `RateLimit` 只追加 `attempts`，只有 `Transient` 增加 `attempt_count`；重试还会重置 `attempt_count` 而保留 `attempts` |
+| `created_at <= updated_at` | 倒挂会让「已持续」为负或巨大 |
+| `state_since_wall <= updated_at` | 同上；`state_since_mono` 不落盘，重启后由 wall 兜底 |
+
+`Failed => error` **不是**不变量：TECH / PRD 没有这条契约，从实现反推的期望不进 `check_invariants`。要加先在 PRD 或 TECH 写清。
+
 | 时机 | 不通过 |
 |---|---|
-| `write()` 落盘前 | **拒绝写入** |
-| 启动扫描 | 记日志，**不阻断启动**（旧版本写的记录可能不符合新规则） |
+| `write()` 落盘前 | **拒绝写入**（不改文件、不改快照、不发事件） |
+| 启动扫描 / 运行期重读 | 进 `LoadReport.skipped`（`invariant`），记日志，**不阻断启动**（旧版本写的记录可能不符合新规则） |
 
 ### 2.8 配置与快照
 
@@ -1057,10 +1089,14 @@ pub fn resolve_output(root: &Path, dir: &str) -> PathBuf {
 }
 
 pub fn load_one(root: &Path, id: &str) -> Result<TaskRecord, Problem>;
-pub fn load_all(root: &Path) -> Result<Vec<TaskRecord>, Problem>;
+
+/// 启动装载：一次遍历产出好记录、跳过清单与水位；只出报告，不写日志。
+pub(crate) fn load_boot(root: &Path, now: u64) -> Result<BootLoad, Problem>;  // BootLoad { report, index }
+/// 运行期重读：只返回报告，不携带也不改写启动水位，不写日志。
+fn load_report(root: &Path, now: u64) -> Result<LoadReport, Problem>;         // LoadReport { records, skipped }
 ```
 
-`load_all` 返回顺序固定 `(created_at ASC, seq ASC [None 在后], id ASC)`；不依赖目录枚举。`records::load_all` 反序列化时跳过坏文件并记日志；`AppState::load_all` 再跑 `check_invariants`，不变量失败的记录也跳过。`AppState::load_one` 读一条并跑不变量，失败返回 `Problem`；`load_one` 入口先 `is_valid_id`，不拼 `../`。
+装载器是唯一过滤点：`load_boot` / `load_report` 共用同一次遍历与同一个 `parse_record`；`load_one` 与写门共用同一个 `parse_record`，但失败返回 `Problem`、不返回半份记录。坏文件、坏 JSON、未知字段、不支持的版本（`0` 或高于当前）、违反不变量一律进 `LoadReport.skipped`（`read_failed` / `parse_failed` / `unknown_field` / `unsupported_schema` / `invariant`），文件留在原路径。**日志只在启动处写一次**：`startup` 调 `records::log_skipped(&log, &report.skipped)` 逐条写 `run.log`；`AppState::load_all` 只返回报告，避免运行期重读把同一批跳过记录反复灌进日志。`AppState::new` 只接收已过滤记录与 `BootIndex`，不再二次过滤。记录顺序固定 `(created_at ASC, seq ASC [None 在后], id ASC)`，不依赖目录枚举。`load_one` 入口先 `is_valid_id`，不拼 `../`。
 pub fn load_config(root: &Path) -> Result<Config, Problem>;
 ```
 
@@ -1213,83 +1249,26 @@ pub fn to_export(record: &TaskRecord) -> serde_json::Value;
 ### 3.1 唯一写入口
 
 ```rust
-pub fn write(state: &AppState, id: &str, change: Change) -> Result<TaskRecord, Problem> {
-    let _guard = state.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if !is_valid_id(id) {
-        return Err(Problem::invalid("id 非法"));
-    }
-
-    let record = match change {
-        Change::Create(r) => {
-            if r.status != TaskStatus::Draft {
-                return Err(Problem::invalid("Create 只接受 Draft"));
-            }
-            if r.id != id || !is_valid_id(id) {
-                return Err(Problem::internal("id 不一致或格式非法"));
-            }
-            if paths::task(&state.root, id).exists() {
-                return Err(Problem::internal("id 已存在"));
-            }
-            if let Some(seq) = r.seq {
-                if seq_taken(&state.root, None, seq) {
-                    return Err(Problem::internal("seq 已存在"));
-                }
-            }
-            r
-        }
-        Change::Patch(p) => {
-            let mut r = state.load_one(id)?;   // 文件不存在 ⇒ NotFound；已跑不变量
-            let from = r.status;
-            apply(&mut r, p, state.clock.as_ref())?;
-            if let Some(seq) = r.seq {
-                if seq_taken(&state.root, Some(id), seq) {
-                    return Err(Problem::internal("seq 已存在"));
-                }
-            }
-            // 状态变了才查迁移合法性（其他字段的修改不受限）
-            if r.status != from && !can_transition(from, r.status) {
-                return Err(Problem::internal(format!(
-                    "非法迁移：{from:?} → {:?}", r.status
-                )));
-            }
-            r
-        }
-    };
-
-    check_invariants(&record, state.clock.wall_ms())?;
-    save(&state.root, &record, durable_for(&change))?;
-    state.snapshot.upsert(record.clone());
-    state.events.changed(&record);
-    Ok(record)
-}
-
-pub enum Change {
-    Create(TaskRecord),
-    Patch(RecordPatch),
-}
-
 impl AppState {
-    /// 删除不 load：坏 JSON 也能删；文件不存在 ⇒ NotFound；仍持 write_lock
-    pub fn delete(&self, id: &str) -> Result<(), Problem> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !is_valid_id(id) {
-            return Err(Problem::invalid("id 非法"));
-        }
-        let path = paths::task(&self.root, id);
-        if !path.exists() {
-            return Err(Problem::not_found("任务不存在"));
-        }
-        remove_file_durable(&path).map_err(Problem::storage)?;
-        self.snapshot.remove(id);
-        self.events.deleted(id);
-        Ok(())
-    }
+    /// 新建一条待发：id / seq 在锁内从水位分配，写成功后水位才推进，失败不推进。
+    pub fn create_draft(&self, input: DraftInput) -> Result<TaskRecord, Problem>;
+    /// 批量：seq 从水位连续分配，逐条落盘，结束时一次 `snapshot.merge` + 一次 `BulkChanged`；
+    /// 中途失败返回 `BulkWriteError { written, problem }`，水位停在已写部分之后。
+    pub fn create_drafts(&self, inputs: Vec<DraftInput>) -> Result<Vec<TaskRecord>, BulkWriteError>;
+    /// 就地更新：命中快照就不读盘（未命中回退 `load_one`）→ `apply` → 写门 → 落盘 → 快照 → 事件。
+    pub fn patch(&self, id: &str, patch: RecordPatch) -> Result<TaskRecord, Problem>;
+    /// 删除不 load：坏 JSON 也能删；文件不存在 ⇒ NotFound；仍持 write_lock。
+    pub fn delete(&self, id: &str) -> Result<(), Problem>;
 }
 ```
 
-`seq` 是 Draft 的全局唯一键：`Create` / `Patch` 设置 `seq` 时用 `seq_taken(root, except_id, seq)` 查 `logs/`；`Delete` 走 raw `load_one`（只读盘、不跑不变量），让坏记录也能删。
+**这四行就是全部写入口。** `Change` 是 `records` 的内部类型、不导出；`AppState::root` 与 `record_path` 私有，外部没有第二条写 `logs/` 的路。
 
-**`Create` 不 load** —— 记录还不存在。之前写成先 `load` 再判断，`Create` 一定失败。
+`SeqCheck` 已删除：`Create` 的 id / seq 由水位保证唯一，创建路径一次目录都不读；只有 `Patch` 自带 `seq` 时才用 `seq_taken(root, except_id, seq)` 查盘去重。
+
+`seq` 是 Draft 的全局唯一键；`taken_ids` / `next_seq` 由同一把写锁保护，启动从 `logs/` 装入，**删除不回退**（进程内不复用 id 与 seq），重启从幸存 `logs/` 重算才释放。
+
+`next_seq` 逼近 `u32::MAX` 时，`create_draft` / `create_drafts` 直接返回「seq 已用尽」，**不用 `saturating_add` 静默分配重复 seq**：水位卡在同一个值再分配出去，就是两条记录共用一个 seq。代价是永远不发放 `u32::MAX` 这一个值（4×10⁹ 条记录之后的事，不值得为它加一套更大的水位类型）。
 
 **`Delete` 真删文件。** 不需要墓碑：`Patch` 走的是 `load_one`，文件没了就返回 `NotFound`，worker 知道该中止 —— **这是结构保证的，不靠字段**。
 
@@ -1418,10 +1397,13 @@ fn apply(r: &mut TaskRecord, p: RecordPatch, clock: &dyn Clock) -> Result<(), Pr
 ```rust
 fn durable_for(change: &Change) -> bool {
     match change {
-        // draft 不是花钱边界 —— 丢了重新导入即可
-        Change::Create(r) => r.status != Draft,
+        // Create 只可能是 draft（write_locked 拒绝其它）—— draft 不是花钱边界，丢了重新导入即可
+        Change::Create(_) => false,
         Change::Patch(p) => {
-            p.status == Some(Running)      // 花钱边界
+            let status_irreversible = p.status.is_some_and(|s| {
+                s == Running || row(s).terminal       // 花钱边界 + 四个终态
+            });
+            status_irreversible
                 || p.task_id.is_some()      // 拿到任务号 = 花钱边界
                 || p.batch_id.is_some()     // 发布
         }
@@ -1430,6 +1412,8 @@ fn durable_for(change: &Change) -> bool {
 ```
 
 **判定只有这一处。** 调用方不需要知道什么叫 fsync。
+
+**终态也必须 fsync。** `Done` / `NoArtifact` / `Failed` / `Expired` 是不可逆结果：产物已经生成、钱已经花掉，落盘前崩溃会让重启后的状态回退，重试还可能因为上游过期无法恢复。中间态（`Pending` / `Submitting` / `Timeout` / `DownloadFailed`）重算即可，不付 fsync 的代价。`terminal` 只从状态表 `row(s).terminal` 取，不手写状态名。
 
 #### 为什么 `Create(draft)` 不 durable
 
@@ -1464,96 +1448,50 @@ if let Err(p) = write(root, &id, change) {
 ### 4.1 快照
 
 ```rust
-pub struct Snapshot {
-    inner: RwLock<Arc<Vec<TaskRecord>>>,
+// app/snapshot.rs
+type SortKey = (u64, u32, String);      // (created_at, seq.unwrap_or(u32::MAX), id)
+
+struct Inner {
+    by_id: HashMap<String, Arc<TaskRecord>>,
+    order: BTreeMap<SortKey, String>,
+    view: Option<Arc<Vec<Arc<TaskRecord>>>>,   // 脏时置空
 }
 
+pub struct Snapshot { inner: RwLock<Inner> }
+
 impl Snapshot {
-    /// 读：clone 一个 Arc 出来，锁只持有这一瞬
-    pub fn load(&self) -> Arc<Vec<TaskRecord>> {
-        Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    /// 新建或更新一条；先按 id 移除旧项再插入，避免 seq 变化后留下旧键
-    pub fn upsert(&self, record: TaskRecord) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let v = Arc::make_mut(&mut guard);
-        v.retain(|r| r.id != record.id);
-        v.push(record);
-        v.sort_by(|a, b| {
-            (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id)
-                .cmp(&(b.created_at, b.seq.unwrap_or(u32::MAX), &b.id))
-        });
-    }
-
-    /// 批量合并；write_many 写完后调用一次，避免逐条排序
-    pub fn merge(&self, records: Vec<TaskRecord>) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let v = Arc::make_mut(&mut guard);
-        for record in records {
-            v.retain(|r| r.id != record.id);
-            v.push(record);
-        }
-        v.sort_by(|a, b| {
-            (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id)
-                .cmp(&(b.created_at, b.seq.unwrap_or(u32::MAX), &b.id))
-        });
-    }
-
-    /// 删除一条
-    pub fn remove(&self, id: &str) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        Arc::make_mut(&mut guard).retain(|r| r.id != id);
-    }
-
-    /// 整体替换（启动扫描完）；先排序
-    pub fn replace_all(&self, mut records: Vec<TaskRecord>) {
-        records.sort_by(|a, b| {
-            (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id)
-                .cmp(&(b.created_at, b.seq.unwrap_or(u32::MAX), &b.id))
-        });
-        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(records);
-    }
+    /// 顺序视图：脏时按 order 物化一次，之后到下次写之前返回同一个 Arc。
+    pub fn load(&self) -> Arc<Vec<Arc<TaskRecord>>>;
+    /// 单条读取：命中返回同一条 Arc，不复制记录内容。
+    pub fn get(&self, id: &str) -> Option<Arc<TaskRecord>>;
+    pub fn upsert(&self, record: TaskRecord);
+    pub fn merge(&self, records: Vec<TaskRecord>);
+    pub fn remove(&self, id: &str);
+    pub fn replace_all(&self, records: Vec<TaskRecord>);
 }
 
 pub struct AppState {
-    pub root: PathBuf,
-    pub config: ConfigStore,        // P0 见 plan：load / get / save / reload
+    root: PathBuf,                          // 私有：外部不许自己拼 logs/ 路径
+    pub config: ConfigStore,
     pub snapshot: Snapshot,
     pub events: Events,
     pub log: LogSink,
     pub clock: Arc<dyn Clock>,
-    write_lock: Mutex<()>,
-}
-
-impl AppState {
-    /// 读一条 + 跑不变量；与 load_all 的判定一致
-    pub fn load_one(&self, id: &str) -> Result<TaskRecord, Problem> {
-        let r = load_one(&self.root, id)?;
-        check_invariants(&r, self.clock.wall_ms())?;
-        Ok(r)
-    }
-
-    /// 读全部 + 跑不变量；坏 JSON 由自由函数 load_all 跳过并记日志
-    pub fn load_all(&self) -> Result<Vec<TaskRecord>, Problem> {
-        let records = load_all(&self.root)?;   // 坏文件已跳过
-        let mut good = Vec::with_capacity(records.len());
-        for r in records {
-            match check_invariants(&r, self.clock.wall_ms()) {
-                Ok(()) => good.push(r),
-                Err(p) => self.log.line(Level::Warn, &r.id, "invariant", &[("msg", &p.message)]),
-            }
-        }
-        Ok(good)
-    }
+    write_lock: Mutex<Watermark>,           // Watermark { taken_ids, next_seq }
 }
 ```
 
-**为什么要包一个类型：** `RwLock<Arc<Vec>>` 本身没有 `load` / `upsert` / `remove` 这些方法 —— 直接写裸锁的话，调用处那些方法无处安放。
+**写是 O(log n) 索引更新，不再深拷贝整表。** `upsert` 先按 `by_id` 删旧键（`seq` 被清空时旧键必须删，否则同一条记录在 `order` 里出现两次），再写新 `Arc<TaskRecord>`，并让 `view` 失效。
 
-**P0 起不再有进程级 `SNAPSHOT` / `EVENTS` / `WRITE_LOCK` / `LOG_SINK`：** 它们是 `AppState` 的 `snapshot` / `events` / `write_lock` / `log` 字段；生产只建一个 `AppState`，测试每个用例一个。后文旧片段里的旧名字按这个映射读。`ConfigStore` 的入口是 `load` / `get` / `save` / `reload`；手改文件只在下一次启动或显式 `reload` 生效。`AppState::new` 在 `replace_all` 前逐条跑 `check_invariants`，坏记录跳过并记日志。
+**读代价写死**：一次写之后第一次 `load()` = O(n) 次 `Arc` 指针复制 + 一个 Vec 分配（不复制记录内容），之后到下次写之前 = O(1) `Arc` 克隆；`get(id)` 是一次哈希查找 + 指针克隆。
 
-**读锁只持有 clone 那一瞬** —— `Arc::clone` 之后就放锁，之后遍历的是自己的 `Arc`，不阻塞写。
+**Patch 的读取顺序**：`snapshot.get(id)` 命中 → 只把这一条 clone 成可写副本（单条复制，不是整表），`apply` 完再 `upsert` 新 `Arc`；未命中 → `load_one(id)`，保持坏记录拒绝语义。因此命中快照时 `state_since_mono` 会被保留（进程内单调钟起点不丢），这是契约而不是副作用。
+
+**为什么要包一个类型：** `RwLock<Inner>` 本身没有 `load` / `get` / `upsert` / `remove` 这些方法 —— 直接写裸锁的话，调用处那些方法无处安放。
+
+**P0 起不再有进程级 `SNAPSHOT` / `EVENTS` / `WRITE_LOCK` / `LOG_SINK`：** 它们是 `AppState` 的 `snapshot` / `events` / `write_lock` / `log` 字段；生产只建一个 `AppState`，测试每个用例一个。`ConfigStore` 的入口是 `load` / `get` / `save` / `reload`；手改文件只在下一次启动或显式 `reload` 生效。`AppState::new` 只接收装载器过滤好的记录，不再二次跑 `check_invariants`。
+
+**读锁只持有 clone 那一瞬** —— `Arc::clone` 之后就放锁，之后遍历的是自己的 `Arc`，不阻塞写。锁中毒一律 `unwrap_or_else(|e| e.into_inner())`。
 
 ### 4.2 事件
 
@@ -1577,7 +1515,7 @@ pub enum Event {
 }
 ```
 
-`#[serde(rename_all = "camelCase")]` 放在 enum 上只改 variant，不改字段；`PublishProgress` / `PublishDone` 的 `batch_id` 必须单独写 `rename = "batchId"`。P0 的 `write_many` 成功/部分成功后发一次 `BulkChanged`，不逐条发 `Changed`。
+`#[serde(rename_all = "camelCase")]` 放在 enum 上只改 variant，不改字段；`PublishProgress` / `PublishDone` 的 `batch_id` 必须单独写 `rename = "batchId"`。P0 的 `create_drafts` 成功/部分成功后发一次 `BulkChanged`，不逐条发 `Changed`。
 
 | 情况 | 合并成 |
 |---|---|
@@ -1645,9 +1583,7 @@ fn counts_of(records: &[TaskRecord], include_drafts: bool) -> Value {
 ### 5.1 入队
 
 ```rust
-pub fn enqueue(root: &Path, wish: Wish, catalog: &Catalog, config: &Config)
-    -> Result<String, Vec<Problem>>
-{
+pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<String, Vec<Problem>> {
     // ① 参数校验（不查价）
     let model = catalog.models.get(wish.model.as_deref().unwrap_or_default())
         .ok_or_else(|| vec![Problem::invalid("model", "模型不存在")])?;
@@ -1657,46 +1593,19 @@ pub fn enqueue(root: &Path, wish: Wish, catalog: &Catalog, config: &Config)
     // ② 素材准入 —— 只收图片，150 MB 按图合计
     let images = admit(&wish.images, model)?;
 
-    // ③ 建 draft 记录
-    let id = new_id(root);
-    let seq = next_seq(root);
-    let now = now_ms();
-    let record = TaskRecord {
-        id: id.clone(),
-        batch_id: None,
-        task_id: None,
-        status: Draft,
-        seq: Some(seq),
-        prompt: wish.prompt.unwrap_or_default(),
-        model: model.code.clone(),
-        resolution: wish.resolution.unwrap_or_default(),
-        ratio: match wish.ratio { Ratio::Value(v) => Some(v), _ => None },
-        duration: wish.duration.unwrap_or(0),
-        voice: wish.voice.unwrap_or(false),
-        images,      // 用 admit 归一化后的，带 size_at_admit
-        files: vec![],
-        files_missing: false,
-        relocated_from: None,
-        lost: false,
-        error: None,
-        attempts: vec![],           // 还没提交
-        attempt_count: 0,
-        upload_attempts: 0,
-        download_attempts: 0,
-        timeout_count: 0,
-        busy_retries: 0,
-        gone_count: 0,
-        ready_at: 0,
-        snapshot: TaskSnapshot::from(config, now),
-        created_at: now,
-        submitted_at: None,
-        state_since_wall: now,
-        state_since_mono: Some(mono_ms()),
-        updated_at: now,
-    };
-
-    write(root, &id, Change::Create(record)).map_err(|p| vec![p])?;
-    Ok(id)
+    // ③ 建 draft：id / seq / 时间戳由 AppState 在写锁内补齐，调用方不自造身份
+    let record = state
+        .create_draft(DraftInput {
+            prompt: wish.prompt.unwrap_or_default(),
+            model: model.code.clone(),
+            resolution: wish.resolution.unwrap_or_default(),
+            ratio: match wish.ratio { Ratio::Value(v) => Some(v), _ => None },
+            duration: wish.duration.unwrap_or(0),
+            voice: wish.voice.unwrap_or(false),
+            images,   // 用 admit 归一化后的，带 size_at_admit
+        })
+        .map_err(|p| vec![p])?;
+    Ok(record.id)
 }
 ```
 

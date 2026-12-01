@@ -14,9 +14,9 @@
 
 | 原语            | 是什么                                       | 唯一入口                                             | 禁止                                                   | 违反时怎么看见                                             |
 | --------------- | -------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
-| 任务写入        | 把一条记录落到 `logs/<id>.json`              | `AppState::write` / `write_many` / `delete`          | 其他代码写日志文件；写到一半                                | 出现第二个写者，或 `logs/` 里读到半截 JSON                 |
-| 快照            | 进程内只读全量视图                           | `Snapshot` 的 `load` / `upsert` / `merge` / `remove` / `replace_all`；`AppState::load_all` 从 `logs/` 重读 | 绕过 `Snapshot` 直接改内存；另建第二份任务表            | 出现第二个 `Arc<Vec<TaskRecord>>`，或直接改内部 `RwLock`    |
-| 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `AppState::write` 落盘前校验      | 直接给 `status` 赋值                                    | `AppState::write` 之外出现状态赋值；日志里出现非法迁移或回退 |
+| 任务写入        | 把一条记录落到 `logs/<id>.json`              | `AppState::create_draft` / `create_drafts` / `patch` / `delete`（id 与 seq 在这四个入口内分配） | 其他代码写日志文件、自己造 id / seq、拼 `logs/` 路径；写到一半 | 出现第二个写者；`AppState.root` 在 `records.rs` 之外被读；`grep "Change::"` 命中 `records.rs` 之外；或 `logs/` 里读到半截 JSON |
+| 快照            | 进程内只读全量视图（索引 + 指针级读视图）     | `Snapshot` 的 `load` / `get` / `upsert` / `merge` / `remove` / `replace_all`；`AppState::load_all` 只从 `logs/` 重读出报告（不装快照、不动水位） | 绕过 `Snapshot` 直接改内存；另建第二份任务表；在 `snapshot.rs` 之外持有 `Arc<Vec<Arc<TaskRecord>>>` | 出现第二个顺序视图或第二个 `by_id`/`order`；直接改内部 `RwLock`；写路径不经过 `upsert`/`merge`/`remove` |
+| 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `records::write_locked` 落盘前校验 | 直接给 `status` 赋值                                    | `write_locked` 之外出现状态赋值；日志里出现非法迁移或回退 |
 | 定价            | 一次发布或一条任务花多少点                   | P1 起：`price()`                                     | UI 和命令层算价                                         | `price()` 之外出现价格计算；报价与 `spent` 不一致          |
 | 出网            | 一切上游 HTTP 请求                           | P1 起：`http` 模块                                   | 其他代码建 client、直接 `reqwest`                       | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 有命中   |
 | 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
@@ -55,7 +55,7 @@
 
 ## 分层
 
-当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`AppState` 持有 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<()>`；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`run()` 在 `tauri::Builder` 之前调 `boot()`，并持有返回的 `Boot`（内含 `AppState` 与 `FileLock`）直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`run()` 在 `tauri::Builder` 之前调 `boot()`，并持有返回的 `Boot`（内含 `AppState` 与 `FileLock`）直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -115,6 +115,16 @@ domain ◀── app ──▶ adapters
 - 超过几十毫秒的命令（`import`、`plan`、`publish`、`recover`）必须 `spawn_blocking` 或后台队列后立即返回。违反时：`commands/` 里出现同步跑网络/磁盘循环的命令体。
 - Rust 领域不依赖 Tauri / HTTP / fs。违反时：`domain/` 出现 `use tauri::`、`reqwest` 或 `std::fs`。
 - 适配器不反向依赖应用层。违反时：`adapters/` 出现 `use crate::app` 或 `use crate::domain`。
+
+### 地基不变量（2026-12-02 加固后）
+
+这五条是本轮加固的结论，比上面的"目标态"更硬：**已经有测试与静态门兜着，不是待办**。
+
+- **写入口只有四个**：`create_draft` / `create_drafts` / `patch` / `delete`。id 与 seq 只由 `AppState` 在写锁内分配（`Watermark { taken_ids, next_seq }` 与锁同体）。违反时：`Change` 出现在 `records.rs` 之外，或出现第二条创建线。
+- **记录带版本、严格解析**：`schemaVersion` 缺省按 1 读，`0` 与更高版本判 `unsupported_schema`；全部持久类型 `deny_unknown_fields`，未知字段进 `LoadReport.skipped`，不静默忽略。新增字段必须同提交 bump 版本。违反时：`record_v1_*` 系列测试变红，或缺省字段被静默补值。
+- **装载是唯一过滤点**：`load_boot` / `load_report` 共用一次遍历与 `parse_record`；`AppState::new` 只接收已过滤记录；日志只在启动处写一次（`records::log_skipped`）。违反时：`AppState::new` 里出现 `check_invariants`，或运行期重读时 `run.log` 增长。
+- **不变量读写共用**：`check_invariants` 同时是写门与读门，违反写不进盘、读进 `skipped`；`attempt_count <= attempts.len()`（不是相等）、时间戳有序。`Failed => error` 不是不变量（没有 PRD/TECH 依据）。违反时：`load_all_reports_inconsistent_record` 或 `write_rejects_inconsistent_record` 变红。
+- **不可逆就 durable**：终态（`Done` / `NoArtifact` / `Failed` / `Expired`）、进入 `Running`、`task_id` / `batch_id` 走 fsync；draft 导入与中间态不 fsync（已知窗口）。「已持续」只经 `elapsed_since_state` 算，一律夹到非负。违反时：`durable_for_matrix` 与 `done_patch_uses_durable_write` 变红。
 
 ## 数据流
 

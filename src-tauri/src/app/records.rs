@@ -1,24 +1,39 @@
-//! 任务持久化与内存快照。write / delete / write_many 是唯一写入口。
+//! 任务持久化与内存快照。`create_draft` / `create_drafts` / `patch` / `delete` 是唯一写入口；
+//! id 与 seq 只在这里分配，调用方不自造身份，也不自己拼 `logs/` 路径。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 
-use crate::adapters::clock::{Clock, RealClock};
+use crate::adapters::clock::Clock;
 use crate::adapters::fs::{long_path, remove_file_durable, write_atomic, write_atomic_durable};
 use crate::adapters::log::{Level, LogSink};
 use crate::app::config::ConfigStore;
 use crate::app::events::Events;
-use crate::domain::ids::is_valid_id;
+use crate::app::snapshot::{Snapshot, sort_records};
+use crate::domain::ids::{is_valid_id, new_id};
 use crate::domain::problem::Problem;
-use crate::domain::record::{TaskRecord, check_invariants};
+use crate::domain::record::{CURRENT_SCHEMA_VERSION, TaskRecord, check_invariants};
 use crate::domain::spec::Spec;
-use crate::domain::status::{TaskStatus, can_transition};
+use crate::domain::status::{TaskStatus, can_transition, row};
 
+/// 新建一条待发任务的输入。id / seq / 时间戳由 `AppState` 在锁内补齐，调用方不提供。
+#[derive(Debug, Clone)]
+pub struct DraftInput {
+    pub prompt: String,
+    pub model: String,
+    pub resolution: String,
+    pub ratio: Option<String>,
+    pub duration: u32,
+    pub voice: bool,
+    pub images: Vec<Spec>,
+}
+
+/// 内部变更形状；不导出，调用方只能用 `create_draft` / `create_drafts` / `patch`。
 #[derive(Debug)]
-pub enum Change {
+enum Change {
     Create(TaskRecord),
     Patch(RecordPatch),
 }
@@ -80,12 +95,6 @@ enum EmitMode {
 enum SnapshotMode {
     Update,
     Skip,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SeqCheck {
-    Disk,
-    Prechecked,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -196,96 +205,47 @@ fn apply(record: &mut TaskRecord, patch: RecordPatch, clock: &dyn Clock) {
     record.updated_at = clock.wall_ms();
 }
 
-pub fn durable_for(change: &Change) -> bool {
+/// 写入是否需要 fsync；`Change` 私有，这个判据也不导出。
+///
+/// 判据是"不可逆结果必须持久，中间态重算即可"：终态、进入 `Running`（花钱边界）、
+/// `task_id` / `batch_id`（上游与批次已经存在）都要 fsync；`Pending` / `Submitting` /
+/// `Timeout` / `DownloadFailed` 这些能重来的中间态不 fsync。
+fn durable_for(change: &Change) -> bool {
     match change {
-        Change::Create(record) => record.status != TaskStatus::Draft,
+        // `write_locked` 拒绝非 Draft 的 Create，所以这条分支只可能是 draft：
+        // draft 不是花钱边界 —— 丢了重新导入即可。
+        Change::Create(_) => false,
         Change::Patch(patch) => {
-            patch.status == Some(TaskStatus::Running)
-                || patch.task_id.is_some()
-                || patch.batch_id.is_some()
+            let status_irreversible = patch
+                .status
+                .is_some_and(|status| status == TaskStatus::Running || row(status).terminal);
+            status_irreversible || patch.task_id.is_some() || patch.batch_id.is_some()
         }
     }
 }
 
-pub struct Snapshot {
-    inner: RwLock<Arc<Vec<TaskRecord>>>,
-}
 
-impl Default for Snapshot {
-    fn default() -> Self {
-        Self {
-            inner: RwLock::new(Arc::new(Vec::new())),
-        }
-    }
-}
-
-impl Snapshot {
-    pub fn load(&self) -> Arc<Vec<TaskRecord>> {
-        Arc::clone(&self.inner.read().unwrap_or_else(|error| error.into_inner()))
-    }
-
-    pub fn upsert(&self, record: TaskRecord) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let records = Arc::make_mut(&mut guard);
-        records.retain(|existing| existing.id != record.id);
-        records.push(record);
-        sort_records(records);
-    }
-
-    pub fn merge(&self, records: Vec<TaskRecord>) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        let current = Arc::make_mut(&mut guard);
-        for record in records {
-            current.retain(|existing| existing.id != record.id);
-            current.push(record);
-        }
-        sort_records(current);
-    }
-
-    pub fn remove(&self, id: &str) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
-        Arc::make_mut(&mut guard).retain(|record| record.id != id);
-    }
-
-    pub fn replace_all(&self, mut records: Vec<TaskRecord>) {
-        sort_records(&mut records);
-        *self
-            .inner
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(records);
-    }
-}
-
-fn sort_records(records: &mut [TaskRecord]) {
-    records.sort_by(|a, b| {
-        (a.created_at, a.seq.unwrap_or(u32::MAX), &a.id).cmp(&(
-            b.created_at,
-            b.seq.unwrap_or(u32::MAX),
-            &b.id,
-        ))
-    });
+/// 身份水位：只有持锁的写者能分配 id / seq。启动时从 `BootIndex` 装入，删除不回退。
+#[derive(Debug, Default)]
+struct Watermark {
+    taken_ids: HashSet<String>,
+    next_seq: u32,
 }
 
 pub struct AppState {
-    pub root: PathBuf,
+    /// 私有：路径只能经本模块的 helper 拼，外部不许绕过写入口自己写 `logs/`。
+    root: PathBuf,
     pub config: ConfigStore,
     pub snapshot: Snapshot,
     pub events: Events,
     pub log: LogSink,
     pub clock: Arc<dyn Clock>,
-    write_lock: Mutex<()>,
+    /// 写锁与身份水位是同一把锁：持锁才能分配 id / seq，也才能落盘。
+    write_lock: Mutex<Watermark>,
 }
 
 impl AppState {
+    /// 只接收装载器过滤好的记录与启动水位；这里不再跑不变量、不再二次过滤。
     pub fn new(
         root: PathBuf,
         config: ConfigStore,
@@ -293,22 +253,10 @@ impl AppState {
         log: LogSink,
         clock: Arc<dyn Clock>,
         records: Vec<TaskRecord>,
+        index: BootIndex,
     ) -> Self {
-        let now = clock.wall_ms();
-        let mut good = Vec::new();
-        for record in records {
-            match check_invariants(&record, now) {
-                Ok(()) => good.push(record),
-                Err(problem) => log.line(
-                    Level::Warn,
-                    &record.id,
-                    "invariant",
-                    &[("msg", &problem.message)],
-                ),
-            }
-        }
         let snapshot = Snapshot::default();
-        snapshot.replace_all(good);
+        snapshot.replace_all(records);
 
         Self {
             root,
@@ -317,29 +265,80 @@ impl AppState {
             events,
             log,
             clock,
-            write_lock: Mutex::new(()),
+            write_lock: Mutex::new(Watermark {
+                taken_ids: index.taken_ids,
+                // 删除不回退水位；重启时从幸存的 `logs/` 重算，被删记录的 seq 才自然释放。
+                next_seq: index.max_seq.map_or(0, |max| max.saturating_add(1)),
+            }),
         }
     }
 
-    pub fn write(&self, id: &str, change: Change) -> Result<TaskRecord, Problem> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        self.write_locked(
-            id,
-            change,
+    /// 新建一条待发任务：id / seq 在锁内分配，写成功后水位才推进。
+    pub fn create_draft(&self, input: DraftInput) -> Result<TaskRecord, Problem> {
+        let mut guard = self.lock();
+        // 水位到顶时宁可拒绝：`saturating_add` 会把水位卡在同一个值，再分配就撞 seq。
+        if guard.next_seq == u32::MAX {
+            return Err(Problem::internal_at(self.clock.wall_ms(), "seq 已用尽"));
+        }
+        let record = self.draft_record(input, &guard.taken_ids, &HashSet::new(), guard.next_seq);
+        let id = record.id.clone();
+        let written = self.write_locked(
+            &id,
+            Change::Create(record),
             EmitMode::Changed,
             SnapshotMode::Update,
-            SeqCheck::Disk,
+            None,
+        )?;
+        guard.taken_ids.insert(id);
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        Ok(written)
+    }
+
+    /// 批量新建待发任务：seq 从水位连续分配，写成功的才推进；中途失败返回已写部分。
+    pub fn create_drafts(
+        &self,
+        inputs: Vec<DraftInput>,
+    ) -> Result<Vec<TaskRecord>, BulkWriteError> {
+        let mut guard = self.lock();
+        // 整批要占的 seq 必须能表达，否则最后一条会溢出并撞上前一条。
+        if u64::from(guard.next_seq) + inputs.len() as u64 > u64::from(u32::MAX) {
+            return Err(BulkWriteError {
+                written: Vec::new(),
+                problem: Problem::internal_at(self.clock.wall_ms(), "seq 已用尽"),
+            });
+        }
+        let mut planned = Vec::with_capacity(inputs.len());
+        let mut reserved = HashSet::new();
+        for input in inputs {
+            let seq = guard.next_seq.saturating_add(planned.len() as u32);
+            let record = self.draft_record(input, &guard.taken_ids, &reserved, seq);
+            reserved.insert(record.id.clone());
+            planned.push(record);
+        }
+
+        self.write_batch_prechecked(&mut guard, planned)
+    }
+
+    /// 就地更新一条已有记录：命中快照就不读盘，未命中才回退 `load_one`。
+    pub fn patch(&self, id: &str, patch: RecordPatch) -> Result<TaskRecord, Problem> {
+        let _guard = self.lock();
+        // 命中只复制这一条记录（不是整表），再交给写门校验并落盘。
+        let cached = self
+            .snapshot
+            .get(id)
+            .map(|record| record.as_ref().clone());
+        self.write_locked(
+            id,
+            Change::Patch(patch),
+            EmitMode::Changed,
+            SnapshotMode::Update,
+            cached,
         )
     }
 
+    /// 删除不回退 `next_seq`，也不从 `taken_ids` 移除：进程内 id / seq 不复用。
     pub fn delete(&self, id: &str) -> Result<(), Problem> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = self.lock();
         let now = self.clock.wall_ms();
         if !is_valid_id(id) {
             return Err(Problem::invalid_at(now, "id 非法"));
@@ -355,19 +354,104 @@ impl AppState {
         Ok(())
     }
 
-    pub fn write_many(&self, records: Vec<TaskRecord>) -> Result<Vec<TaskRecord>, BulkWriteError> {
-        let _guard = self
-            .write_lock
+    /// 锁中毒继续用内部值：一个 panic 的写者不该让后续写入永久失败。
+    fn lock(&self) -> std::sync::MutexGuard<'_, Watermark> {
+        self.write_lock
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let now = self.clock.wall_ms();
-        let mut records = records;
+            .unwrap_or_else(|error| error.into_inner())
+    }
 
-        if let Some(problem) = self.prepare_batch(&mut records, now) {
-            return Err(BulkWriteError {
-                written: Vec::new(),
-                problem,
-            });
+    /// 把输入补齐成一条完整 Draft；id 避开进程内已占用与批内已预留，seq 由调用方给。
+    fn draft_record(
+        &self,
+        input: DraftInput,
+        taken: &HashSet<String>,
+        reserved: &HashSet<String>,
+        seq: u32,
+    ) -> TaskRecord {
+        let id = loop {
+            let candidate = new_id(taken);
+            if !reserved.contains(&candidate) {
+                break candidate;
+            }
+        };
+        let now = self.clock.wall_ms();
+        TaskRecord {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            id,
+            batch_id: None,
+            task_id: None,
+            status: TaskStatus::Draft,
+            seq: Some(seq),
+            prompt: input.prompt,
+            model: input.model,
+            resolution: input.resolution,
+            ratio: input.ratio,
+            duration: input.duration,
+            voice: input.voice,
+            images: input.images,
+            files: Vec::new(),
+            files_missing: false,
+            relocated_from: None,
+            lost: false,
+            error: None,
+            attempts: Vec::new(),
+            attempt_count: 0,
+            upload_attempts: 0,
+            download_attempts: 0,
+            timeout_count: 0,
+            busy_retries: 0,
+            gone_count: 0,
+            ready_at: 0,
+            snapshot: None,
+            created_at: now,
+            submitted_at: None,
+            state_since_wall: now,
+            state_since_mono: Some(self.clock.mono_ms()),
+            updated_at: now,
+        }
+    }
+
+    /// 批次写入：只做内存预检（id / seq 唯一、主体与不变量），一次目录都不读。
+    fn write_batch_prechecked(
+        &self,
+        guard: &mut Watermark,
+        records: Vec<TaskRecord>,
+    ) -> Result<Vec<TaskRecord>, BulkWriteError> {
+        let now = self.clock.wall_ms();
+        let mut ids = HashSet::new();
+        let mut seqs = HashSet::new();
+        for record in &records {
+            if !ids.insert(record.id.clone()) {
+                return Err(BulkWriteError {
+                    written: Vec::new(),
+                    problem: Problem::invalid_at(now, "批次内 id 重复"),
+                });
+            }
+            let Some(seq) = record.seq else {
+                return Err(BulkWriteError {
+                    written: Vec::new(),
+                    problem: Problem::invalid_at(now, "draft 必须有 seq"),
+                });
+            };
+            if !seqs.insert(seq) {
+                return Err(BulkWriteError {
+                    written: Vec::new(),
+                    problem: Problem::invalid_at(now, "批次内 seq 重复"),
+                });
+            }
+            if let Err(problem) = check_subjects(record, now) {
+                return Err(BulkWriteError {
+                    written: Vec::new(),
+                    problem,
+                });
+            }
+            if let Err(problem) = check_invariants(record, now) {
+                return Err(BulkWriteError {
+                    written: Vec::new(),
+                    problem,
+                });
+            }
         }
 
         let mut written = Vec::new();
@@ -378,27 +462,35 @@ impl AppState {
                 Change::Create(record),
                 EmitMode::Suppress,
                 SnapshotMode::Skip,
-                SeqCheck::Prechecked,
+                None,
             ) {
-                Ok(record) => written.push(record),
+                Ok(record) => {
+                    guard.taken_ids.insert(id);
+                    guard.next_seq = guard.next_seq.saturating_add(1);
+                    written.push(record);
+                }
                 Err(problem) => {
-                    if !written.is_empty() {
-                        self.snapshot.merge(written.clone());
-                        self.events.bulk_changed();
-                    }
+                    self.finish_batch(&written);
                     return Err(BulkWriteError { written, problem });
                 }
             }
         }
-
-        if !written.is_empty() {
-            self.snapshot.merge(written.clone());
-            self.events.bulk_changed();
-        }
+        self.finish_batch(&written);
         Ok(written)
     }
 
+    /// 整批只合并一次快照、只发一次 `BulkChanged`。
+    fn finish_batch(&self, written: &[TaskRecord]) {
+        if written.is_empty() {
+            return;
+        }
+        self.snapshot.merge(written.to_vec());
+        self.events.bulk_changed();
+    }
+
     pub fn load_one(&self, id: &str) -> Result<TaskRecord, Problem> {
+        #[cfg(test)]
+        LOAD_ONE_CALLS.with(|count| count.set(count.get() + 1));
         let now = self.clock.wall_ms();
         if !is_valid_id(id) {
             return Err(Problem::invalid_at(now, "id 非法"));
@@ -411,23 +503,33 @@ impl AppState {
                 Problem::storage_at(now, "读取任务失败", Some(error.to_string()))
             }
         })?;
-        let record: TaskRecord = serde_json::from_str(&text)
-            .map_err(|error| Problem::invalid_at(now, format!("任务 JSON 无效: {error}")))?;
+        let record = parse_record(&text).map_err(|(reason, detail)| match reason {
+            SkipReason::UnsupportedSchema => {
+                Problem::invalid_at(now, format!("任务 schema 版本不支持: {detail}"))
+            }
+            SkipReason::UnknownField => {
+                Problem::invalid_at(now, format!("任务 JSON 含未知字段: {detail}"))
+            }
+            _ => Problem::invalid_at(now, format!("任务 JSON 无效: {detail}")),
+        })?;
         check_invariants(&record, now)?;
         Ok(record)
     }
 
-    pub fn load_all(&self) -> Result<Vec<TaskRecord>, Problem> {
-        load_all(&self.root, &self.log)
+    /// 运行期重读：只返回报告 —— 不改快照、不装入也不改写启动水位、不写日志。
+    /// 要拿报告刷新界面由调用方决定；这里不许偷偷替换快照。
+    pub fn load_all(&self) -> Result<LoadReport, Problem> {
+        load_report(&self.root, self.clock.wall_ms())
     }
 
+    /// 落盘的唯一实作。Create 的 id / seq 由水位保证，不查盘；Patch 自带 seq 时才查盘。
     fn write_locked(
         &self,
         id: &str,
         change: Change,
         emit: EmitMode,
         snapshot: SnapshotMode,
-        seq_check: SeqCheck,
+        cached: Option<TaskRecord>,
     ) -> Result<TaskRecord, Problem> {
         let now = self.clock.wall_ms();
         if !is_valid_id(id) {
@@ -446,22 +548,19 @@ impl AppState {
                 if long_path(&record_path(&self.root, id)).exists() {
                     return Err(Problem::internal_at(now, "id 已存在"));
                 }
-                if record.seq.is_some() && seq_check == SeqCheck::Disk {
-                    let disk = self.disk_seqs()?;
-                    if seq_taken(&disk, Some(id), record.seq.unwrap()) {
-                        return Err(Problem::internal_at(now, "seq 已存在"));
-                    }
-                }
                 check_subjects(&record, now)?;
                 check_invariants(&record, now)?;
                 record
             }
             Change::Patch(patch) => {
                 let sets_seq = patch.seq.is_some();
-                let mut record = self.load_one(id)?;
+                let mut record = match cached {
+                    Some(record) => record,
+                    None => self.load_one(id)?,
+                };
                 let from = record.status;
                 apply(&mut record, patch, self.clock.as_ref());
-                if sets_seq && seq_check == SeqCheck::Disk {
+                if sets_seq {
                     let disk = self.disk_seqs()?;
                     if seq_taken(&disk, Some(id), record.seq.unwrap()) {
                         return Err(Problem::internal_at(now, "seq 已存在"));
@@ -489,72 +588,13 @@ impl AppState {
         Ok(record)
     }
 
-    fn prepare_batch(&self, records: &mut Vec<TaskRecord>, now: u64) -> Option<Problem> {
-        let disk = match self.disk_seqs() {
-            Ok(records) => records,
-            Err(problem) => return Some(problem),
-        };
-        let all_none = records.iter().all(|record| record.seq.is_none());
-        let all_some = records.iter().all(|record| record.seq.is_some());
-        if !all_none && !all_some {
-            return Some(Problem::invalid_at(now, "seq 必须全空或全有值"));
-        }
-
-        if all_none {
-            let start = disk
-                .iter()
-                .filter_map(|record| record.seq)
-                .max()
-                .map(|value| value.saturating_add(1))
-                .unwrap_or(0);
-            for (index, record) in records.iter_mut().enumerate() {
-                record.seq = Some(start.saturating_add(index as u32));
-            }
-        } else {
-            let mut seen = HashSet::new();
-            for record in records.iter() {
-                if !seen.insert(record.seq.unwrap()) {
-                    return Some(Problem::invalid_at(now, "批次内 seq 重复"));
-                }
-            }
-        }
-
-        let mut ids = HashSet::new();
-        for record in records.iter() {
-            if record.status != TaskStatus::Draft {
-                return Some(Problem::invalid_at(now, "write_many 只接受 Draft"));
-            }
-            if !is_valid_id(&record.id) {
-                return Some(Problem::invalid_at(now, "id 非法"));
-            }
-            if !ids.insert(record.id.clone()) {
-                return Some(Problem::invalid_at(now, "批次内 id 重复"));
-            }
-            if long_path(&record_path(&self.root, &record.id)).exists() {
-                return Some(Problem::invalid_at(now, "id 已存在"));
-            }
-            if let Some(seq) = record.seq {
-                if seq_taken(&disk, None, seq) {
-                    return Some(Problem::invalid_at(now, "seq 已存在"));
-                }
-            }
-            if let Err(problem) = check_subjects(record, now) {
-                return Some(problem);
-            }
-            if let Err(problem) = check_invariants(record, now) {
-                return Some(problem);
-            }
-        }
-        None
-    }
-
     fn disk_seqs(&self) -> Result<Vec<SeqEntry>, Problem> {
         let now = self.clock.wall_ms();
         let dir = long_path(&self.root.join("logs"));
         if !dir.exists() {
             return Ok(Vec::new());
         }
-        let entries = std::fs::read_dir(&dir).map_err(|error| {
+        let entries = read_dir(&dir).map_err(|error| {
             Problem::storage_at(now, "读取 logs 目录失败", Some(error.to_string()))
         })?;
         let mut result = Vec::new();
@@ -620,24 +660,130 @@ fn check_subjects(record: &TaskRecord, now: u64) -> Result<(), Problem> {
     Ok(())
 }
 
-pub fn record_path(root: &Path, id: &str) -> PathBuf {
+fn record_path(root: &Path, id: &str) -> PathBuf {
     root.join("logs").join(format!("{id}.json"))
 }
 
-/// 启动恢复与运行期重读的唯一入口；坏文件跳过并记日志。
-pub fn load_all(root: &Path, log: &LogSink) -> Result<Vec<TaskRecord>, Problem> {
-    load_records(root, log, RealClock.wall_ms())
+/// 读 `logs/` 目录的唯一 helper；测试用它证明创建路径不扫盘。
+fn read_dir(dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    READ_DIR_CALLS.with(|count| count.set(count.get() + 1));
+    std::fs::read_dir(dir)
 }
 
-fn load_records(root: &Path, log: &LogSink, now: u64) -> Result<Vec<TaskRecord>, Problem> {
-    let dir = long_path(&root.join("logs"));
-    if !dir.exists() {
-        return Ok(Vec::new());
+#[cfg(test)]
+std::thread_local! {
+    static READ_DIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn read_dir_calls() -> usize {
+    READ_DIR_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_read_dir_calls() {
+    READ_DIR_CALLS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// 与 `FailMode` 同性质：只为证明 Patch 命中快照时没有读盘。
+    static LOAD_ONE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn load_one_calls() -> usize {
+    LOAD_ONE_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_load_one_calls() {
+    LOAD_ONE_CALLS.with(|count| count.set(0));
+}
+
+/// 一条被跳过的记录。诊断的唯一形状：文件留在原地，不补默认、不重写。
+#[derive(Debug, Clone)]
+pub struct SkippedRecord {
+    /// 从文件名取；文件名不是合法 id 时为 None。
+    pub id: Option<String>,
+    pub path: PathBuf,
+    pub reason: SkipReason,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    ReadFailed,
+    ParseFailed,
+    UnknownField,
+    UnsupportedSchema,
+    Invariant,
+}
+
+impl SkipReason {
+    /// 日志事件名，只落在既有白名单里，不新增字段。
+    fn event(self) -> &'static str {
+        match self {
+            Self::ReadFailed => "read_failed",
+            Self::ParseFailed | Self::UnknownField | Self::UnsupportedSchema => "parse_failed",
+            Self::Invariant => "invariant",
+        }
     }
 
-    let entries = std::fs::read_dir(&dir)
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadFailed => "read_failed",
+            Self::ParseFailed => "parse_failed",
+            Self::UnknownField => "unknown_field",
+            Self::UnsupportedSchema => "unsupported_schema",
+            Self::Invariant => "invariant",
+        }
+    }
+}
+
+/// 一次装载的结论：好记录 + 跳过清单。启动与运行期重读共用这一个形状。
+#[derive(Debug, Default)]
+pub struct LoadReport {
+    pub records: Vec<TaskRecord>,
+    pub skipped: Vec<SkippedRecord>,
+}
+
+/// 启动水位：只由 `load_boot` 产出并装入 `AppState`；运行期重读不携带、不改写它。
+#[derive(Debug, Default)]
+pub struct BootIndex {
+    /// 不做 `is_valid_id` 之外的存在性判断：坏 JSON 的合法文件名也占位。
+    pub taken_ids: HashSet<String>,
+    pub max_seq: Option<u32>,
+}
+
+pub struct BootLoad {
+    pub report: LoadReport,
+    pub index: BootIndex,
+}
+
+/// 启动装载：好记录、跳过清单、水位由同一次目录遍历产出。只出报告，不写日志。
+pub(crate) fn load_boot(root: &Path, now: u64) -> Result<BootLoad, Problem> {
+    let (report, index) = scan_logs(root, now)?;
+    Ok(BootLoad { report, index })
+}
+
+/// 运行期重读：只给 `AppState::load_all` 用，不产出也不改写水位、不写日志。
+fn load_report(root: &Path, now: u64) -> Result<LoadReport, Problem> {
+    Ok(scan_logs(root, now)?.0)
+}
+
+/// 唯一过滤点：读路径与 `load_one` 共用 `parse_record`，这里只把失败收成 `SkippedRecord`。
+fn scan_logs(root: &Path, now: u64) -> Result<(LoadReport, BootIndex), Problem> {
+    let dir = long_path(&root.join("logs"));
+    let mut report = LoadReport::default();
+    let mut index = BootIndex::default();
+    if !dir.exists() {
+        return Ok((report, index));
+    }
+
+    let entries = read_dir(&dir)
         .map_err(|error| Problem::storage_at(now, "读取 logs 目录失败", Some(error.to_string())))?;
-    let mut records = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|error| {
             Problem::storage_at(now, "读取日志目录项失败", Some(error.to_string()))
@@ -646,51 +792,106 @@ fn load_records(root: &Path, log: &LogSink, now: u64) -> Result<Vec<TaskRecord>,
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let code = short_code(&path);
+        let id = file_id(&path);
+        if let Some(id) = &id {
+            index.taken_ids.insert(id.clone());
+        }
+
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
-                log.line(
-                    Level::Warn,
-                    code,
-                    "read_failed",
-                    &[("detail", &error.to_string())],
-                );
+                report.skipped.push(SkippedRecord {
+                    id,
+                    path,
+                    reason: SkipReason::ReadFailed,
+                    detail: error.to_string(),
+                });
                 continue;
             }
         };
-        let record: TaskRecord = match serde_json::from_str(&text) {
+        let record = match parse_record(&text) {
             Ok(record) => record,
-            Err(error) => {
-                log.line(
-                    Level::Warn,
-                    code,
-                    "parse_failed",
-                    &[("detail", &error.to_string())],
-                );
+            Err((reason, detail)) => {
+                report.skipped.push(SkippedRecord {
+                    id,
+                    path,
+                    reason,
+                    detail,
+                });
                 continue;
             }
         };
+        // 解析得出 seq 就抬水位；即使随后不变量失败，这个 seq 也已被占用。
+        if let Some(seq) = record.seq {
+            index.max_seq = Some(index.max_seq.map_or(seq, |max| max.max(seq)));
+        }
         match check_invariants(&record, now) {
-            Ok(()) => records.push(record),
-            Err(problem) => log.line(
-                Level::Warn,
-                &record.id,
-                "invariant",
-                &[("msg", &problem.message)],
-            ),
+            Ok(()) => report.records.push(record),
+            Err(problem) => report.skipped.push(SkippedRecord {
+                id,
+                path,
+                reason: SkipReason::Invariant,
+                detail: problem.message,
+            }),
         }
     }
-    sort_records(&mut records);
-    Ok(records)
+
+    sort_records(&mut report.records);
+    Ok((report, index))
+}
+
+/// 启动处把跳过清单逐条写进 `run.log`；装载器只出报告，重读不重复写。
+pub fn log_skipped(log: &LogSink, skipped: &[SkippedRecord]) {
+    for record in skipped {
+        let code = record.id.as_deref().unwrap_or("");
+        match record.reason {
+            SkipReason::Invariant => {
+                log.line(Level::Warn, code, "invariant", &[("msg", &record.detail)])
+            }
+            reason => {
+                let detail = format!("{}: {}", reason.as_str(), record.detail);
+                log.line(Level::Warn, code, reason.event(), &[("detail", &detail)]);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VersionProbe {
+    schema_version: Option<u32>,
+}
+
+/// 唯一解析入口：探针先读版本，不支持的范围在严格解析之前就被拒。
+fn parse_record(text: &str) -> Result<TaskRecord, (SkipReason, String)> {
+    let probe: VersionProbe =
+        serde_json::from_str(text).map_err(|error| (SkipReason::ParseFailed, error.to_string()))?;
+    let version = probe.schema_version.unwrap_or(CURRENT_SCHEMA_VERSION);
+    // 0 不是任何已发布的版本；允许它落进 v1 严格解析等于把坏版本号洗成合法记录。
+    if version == 0 || version > CURRENT_SCHEMA_VERSION {
+        return Err((
+            SkipReason::UnsupportedSchema,
+            format!("schemaVersion {version} 不在支持范围 1..={CURRENT_SCHEMA_VERSION}"),
+        ));
+    }
+    serde_json::from_str(text).map_err(|error| {
+        let detail = error.to_string();
+        // serde_json 不区分“未知字段”和“缺字段”（同为 Data 类），只能看固定文案。
+        let reason = if detail.contains("unknown field") {
+            SkipReason::UnknownField
+        } else {
+            SkipReason::ParseFailed
+        };
+        (reason, detail)
+    })
 }
 
 /// 文件名就是记录 id；坏 JSON 也能从文件名拿到日志短码。
-fn short_code(path: &Path) -> &str {
+fn file_id(path: &Path) -> Option<String> {
     path.file_stem()
         .and_then(|value| value.to_str())
         .filter(|value| is_valid_id(value))
-        .unwrap_or("")
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -707,7 +908,7 @@ mod tests {
     use crate::app::config::ConfigStore;
     use crate::app::events::{Event, EventSink, Events};
     use crate::domain::problem::{Problem, ProblemKind, Subject};
-    use crate::domain::record::TaskSnapshot;
+    use crate::domain::record::{FileEntry, TaskSnapshot};
 
     use super::*;
 
@@ -740,6 +941,7 @@ mod tests {
 
     fn draft(id: &str) -> TaskRecord {
         TaskRecord {
+            schema_version: CURRENT_SCHEMA_VERSION,
             id: id.into(),
             batch_id: None,
             task_id: None,
@@ -774,15 +976,6 @@ mod tests {
         }
     }
 
-    fn non_draft(status: TaskStatus) -> TaskRecord {
-        let mut record = draft("b7d21f04");
-        record.status = status;
-        record.seq = None;
-        record.snapshot = Some(snapshot());
-        record.task_id = Some("2127604932748652544".into());
-        record
-    }
-
     fn transient_problem() -> Problem {
         Problem {
             kind: ProblemKind::Invalid,
@@ -797,20 +990,41 @@ mod tests {
         }
     }
 
-    fn harness() -> Harness {
-        let dir = TempDir::new("records");
-        fs::create_dir_all(dir.path().join("data")).unwrap();
-        fs::create_dir_all(dir.path().join("logs")).unwrap();
-        let clock = Arc::new(FakeClock::new(1_000, 2_000));
+    fn input() -> DraftInput {
+        DraftInput {
+            prompt: "测试".into(),
+            model: "GEMINI_OMNI_FLASH_1_1".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+            images: vec![],
+        }
+    }
+
+    /// 真实启动路径：先装载 `logs/`，再用水位重建 `AppState`。
+    fn boot_state(dir: &Path) -> (Arc<AppState>, Arc<Mutex<Vec<Event>>>) {
+        let log = LogSink::new(dir.join("logs/run.log"));
+        let BootLoad { report, index } = load_boot(dir, 1_000).unwrap();
+        log_skipped(&log, &report.skipped);
         let events = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(AppState::new(
-            dir.path().to_path_buf(),
-            ConfigStore::load(dir.path()).unwrap(),
+            dir.to_path_buf(),
+            ConfigStore::load(dir).unwrap(),
             Events::new(Arc::new(RecordingSink(events.clone()))),
-            LogSink::new(dir.path().join("logs/run.log")),
-            clock.clone(),
-            vec![],
+            log,
+            Arc::new(FakeClock::new(1_000, 2_000)),
+            report.records,
+            index,
         ));
+        reset_read_dir_calls();
+        (state, events)
+    }
+
+    fn harness_at(dir: TempDir) -> Harness {
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let (state, events) = boot_state(dir.path());
         Harness {
             _dir: dir,
             state,
@@ -818,9 +1032,14 @@ mod tests {
         }
     }
 
-    fn write_draft(h: &Harness, record: TaskRecord) -> TaskRecord {
-        let id = record.id.clone();
-        h.state.write(&id, Change::Create(record)).unwrap()
+    fn harness() -> Harness {
+        harness_at(TempDir::new("records"))
+    }
+
+    /// 读水位：与写者共用同一把锁，读到的是某一刻的一致快照。
+    fn watermark(h: &Harness) -> (HashSet<String>, u32) {
+        let guard = h.state.lock();
+        (guard.taken_ids.clone(), guard.next_seq)
     }
 
     fn snapshot_json(h: &Harness) -> serde_json::Value {
@@ -839,31 +1058,75 @@ mod tests {
     #[test]
     fn create_draft_round_trips() {
         let h = harness();
-        let record = write_draft(&h, draft("a3f9c1e2"));
-        let loaded = h.state.load_one("a3f9c1e2").unwrap();
+        let record = h.state.create_draft(input()).unwrap();
+        let loaded = h.state.load_one(&record.id).unwrap();
 
         assert_eq!(record.id, loaded.id);
         assert_eq!(loaded.status, TaskStatus::Draft);
+        assert_eq!(loaded.seq, Some(0));
+        assert!(
+            h.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, Event::Changed { .. })),
+            "创建成功后应发一次 Changed"
+        );
         assert!(loaded.snapshot.is_none());
         assert!(loaded.state_since_mono.is_none());
-        assert!(record_path(&h.state.root, "a3f9c1e2").exists());
+        assert!(record_path(&h.state.root, &record.id).exists());
     }
 
     #[test]
-    fn duplicate_id_rejected() {
+    fn create_draft_allocates_valid_id_and_seq() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        let error = h
-            .state
-            .write("a3f9c1e2", Change::Create(draft("a3f9c1e2")))
-            .unwrap_err();
-        assert!(error.message.contains("id"));
+        let (taken_before, next_before) = watermark(&h);
+        assert_eq!(next_before, 0);
+
+        let record = h.state.create_draft(input()).unwrap();
+
+        assert!(is_valid_id(&record.id), "id 不合规: {}", record.id);
+        assert!(
+            !taken_before.contains(&record.id),
+            "新 id 不得是启动时已占用的 id"
+        );
+        assert!(
+            watermark(&h).0.contains(&record.id),
+            "创建后 id 必须占位"
+        );
+        assert_eq!(record.seq, Some(0), "seq 应等于启动水位");
+        assert_eq!(watermark(&h).1, 1);
+    }
+
+    #[test]
+    fn create_draft_uses_startup_seq_watermark() {
+        let dir = TempDir::new("records-watermark");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let mut existing = draft("a3f9c1e2");
+        existing.seq = Some(5);
+        write_value(
+            &dir.path().join("logs/a3f9c1e2.json"),
+            &serde_json::to_value(&existing).unwrap(),
+        );
+
+        let h = harness_at(dir);
+        assert_eq!(watermark(&h).1, 6);
+
+        let calls_before = read_dir_calls();
+        let record = h.state.create_draft(input()).unwrap();
+
+        assert_eq!(record.seq, Some(6), "seq 应接着启动算出的 max_seq + 1");
+        assert_eq!(
+            read_dir_calls(),
+            calls_before,
+            "创建路径不得读 logs/ 目录，否则省下的扫盘会被原样加回来"
+        );
     }
 
     #[test]
     fn patch_clear_clears_fields() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
+        let record = h.state.create_draft(input()).unwrap();
         let patch = RecordPatch {
             status: Some(TaskStatus::Pending),
             snapshot: Some(snapshot()),
@@ -877,7 +1140,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let record = h.state.write("a3f9c1e2", Change::Patch(patch)).unwrap();
+        let record = h.state.patch(&record.id, patch).unwrap();
 
         assert_eq!(record.status, TaskStatus::Pending);
         assert!(record.task_id.is_none());
@@ -890,8 +1153,8 @@ mod tests {
     #[test]
     fn write_rejects_illegal_transition() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        let path = record_path(&h.state.root, "a3f9c1e2");
+        let record = h.state.create_draft(input()).unwrap();
+        let path = record_path(&h.state.root, &record.id);
         let bytes = fs::read(&path).unwrap();
         let snapshot_before = snapshot_json(&h);
         let monos_before = snapshot_monos(&h);
@@ -901,7 +1164,7 @@ mod tests {
             status: Some(TaskStatus::Done),
             ..Default::default()
         };
-        assert!(h.state.write("a3f9c1e2", Change::Patch(patch)).is_err());
+        assert!(h.state.patch(&record.id, patch).is_err());
 
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(snapshot_json(&h), snapshot_before);
@@ -912,8 +1175,8 @@ mod tests {
     #[test]
     fn write_failed_emits_nothing() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        let path = record_path(&h.state.root, "a3f9c1e2");
+        let record = h.state.create_draft(input()).unwrap();
+        let path = record_path(&h.state.root, &record.id);
         let bytes = fs::read(&path).unwrap();
         let snapshot_before = snapshot_json(&h);
         let monos_before = snapshot_monos(&h);
@@ -921,12 +1184,12 @@ mod tests {
 
         assert!(
             h.state
-                .write(
-                    "a3f9c1e2",
-                    Change::Patch(RecordPatch {
+                .patch(
+                    &record.id,
+                    RecordPatch {
                         status: Some(TaskStatus::Done),
                         ..Default::default()
-                    }),
+                    },
                 )
                 .is_err()
         );
@@ -942,7 +1205,7 @@ mod tests {
             ..Default::default()
         };
         set_fail_mode(FailMode::BeforeRename);
-        let result = h.state.write("a3f9c1e2", Change::Patch(patch));
+        let result = h.state.patch(&record.id, patch);
         clear_fail_mode();
 
         assert!(result.is_err());
@@ -952,12 +1215,8 @@ mod tests {
         assert_eq!(snapshot_monos(&h), monos_before);
 
         let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let mut b = draft("b7d21f04");
-        b.seq = None;
         set_fail_mode(FailMode::FailAfterWrites(1));
-        let error = h.state.write_many(vec![a, b]).unwrap_err();
+        let error = h.state.create_drafts(vec![input(), input()]).unwrap_err();
         clear_fail_mode();
 
         assert_eq!(error.written.len(), 1);
@@ -979,42 +1238,9 @@ mod tests {
     }
 
     #[test]
-    fn write_rejects_id_mismatch() {
-        let h = harness();
-        let record = draft("b7d21f04");
-        assert!(h.state.write("a3f9c1e2", Change::Create(record)).is_err());
-    }
-
-    #[test]
-    fn write_rejects_duplicate_seq() {
-        let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        assert!(
-            h.state
-                .write("b7d21f04", Change::Create(draft("b7d21f04")))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn write_rejects_invalid_id_for_patch_delete() {
+    fn delete_rejects_invalid_id() {
         let h = harness();
         assert!(h.state.delete("../x").is_err());
-        assert!(
-            h.state
-                .write("../x", Change::Create(draft("../x")))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn create_rejects_non_draft() {
-        let h = harness();
-        assert!(
-            h.state
-                .write("b7d21f04", Change::Create(non_draft(TaskStatus::Pending)))
-                .is_err()
-        );
     }
 
     #[test]
@@ -1031,64 +1257,125 @@ mod tests {
         assert!(h.state.load_one("a3f9c1e2").is_err());
         assert!(
             h.state
-                .write(
+                .patch(
                     "a3f9c1e2",
-                    Change::Patch(RecordPatch {
+                    RecordPatch {
                         prompt: Some("新".into()),
                         ..Default::default()
-                    }),
+                    },
                 )
                 .is_err()
         );
     }
 
     #[test]
+    fn write_rejects_inconsistent_record() {
+        let h = harness();
+        let record = h.state.create_draft(input()).unwrap();
+        let path = record_path(&h.state.root, &record.id);
+        let bytes = fs::read(&path).unwrap();
+        let events_before = h.events.lock().unwrap().len();
+
+        // attempt_count 涨到 2，但 attempts 仍为空：记录自洽失败。
+        let result = h.state.patch(
+            &record.id,
+            RecordPatch {
+                attempt_count: Some(2),
+                ..Default::default()
+            },
+        );
+
+        let error = result.unwrap_err();
+        assert!(error.message.contains("attempt_count"), "{}", error.message);
+        assert_eq!(fs::read(&path).unwrap(), bytes, "自洽失败不得改文件");
+        assert!(
+            h.state
+                .snapshot
+                .load()
+                .iter()
+                .all(|record| record.attempt_count == 0),
+            "自洽失败不得改快照"
+        );
+        assert_eq!(h.events.lock().unwrap().len(), events_before, "自洽失败不得发事件");
+    }
+
+    #[test]
+    fn load_all_reports_inconsistent_record() {
+        let dir = logs_dir("records-inconsistent");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value["attemptCount"] = serde_json::json!(2);
+        write_value(&dir.path().join("logs/a3f9c1e2.json"), &value);
+
+        let report = load_report(dir.path(), 1_000).unwrap();
+
+        assert!(report.records.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].reason, SkipReason::Invariant);
+        assert!(
+            report.skipped[0].detail.contains("attempt_count"),
+            "跳过原因应指向不变量字段，实际: {}",
+            report.skipped[0].detail
+        );
+    }
+
+    #[test]
     fn write_rejects_transient_subject() {
         let h = harness();
-        let mut record = draft("a3f9c1e2");
-        record.error = Some(transient_problem());
-        assert!(h.state.write("a3f9c1e2", Change::Create(record)).is_err());
+        let record = h.state.create_draft(input()).unwrap();
+
+        let result = h.state.patch(
+            &record.id,
+            RecordPatch {
+                error: Some(transient_problem()),
+                ..Default::default()
+            },
+        );
+
+        assert!(
+            result.is_err(),
+            "Problem.subject 是 DraftOrder 时不得落盘"
+        );
     }
 
     #[test]
     fn retry_patch_is_atomic_and_clears_task_id() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
+        let id = h.state.create_draft(input()).unwrap().id;
         h.state
-            .write(
-                "a3f9c1e2",
-                Change::Patch(RecordPatch {
+            .patch(
+                &id,
+                RecordPatch {
                     status: Some(TaskStatus::Pending),
                     snapshot: Some(snapshot()),
                     clear: vec![Clear::Seq],
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
         h.state
-            .write(
-                "a3f9c1e2",
-                Change::Patch(RecordPatch {
+            .patch(
+                &id,
+                RecordPatch {
                     status: Some(TaskStatus::Submitting),
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
         h.state
-            .write(
-                "a3f9c1e2",
-                Change::Patch(RecordPatch {
+            .patch(
+                &id,
+                RecordPatch {
                     status: Some(TaskStatus::Failed),
                     task_id: Some("2127604932748652544".into()),
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
         let record = h
             .state
-            .write(
-                "a3f9c1e2",
-                Change::Patch(RecordPatch {
+            .patch(
+                &id,
+                RecordPatch {
                     status: Some(TaskStatus::Pending),
                     clear: vec![Clear::TaskId, Clear::Files, Clear::Error],
                     attempt_count: Some(0),
@@ -1097,7 +1384,7 @@ mod tests {
                     busy_retries: Some(0),
                     ready_at: Some(0),
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
 
@@ -1108,78 +1395,28 @@ mod tests {
     #[test]
     fn same_status_patch_does_not_reset_state_since() {
         let h = harness();
-        let before = write_draft(&h, draft("a3f9c1e2"));
+        let before = h.state.create_draft(input()).unwrap();
         let record = h
             .state
-            .write(
-                "a3f9c1e2",
-                Change::Patch(RecordPatch {
+            .patch(
+                &before.id,
+                RecordPatch {
                     prompt: Some("新".into()),
                     ..Default::default()
-                }),
+                },
             )
             .unwrap();
         assert_eq!(record.state_since_wall, before.state_since_wall);
-        assert!(record.state_since_mono.is_none());
-    }
-
-    #[test]
-    fn snapshot_upsert_keeps_order() {
-        let snapshot = Snapshot::default();
-        let mut second = draft("b7d21f04");
-        second.created_at = 2;
-        let mut first = draft("a3f9c1e2");
-        first.created_at = 1;
-        snapshot.upsert(second);
-        snapshot.upsert(first);
-
-        let ids: Vec<_> = snapshot.load().iter().map(|r| r.id.clone()).collect();
-        assert_eq!(ids, vec!["a3f9c1e2", "b7d21f04"]);
-    }
-
-    #[test]
-    fn snapshot_upsert_replaces_when_seq_cleared() {
-        let snapshot = Snapshot::default();
-        snapshot.upsert(draft("a3f9c1e2"));
-        let mut cleared = draft("a3f9c1e2");
-        cleared.seq = None;
-        snapshot.upsert(cleared);
-
-        let records = snapshot.load();
-        assert_eq!(records.len(), 1);
-        assert!(records[0].seq.is_none());
-    }
-
-    #[test]
-    fn snapshot_merge_keeps_order() {
-        let snapshot = Snapshot::default();
-        let mut first = draft("a3f9c1e2");
-        first.created_at = 1;
-        let mut second = draft("b7d21f04");
-        second.created_at = 2;
-        snapshot.merge(vec![second, first]);
-
-        let ids: Vec<_> = snapshot.load().iter().map(|r| r.id.clone()).collect();
-        assert_eq!(ids, vec!["a3f9c1e2", "b7d21f04"]);
-    }
-
-    #[test]
-    fn snapshot_lock_poison_recovers() {
-        let snapshot = Arc::new(Snapshot::default());
-        let poison = Arc::clone(&snapshot);
-        let _ = thread::spawn(move || {
-            let _guard = poison.inner.write().unwrap();
-            panic!("poison snapshot");
-        })
-        .join();
-
-        snapshot.upsert(draft("a3f9c1e2"));
-        assert_eq!(snapshot.load().len(), 1);
+        // 命中快照后 patch 不再读盘，进程内单调钟起点必须原样保留；
+        // 之前断言 None 是"每次都从磁盘读回"的副作用，不是契约。
+        assert_eq!(record.state_since_mono, before.state_since_mono);
+        assert!(record.state_since_mono.is_some());
     }
 
     #[test]
     fn load_all_is_sorted_by_created_at_then_id() {
         let h = harness();
+        // 直接落盘三条不同 created_at 的记录，验读路径的排序，不经过创建入口。
         let mut third = draft("c3f9c1e2");
         third.created_at = 3;
         third.seq = Some(2);
@@ -1189,14 +1426,19 @@ mod tests {
         let mut second = draft("b7d21f04");
         second.created_at = 2;
         second.seq = Some(1);
-        write_draft(&h, third);
-        write_draft(&h, first);
-        write_draft(&h, second);
+        for record in [third, first, second] {
+            fs::write(
+                record_path(&h.state.root, &record.id),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
 
         let ids: Vec<_> = h
             .state
             .load_all()
             .unwrap()
+            .records
             .iter()
             .map(|r| r.id.clone())
             .collect();
@@ -1206,17 +1448,13 @@ mod tests {
     #[test]
     fn load_all_preserves_batch_import_order_by_seq() {
         let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        a.created_at = 10;
-        let mut b = draft("b7d21f04");
-        b.seq = None;
-        b.created_at = 10;
-        h.state.write_many(vec![a, b]).unwrap();
+        let written = h.state.create_drafts(vec![input(), input()]).unwrap();
+        assert_eq!(written[0].seq, Some(0));
+        assert_eq!(written[1].seq, Some(1));
 
-        let records = h.state.load_all().unwrap();
-        assert_eq!(records[0].id, "a3f9c1e2");
-        assert_eq!(records[1].id, "b7d21f04");
+        let records = h.state.load_all().unwrap().records;
+        assert_eq!(records[0].id, written[0].id);
+        assert_eq!(records[1].id, written[1].id);
     }
 
     #[test]
@@ -1231,254 +1469,402 @@ mod tests {
         .unwrap();
 
         assert!(h.state.load_one("a3f9c1e2").is_err());
-        assert!(h.state.load_all().unwrap().is_empty());
+        assert!(h.state.load_all().unwrap().records.is_empty());
+    }
+
+    fn logs_dir(name: &str) -> TempDir {
+        let dir = TempDir::new(name);
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        dir
+    }
+
+    fn write_value(path: &Path, value: &serde_json::Value) -> Vec<u8> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        fs::write(path, &bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn record_future_schema_version_is_skipped_before_strict_parse() {
+        let dir = logs_dir("records-future-schema");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value["schemaVersion"] = serde_json::json!(CURRENT_SCHEMA_VERSION + 1);
+        // 这条未来记录还带未知字段：若先走 v1 严格解析，会报 unknown_field 而不是版本。
+        value["surprise"] = serde_json::json!(true);
+        write_value(&dir.path().join("logs/a3f9c1e2.json"), &value);
+
+        let boot = load_boot(dir.path(), 1_000).unwrap();
+
+        assert!(boot.report.records.is_empty());
+        assert_eq!(boot.report.skipped.len(), 1);
+        assert_eq!(boot.report.skipped[0].reason, SkipReason::UnsupportedSchema);
+        assert!(
+            boot.report.skipped[0].detail.contains("schemaVersion"),
+            "跳过原因应带版本，实际: {}",
+            boot.report.skipped[0].detail
+        );
+    }
+
+    #[test]
+    fn record_schema_version_zero_is_skipped() {
+        let dir = logs_dir("records-schema-zero");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value["schemaVersion"] = serde_json::json!(0);
+        write_value(&dir.path().join("logs/a3f9c1e2.json"), &value);
+
+        let report = load_report(dir.path(), 1_000).unwrap();
+
+        assert!(
+            report.records.is_empty(),
+            "schemaVersion 0 不是已发布版本，不得被当成 v1 收下"
+        );
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].reason, SkipReason::UnsupportedSchema);
+    }
+
+    #[test]
+    fn runtime_load_reports_without_logging() {
+        let h = harness();
+        fs::write(record_path(&h.state.root, "a3f9c1e2"), b"{not json").unwrap();
+
+        let report = h.state.load_all().unwrap();
+
+        assert_eq!(report.skipped.len(), 1);
+        let log_path = h.state.root.join("logs/run.log");
+        let text = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            text.is_empty(),
+            "运行期重读只返回报告，不得重复写日志，实际: {text}"
+        );
+    }
+
+    #[test]
+    fn record_v1_unknown_field_is_skipped() {
+        let dir = logs_dir("records-unknown-field");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value["surprise"] = serde_json::json!(true);
+        write_value(&dir.path().join("logs/a3f9c1e2.json"), &value);
+
+        let report = load_report(dir.path(), 1_000).unwrap();
+
+        assert!(report.records.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].reason, SkipReason::UnknownField);
+        assert!(
+            report.skipped[0].detail.contains("surprise"),
+            "跳过原因应带字段名，实际: {}",
+            report.skipped[0].detail
+        );
+    }
+
+    #[test]
+    fn record_v1_nested_unknown_field_is_skipped() {
+        let base = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        assert!(
+            parse_record(&base.to_string()).is_ok(),
+            "基准记录必须能解析，否则这条测试证明不了嵌套严格"
+        );
+
+        let cases = [
+            (
+                "spec",
+                serde_json::json!([{
+                    "source": { "type": "url", "url": "https://example.com/x.png" },
+                    "kind": "image",
+                    "sizeAtAdmit": null,
+                    "surprise": true
+                }]),
+            ),
+            (
+                "source",
+                serde_json::json!([{
+                    "source": { "type": "url", "url": "https://example.com/x.png", "surprise": true },
+                    "kind": "image",
+                    "sizeAtAdmit": null
+                }]),
+            ),
+            (
+                "fileEntry",
+                serde_json::json!([{ "path": "p", "name": "n", "bytes": 1, "surprise": true }]),
+            ),
+            (
+                "attempt",
+                serde_json::json!([{
+                    "at": 1,
+                    "taskId": null,
+                    "status": "accepted",
+                    "error": null,
+                    "points": 1,
+                    "surprise": true
+                }]),
+            ),
+            (
+                "snapshot",
+                serde_json::json!({
+                    "taskTimeoutMin": 20,
+                    "maxTimeouts": 3,
+                    "pollIntervalSec": 10,
+                    "maxAttempts": 3,
+                    "maxBusyRetries": 1000,
+                    "downloadRetries": 3,
+                    "concurrency": 2,
+                    "takenAt": 1,
+                    "surprise": true
+                }),
+            ),
+            (
+                "problem",
+                serde_json::json!({
+                    "kind": "invalid",
+                    "message": "x",
+                    "detail": null,
+                    "retryable": false,
+                    "field": null,
+                    "allowed": [],
+                    "alternatives": [],
+                    "subject": null,
+                    "at": 1,
+                    "surprise": true
+                }),
+            ),
+        ];
+
+        for (label, nested) in cases {
+            let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+            let field = match label {
+                "spec" | "source" => "images",
+                "fileEntry" => "files",
+                "attempt" => "attempts",
+                "snapshot" => "snapshot",
+                "problem" => "error",
+                other => panic!("未知用例: {other}"),
+            };
+            value[field] = nested;
+
+            let (reason, detail) = parse_record(&value.to_string()).unwrap_err();
+            assert_eq!(
+                reason,
+                SkipReason::UnknownField,
+                "{label} 的嵌套未知字段应报 unknown_field，实际: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_report_lists_missing_field_record() {
+        let dir = logs_dir("records-missing-field");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value.as_object_mut().unwrap().remove("prompt");
+        let path = dir.path().join("logs/a3f9c1e2.json");
+        write_value(&path, &value);
+
+        let report = load_report(dir.path(), 1_000).unwrap();
+
+        assert!(report.records.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        let skipped = &report.skipped[0];
+        assert_eq!(skipped.id.as_deref(), Some("a3f9c1e2"));
+        assert_eq!(skipped.path, path);
+        assert_eq!(skipped.reason, SkipReason::ParseFailed);
+        assert!(
+            skipped.detail.contains("prompt"),
+            "跳过原因应指向缺失字段，实际: {}",
+            skipped.detail
+        );
+    }
+
+    #[test]
+    fn load_report_preserves_skipped_file() {
+        let dir = logs_dir("records-preserve-skipped");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value["surprise"] = serde_json::json!(true);
+        let path = dir.path().join("logs/a3f9c1e2.json");
+        let bytes = write_value(&path, &value);
+
+        let report = load_report(dir.path(), 1_000).unwrap();
+
+        assert_eq!(report.skipped.len(), 1);
+        assert!(path.exists(), "被跳过的文件必须留在原路径");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "跳过时不得补默认或重写文件");
+    }
+
+    #[test]
+    fn boot_index_includes_ids_and_max_seq() {
+        let dir = logs_dir("records-boot-index");
+        let mut existing = draft("a3f9c1e2");
+        existing.seq = Some(5);
+        write_value(
+            &dir.path().join("logs/a3f9c1e2.json"),
+            &serde_json::to_value(&existing).unwrap(),
+        );
+        // 坏 JSON 但文件名合法：id 仍占位。
+        fs::write(dir.path().join("logs/d4d4d4d4.json"), b"{not json").unwrap();
+
+        let boot = load_boot(dir.path(), 1_000).unwrap();
+
+        assert_eq!(boot.report.records.len(), 1);
+        assert_eq!(boot.report.skipped.len(), 1);
+        assert!(boot.index.taken_ids.contains("a3f9c1e2"));
+        assert!(
+            boot.index.taken_ids.contains("d4d4d4d4"),
+            "坏 JSON 的合法文件名也必须占位: {:?}",
+            boot.index.taken_ids
+        );
+        assert_eq!(boot.index.max_seq, Some(5));
     }
 
     #[test]
     fn non_draft_requires_snapshot() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        let result = h.state.write(
-            "a3f9c1e2",
-            Change::Patch(RecordPatch {
+        let record = h.state.create_draft(input()).unwrap();
+        let result = h.state.patch(
+            &record.id,
+            RecordPatch {
                 status: Some(TaskStatus::Pending),
                 clear: vec![Clear::Seq],
                 ..Default::default()
-            }),
+            },
         );
         assert!(result.is_err());
     }
 
     #[test]
-    fn write_many_fills_missing_seq_before_invariants() {
+    fn create_drafts_allocates_ids_and_seqs_in_order() {
         let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let mut b = draft("b7d21f04");
-        b.seq = None;
-        h.state.write_many(vec![a, b]).unwrap();
+        let calls_before = read_dir_calls();
 
-        let records = h.state.load_all().unwrap();
-        assert_eq!(records[0].seq, Some(0));
-        assert_eq!(records[1].seq, Some(1));
+        let written = h
+            .state
+            .create_drafts(vec![input(), input(), input()])
+            .unwrap();
+
+        let mut ids = HashSet::new();
+        for (index, record) in written.iter().enumerate() {
+            assert!(is_valid_id(&record.id), "id 不合规: {}", record.id);
+            assert!(ids.insert(record.id.clone()), "批内 id 重复");
+            assert_eq!(record.seq, Some(index as u32), "seq 应按输入顺序递增");
+        }
+        assert_eq!(watermark(&h).1, 3);
+        assert_eq!(
+            read_dir_calls(),
+            calls_before,
+            "批量创建不得读 logs/ 目录"
+        );
     }
 
     #[test]
-    fn write_many_seq_starts_after_existing_max() {
+    fn concurrent_create_drafts_get_unique_seqs() {
         let h = harness();
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::clone(&h.state);
+            handles.push(thread::spawn(move || {
+                state.create_drafts(vec![input(), input(), input()])
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.join().unwrap().unwrap());
+        }
+
+        let seqs: HashSet<_> = all.iter().filter_map(|record| record.seq).collect();
+        assert_eq!(seqs.len(), 6, "并发创建不得拿到同一个 seq");
+        let files = fs::read_dir(h.state.root.join("logs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().and_then(|v| v.to_str()) == Some("json"))
+            .count();
+        assert_eq!(files, 6, "文件数应与记录数一致");
+        assert_eq!(h.state.snapshot.load().len(), 6);
+    }
+
+    #[test]
+    fn delete_does_not_rewind_seq_watermark() {
+        let h = harness();
+        let first = h.state.create_draft(input()).unwrap();
+        let second = h.state.create_draft(input()).unwrap();
+        assert_eq!(second.seq, Some(1));
+
+        h.state.delete(&second.id).unwrap();
+        let third = h.state.create_draft(input()).unwrap();
+
+        assert_eq!(third.seq, Some(2), "删除不回退水位，进程内不复用 seq");
+        assert_ne!(third.id, first.id);
+    }
+
+    #[test]
+    fn delete_keeps_id_occupied_in_process() {
+        let dir = TempDir::new("records-deleted-id");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+
+        let (first, _events) = boot_state(dir.path());
+        let record = first.create_draft(input()).unwrap();
+        first.delete(&record.id).unwrap();
+        assert!(
+            first.lock().taken_ids.contains(&record.id),
+            "进程内被删的 id 仍算已占用"
+        );
+        drop(first);
+
+        let (second, _events) = boot_state(dir.path());
+        assert!(
+            !second.lock().taken_ids.contains(&record.id),
+            "重启从幸存 logs 重算后才释放被删 id"
+        );
+    }
+
+    #[test]
+    fn restart_recomputes_seq_watermark() {
+        let dir = TempDir::new("records-restart-seq");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+
+        let (first, _events) = boot_state(dir.path());
+        let written = first.create_drafts(vec![input(), input(), input()]).unwrap();
+        assert_eq!(
+            written.iter().filter_map(|r| r.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        first.delete(&written[2].id).unwrap();
+        drop(first);
+
+        let (second, _events) = boot_state(dir.path());
+        let record = second.create_draft(input()).unwrap();
+
+        assert_eq!(
+            record.seq,
+            Some(2),
+            "重启后从幸存 logs 重算 max_seq + 1，被删且无记录的 seq 可重新分配"
+        );
+    }
+
+    #[test]
+    fn runtime_load_report_does_not_mutate_boot_index() {
+        let dir = TempDir::new("records-runtime-index");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
         let mut existing = draft("a3f9c1e2");
         existing.seq = Some(5);
-        write_draft(&h, existing);
-        let mut a = draft("b7d21f04");
-        a.seq = None;
-        let mut b = draft("c3f9c1e2");
-        b.seq = None;
-        h.state.write_many(vec![a, b]).unwrap();
-
-        let records = h.state.load_all().unwrap();
-        assert_eq!(records[1].seq, Some(6));
-        assert_eq!(records[2].seq, Some(7));
-    }
-
-    #[test]
-    fn write_many_rejects_existing_seq() {
-        let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        let mut b = draft("b7d21f04");
-        b.seq = Some(0);
-        let error = h.state.write_many(vec![b]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_preserves_existing_seq_unique() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = Some(10);
-        let mut b = draft("b7d21f04");
-        b.seq = Some(20);
-        h.state.write_many(vec![a, b]).unwrap();
-
-        let records = h.state.load_all().unwrap();
-        assert_eq!(records[0].seq, Some(10));
-        assert_eq!(records[1].seq, Some(20));
-    }
-
-    #[test]
-    fn write_many_rejects_mixed_seq() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let b = draft("b7d21f04");
-        let error = h.state.write_many(vec![a, b]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_rejects_duplicate_ids() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let mut b = draft("a3f9c1e2");
-        b.seq = None;
-        let error = h.state.write_many(vec![a, b]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_rejects_existing_id_before_writing() {
-        let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        let mut b = draft("a3f9c1e2");
-        b.seq = None;
-        let error = h.state.write_many(vec![b]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_rejects_invalid_id() {
-        let h = harness();
-        let mut a = draft("../x");
-        a.seq = None;
-        let error = h.state.write_many(vec![a]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_seq_respects_invalid_record() {
-        let h = harness();
-        fs::write(
-            record_path(&h.state.root, "a3f9c1e2"),
-            br#"{"id":"a3f9c1e2","seq":0}"#,
-        )
-        .unwrap();
-
-        let mut next = draft("b7d21f04");
-        next.seq = None;
-        h.state.write_many(vec![next]).unwrap();
-
-        assert_eq!(h.state.load_one("b7d21f04").unwrap().seq, Some(1));
-    }
-
-    #[test]
-    fn write_many_only_accepts_drafts() {
-        let h = harness();
-        let mut record = non_draft(TaskStatus::Pending);
-        record.seq = None;
-        let error = h.state.write_many(vec![record]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_rejects_transient_subject() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        a.error = Some(transient_problem());
-        let error = h.state.write_many(vec![a]).unwrap_err();
-        assert!(error.written.is_empty());
-    }
-
-    #[test]
-    fn write_many_emits_one_bulk_changed() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let mut b = draft("b7d21f04");
-        b.seq = None;
-        h.state.write_many(vec![a, b]).unwrap();
-
-        let events = h.events.lock().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, Event::BulkChanged))
-                .count(),
-            1
+        write_value(
+            &dir.path().join("logs/a3f9c1e2.json"),
+            &serde_json::to_value(&existing).unwrap(),
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, Event::Changed { .. }))
-                .count(),
-            0
-        );
-    }
 
-    #[test]
-    fn write_many_snapshot_merge() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let mut b = draft("b7d21f04");
-        b.seq = None;
-        h.state.write_many(vec![a, b]).unwrap();
+        let h = harness_at(dir);
+        let (taken_before, next_before) = watermark(&h);
 
-        let ids: Vec<_> = h
-            .state
-            .snapshot
-            .load()
-            .iter()
-            .map(|r| r.id.clone())
-            .collect();
-        assert_eq!(ids, vec!["a3f9c1e2", "b7d21f04"]);
-    }
+        fs::write(record_path(&h.state.root, "d4d4d4d4"), b"{not json").unwrap();
+        let report = h.state.load_all().unwrap();
 
-    #[test]
-    fn write_many_partial_failure_keeps_written_drafts() {
-        let h = harness();
-        let mut a = draft("a3f9c1e2");
-        a.seq = None;
-        let mut b = draft("b7d21f04");
-        b.seq = None;
-
-        set_fail_mode(FailMode::FailAfterWrites(1));
-        let error = h.state.write_many(vec![a, b]).unwrap_err();
-        clear_fail_mode();
-
-        assert_eq!(error.written.len(), 1);
-        assert!(record_path(&h.state.root, "a3f9c1e2").exists());
-        assert!(!record_path(&h.state.root, "b7d21f04").exists());
-        assert_eq!(h.state.snapshot.load().len(), 1);
-    }
-
-    #[test]
-    fn write_lock_poison_recovers() {
-        let h = harness();
-        let state = Arc::clone(&h.state);
-        let poison = Arc::clone(&h.state);
-        let _ = thread::spawn(move || {
-            let _guard = poison.write_lock.lock().unwrap();
-            panic!("poison write lock");
-        })
-        .join();
-
-        state
-            .write("a3f9c1e2", Change::Create(draft("a3f9c1e2")))
-            .unwrap();
-    }
-
-    #[test]
-    fn files_missing_is_false_on_draft() {
-        let h = harness();
-        let record = write_draft(&h, draft("a3f9c1e2"));
-        assert!(!record.files_missing);
-    }
-
-    #[test]
-    fn draft_snapshot_is_none() {
-        let h = harness();
-        let record = write_draft(&h, draft("a3f9c1e2"));
-        assert!(record.snapshot.is_none());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(watermark(&h), (taken_before, next_before), "运行期重读不得安装或改写水位");
     }
 
     #[test]
     fn delete_removes_file_snapshot_and_emits() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
-        h.state.delete("a3f9c1e2").unwrap();
+        let record = h.state.create_draft(input()).unwrap();
+        h.state.delete(&record.id).unwrap();
 
-        assert!(!record_path(&h.state.root, "a3f9c1e2").exists());
+        assert!(!record_path(&h.state.root, &record.id).exists());
         assert!(h.state.snapshot.load().is_empty());
         assert!(
             h.events
@@ -1516,41 +1902,206 @@ mod tests {
     #[test]
     fn delete_serializes_with_write() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
+        let id = h.state.create_draft(input()).unwrap().id;
         let guard = h.state.write_lock.lock().unwrap();
         let state = Arc::clone(&h.state);
-        let handle = thread::spawn(move || state.delete("a3f9c1e2"));
+        let delete_id = id.clone();
+        let handle = thread::spawn(move || state.delete(&delete_id));
         thread::sleep(Duration::from_millis(30));
-        assert!(record_path(&h.state.root, "a3f9c1e2").exists());
+        assert!(record_path(&h.state.root, &id).exists());
         drop(guard);
         handle.join().unwrap().unwrap();
-        assert!(!record_path(&h.state.root, "a3f9c1e2").exists());
+        assert!(!record_path(&h.state.root, &id).exists());
     }
 
     #[test]
     fn delete_failure_keeps_file_snapshot_and_events() {
         let h = harness();
-        write_draft(&h, draft("a3f9c1e2"));
+        let id = h.state.create_draft(input()).unwrap().id;
         let before = h.state.snapshot.load().len();
         let events_before = h.events.lock().unwrap().len();
 
         set_fail_mode(FailMode::DeleteFile);
-        let result = h.state.delete("a3f9c1e2");
+        let result = h.state.delete(&id);
         clear_fail_mode();
 
         assert!(result.is_err());
-        assert!(record_path(&h.state.root, "a3f9c1e2").exists());
+        assert!(record_path(&h.state.root, &id).exists());
         assert_eq!(h.state.snapshot.load().len(), before);
         assert_eq!(h.events.lock().unwrap().len(), events_before);
+    }
+
+    #[test]
+    fn create_drafts_emits_one_bulk_changed() {
+        let h = harness();
+        h.state.create_drafts(vec![input(), input()]).unwrap();
+
+        let events = h.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::BulkChanged))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Changed { .. }))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn create_drafts_merges_snapshot_once() {
+        let h = harness();
+        let written = h.state.create_drafts(vec![input(), input()]).unwrap();
+
+        let ids: Vec<_> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        assert_eq!(ids, vec![written[0].id.clone(), written[1].id.clone()]);
+    }
+
+    #[test]
+    fn create_drafts_partial_failure_keeps_written_drafts() {
+        let h = harness();
+        set_fail_mode(FailMode::FailAfterWrites(1));
+        let error = h.state.create_drafts(vec![input(), input()]).unwrap_err();
+        clear_fail_mode();
+
+        assert_eq!(error.written.len(), 1);
+        assert!(record_path(&h.state.root, &error.written[0].id).exists());
+        assert_eq!(h.state.snapshot.load().len(), 1);
+        assert_eq!(
+            watermark(&h).1,
+            1,
+            "水位停在已写部分之后，失败那条不占 seq"
+        );
+        assert!(watermark(&h).0.contains(&error.written[0].id));
+    }
+
+    #[test]
+    fn write_lock_poison_recovers() {
+        let h = harness();
+        let state = Arc::clone(&h.state);
+        let poison = Arc::clone(&h.state);
+        let _ = thread::spawn(move || {
+            let _guard = poison.write_lock.lock().unwrap();
+            panic!("poison write lock");
+        })
+        .join();
+
+        state.create_draft(input()).unwrap();
+    }
+
+    #[test]
+    fn files_missing_is_false_on_draft() {
+        let h = harness();
+        let record = h.state.create_draft(input()).unwrap();
+        assert!(!record.files_missing);
+    }
+
+    #[test]
+    fn draft_snapshot_is_none() {
+        let h = harness();
+        let record = h.state.create_draft(input()).unwrap();
+        assert!(record.snapshot.is_none());
+    }
+
+    #[test]
+    fn patch_rejects_duplicate_seq() {
+        let h = harness();
+        let first = h.state.create_draft(input()).unwrap();
+        let second = h.state.create_draft(input()).unwrap();
+        assert_eq!(first.seq, Some(0));
+        assert_eq!(second.seq, Some(1));
+
+        // patch 自带 seq 是唯一还留在盘上的查重路径。
+        let result = h.state.patch(
+            &second.id,
+            RecordPatch {
+                seq: Some(0),
+                ..Default::default()
+            },
+        );
+
+        assert!(result.is_err(), "seq 撞车必须拒绝");
+        assert_eq!(h.state.load_one(&second.id).unwrap().seq, Some(1));
+    }
+
+    #[test]
+    fn patch_uses_snapshot_hit_without_load_one() {
+        let h = harness();
+        let record = h.state.create_draft(input()).unwrap();
+        reset_load_one_calls();
+
+        let patched = h
+            .state
+            .patch(
+                &record.id,
+                RecordPatch {
+                    prompt: Some("新提示词".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(patched.prompt, "新提示词");
+        assert_eq!(load_one_calls(), 0, "命中快照的 Patch 不该读盘");
+    }
+
+    #[test]
+    fn patch_falls_back_to_load_one_on_cache_miss() {
+        let h = harness();
+        // 磁盘上有坏记录、快照里没有：Patch 必须回退 load_one 并拒绝。
+        fs::write(record_path(&h.state.root, "a3f9c1e2"), b"{not json").unwrap();
+        reset_load_one_calls();
+
+        let result = h.state.patch(
+            "a3f9c1e2",
+            RecordPatch {
+                prompt: Some("新".into()),
+                ..Default::default()
+            },
+        );
+
+        assert!(result.is_err());
+        assert_eq!(load_one_calls(), 1, "未命中时必须走 load_one");
+    }
+
+    #[test]
+    fn create_draft_refuses_when_seq_exhausted() {
+        let dir = TempDir::new("records-seq-exhausted");
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let mut existing = draft("a3f9c1e2");
+        existing.seq = Some(u32::MAX);
+        write_value(
+            &dir.path().join("logs/a3f9c1e2.json"),
+            &serde_json::to_value(&existing).unwrap(),
+        );
+
+        let h = harness_at(dir);
+        assert_eq!(watermark(&h).1, u32::MAX);
+
+        let error = h.state.create_draft(input()).unwrap_err();
+        assert!(error.message.contains("seq"), "{}", error.message);
+        assert_eq!(watermark(&h).1, u32::MAX, "失败的那次不得推进水位");
+
+        let bulk = h.state.create_drafts(vec![input()]).unwrap_err();
+        assert!(bulk.written.is_empty());
+        assert_eq!(watermark(&h).1, u32::MAX);
     }
 
     #[test]
     fn durable_for_matrix() {
         let draft_record = draft("a3f9c1e2");
         assert!(!durable_for(&Change::Create(draft_record)));
-
-        let non_draft_record = non_draft(TaskStatus::Pending);
-        assert!(durable_for(&Change::Create(non_draft_record)));
 
         assert!(durable_for(&Change::Patch(RecordPatch {
             status: Some(TaskStatus::Running),
@@ -1564,5 +2115,107 @@ mod tests {
             batch_id: Some("b7d21f04".into()),
             ..Default::default()
         })));
+
+        // 终态必须 durable，中间态不 durable —— 判据取自状态表，不手写状态名。
+        for status in [
+            TaskStatus::Done,
+            TaskStatus::NoArtifact,
+            TaskStatus::Failed,
+            TaskStatus::Expired,
+        ] {
+            assert!(row(status).terminal, "{status:?} 应是终态");
+            assert!(
+                durable_for(&Change::Patch(RecordPatch {
+                    status: Some(status),
+                    ..Default::default()
+                })),
+                "{status:?} 是终态，必须 fsync"
+            );
+        }
+        for status in [
+            TaskStatus::Pending,
+            TaskStatus::Submitting,
+            TaskStatus::Timeout,
+            TaskStatus::DownloadFailed,
+        ] {
+            assert!(!row(status).terminal, "{status:?} 不该是终态");
+            assert!(
+                !durable_for(&Change::Patch(RecordPatch {
+                    status: Some(status),
+                    ..Default::default()
+                })),
+                "{status:?} 是中间态，不该 fsync"
+            );
+        }
+    }
+
+    #[test]
+    fn done_patch_uses_durable_write() {
+        let h = harness();
+        let id = h.state.create_draft(input()).unwrap().id;
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Pending),
+                    snapshot: Some(snapshot()),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Submitting),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Running),
+                    task_id: Some("2127604932748652544".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let path = record_path(&h.state.root, &id);
+        let bytes = fs::read(&path).unwrap();
+
+        // 只让 durable 写失败：Done 是终态必须 fsync，所以这次 patch 失败且不落盘；
+        // Timeout 是中间态，走非 durable 写，注入对它无效。
+        set_fail_mode(FailMode::BeforeSync);
+        let done = h.state.patch(
+            &id,
+            RecordPatch {
+                status: Some(TaskStatus::Done),
+                files: Some(vec![FileEntry {
+                    path: "2026-12-02/x.mp4".into(),
+                    name: "x.mp4".into(),
+                    bytes: 1,
+                }]),
+                ..Default::default()
+            },
+        );
+        assert!(done.is_err(), "终态必须走 durable 写");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "durable 写失败不得落盘");
+
+        let timeout = h.state.patch(
+            &id,
+            RecordPatch {
+                status: Some(TaskStatus::Timeout),
+                timeout_count: Some(1),
+                ..Default::default()
+            },
+        );
+        clear_fail_mode();
+
+        assert!(timeout.is_ok(), "中间态不 fsync，不该被注入影响");
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
     }
 }
