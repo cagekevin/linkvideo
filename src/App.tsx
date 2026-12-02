@@ -1,11 +1,10 @@
-import "./App.css";
+import { ToastProvider } from "./components/ui/Toast";
+import { AppShell } from "./features/shell/AppShell";
 
-function App() {
+export default function App() {
   return (
-    <main className="container">
-      <h1>link-video</h1>
-    </main>
+    <ToastProvider>
+      <AppShell />
+    </ToastProvider>
   );
 }
-
-export default App;

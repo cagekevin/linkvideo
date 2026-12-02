@@ -53,6 +53,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             // 通知只在队列从「忙」转到「闲」时发；这里把系统通道交给 Runner。
             if notifier.handle.set(app.handle().clone()).is_ok() {

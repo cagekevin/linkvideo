@@ -12,9 +12,11 @@
   "app": {
     "windows": [
       {
-        "title": "tauri-app",
-        "width": 800,
-        "height": 600
+        "title": "link-video",
+        "width": 1180,
+        "height": 780,
+        "minWidth": 900,
+        "minHeight": 560
       }
     ],
     "security": {
