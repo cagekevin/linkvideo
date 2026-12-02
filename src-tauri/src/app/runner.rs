@@ -66,7 +66,17 @@ enum RunState {
     #[default]
     Running,
     /// 原因留一份：P4 挂载晚于暂停时，靠它补展示；P3 只经 `Event::Paused` 发出。
-    Paused(#[allow(dead_code)] PauseReason),
+    Paused(PauseReason),
+}
+
+/// 发布进度：唯一真源在 `Core`，`UiState.publish` 与 `publish:*` 事件都从它派生。
+///
+/// 会话态、不落盘：重启后没有「这一批」的概念（plan §0.16）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishState {
+    pub batch_id: String,
+    pub done: u32,
+    pub total: u32,
 }
 
 #[derive(Default)]
@@ -81,6 +91,8 @@ struct Core {
     rate_limit: RateLimitTracker,
     /// 上一轮队列是否非空闲：完成通知只在「忙 → 闲」那一轮发一次。
     was_busy: bool,
+    /// 当前批次的发布进度；`process_publish` 是唯一写者（plan §0.16）。
+    publish: Option<PublishState>,
 }
 
 /// 这一轮该跑的：`row(status).job` 有值、`ready_at <= now`、不在 `in_flight`。
@@ -448,6 +460,51 @@ impl Runner {
         )
     }
 
+    /// 当前批次进度：`UiState.publish` 读这里，界面不自己累计事件（plan §0.16）。
+    pub fn publish_progress(&self) -> Option<PublishState> {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .publish
+            .clone()
+    }
+
+    /// 暂停原因：挂载晚于 `queue:paused` 时，界面靠它补横幅。
+    pub fn pause_reason(&self) -> Option<PauseReason> {
+        let core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+        match &core.run_state {
+            RunState::Running => None,
+            RunState::Paused(reason) => Some(reason.clone()),
+        }
+    }
+
+    /// 受理即写进度（`done = 0`），让 `publish()` 同步返回后 `ui_state` 立刻读得到。
+    fn begin_publish(&self, batch_id: &str, total: u32) {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .publish = Some(PublishState {
+            batch_id: batch_id.to_string(),
+            done: 0,
+            total,
+        });
+    }
+
+    /// 迁移成功一条：`done += 1`，返回新值；批次已收尾时返回 `None`。
+    fn bump_publish_done(&self) -> Option<u32> {
+        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+        let state = core.publish.as_mut()?;
+        state.done = state.done.saturating_add(1);
+        Some(state.done)
+    }
+
+    fn finish_publish(&self) {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .publish = None;
+    }
+
     /// 暂停只停新提交；`Recheck` 不受影响（plan §5.2）。重复暂停不重复发事件。
     fn pause(&self, reason: PauseReason) {
         let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
@@ -733,15 +790,18 @@ impl Runner {
         }
 
         let batch_id = new_batch_id();
+        let total = ids.len() as u32;
+        // 先写进度再 ack：调用方拿到 batchId 时 `ui_state.publish` 已经是 `0/n`（plan §0.16）。
+        self.begin_publish(&batch_id, total);
         if let Some(ack) = ack {
             if ack.send(Ok(batch_id.clone())).is_err() {
                 // 调用方已经走了；不迁移，避免没人知道这批已开始。
+                self.finish_publish();
                 return Ok(batch_id);
             }
         }
 
-        let total = ids.len() as u32;
-        for (index, id) in ids.into_iter().enumerate() {
+        for id in ids {
             let patch = RecordPatch {
                 status: Some(TaskStatus::Pending),
                 expected_status: Some(TaskStatus::Draft),
@@ -754,11 +814,14 @@ impl Runner {
             match self.patch(&id, patch) {
                 Some(_) => {
                     // 不投内存队列：`run_due` 每轮从快照按 `ready_at` 算 due。
-                    self.state.events.emit(Event::PublishProgress {
-                        batch_id: batch_id.clone(),
-                        done: index as u32 + 1,
-                        total,
-                    });
+                    // `done` 从 `Core.publish` 取，跳过的条目不会让进度跳号（plan §0.16）。
+                    if let Some(done) = self.bump_publish_done() {
+                        self.state.events.emit(Event::PublishProgress {
+                            batch_id: batch_id.clone(),
+                            done,
+                            total,
+                        });
+                    }
                 }
                 None => {
                     // `None` 有两种来源：CAS 落空（已被别人迁走）与写盘失败（`patch` 已暂停）。
@@ -783,6 +846,7 @@ impl Runner {
         self.state.events.emit(Event::PublishDone {
             batch_id: batch_id.clone(),
         });
+        self.finish_publish();
         Ok(batch_id)
     }
 
@@ -2297,6 +2361,45 @@ mod tests {
 
     fn only_draft(state: &AppState) -> String {
         state.snapshot.load()[0].id.clone()
+    }
+
+    #[test]
+    fn publish_progress_starts_at_zero_and_clears_after_batch() {
+        let h = harness();
+        let id = only_draft(&h.state);
+
+        h.runner.begin_publish("b7d21f04", 3);
+        let started = h.runner.publish_progress().expect("受理后立刻可读");
+        assert_eq!(started.done, 0);
+        assert_eq!(started.total, 3);
+        assert_eq!(started.batch_id, "b7d21f04");
+        h.runner.bump_publish_done();
+        assert_eq!(h.runner.publish_progress().unwrap().done, 1);
+        h.runner.finish_publish();
+        assert!(h.runner.publish_progress().is_none());
+
+        h.runner.publish(vec![id]).unwrap();
+        assert!(h.runner.publish_progress().is_none(), "批次结束必须清空");
+        let events = h.events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::PublishProgress { done: 1, total: 1, .. })),
+            "进程内的 done 与事件同源"
+        );
+    }
+
+    #[test]
+    fn pause_reason_is_readable_after_pause() {
+        let h = harness();
+        assert!(h.runner.pause_reason().is_none());
+        h.runner.pause(PauseReason::UserRequested);
+        assert!(matches!(
+            h.runner.pause_reason(),
+            Some(PauseReason::UserRequested)
+        ));
+        h.runner.resume();
+        assert!(h.runner.pause_reason().is_none());
     }
 
     fn running_result() -> QueryTaskResult {

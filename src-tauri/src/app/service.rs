@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
+use crate::adapters::http::NetStatus;
 use crate::adapters::local_http::{Endpoint, Handler, LocalRequest, LocalResponse};
 use crate::adapters::root::resolve_output;
 use crate::app::catalog::CatalogStore;
@@ -18,10 +19,10 @@ use crate::app::preflight::preflight;
 use crate::app::records::{AppState, BulkWriteError, DraftInput};
 use crate::app::runner::Runner;
 use crate::app::view;
-use crate::domain::catalog::Catalog;
+use crate::domain::catalog::{Catalog, ModelEntry};
 use crate::domain::problem::{Problem, ProblemKind, Subject};
 use crate::domain::spec::{MediaKind, Source, Spec};
-use crate::domain::status::{actions, row};
+use crate::domain::status::{TaskStatus, row};
 use crate::domain::validate::{Ratio, Wish};
 
 pub struct Service {
@@ -30,15 +31,18 @@ pub struct Service {
     runner: Arc<Runner>,
     root: PathBuf,
     ready: Arc<AtomicBool>,
+    net: Arc<NetStatus>,
 }
 
 impl Service {
-    pub fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         state: Arc<AppState>,
         catalog: Arc<CatalogStore>,
         runner: Arc<Runner>,
         root: PathBuf,
         ready: Arc<AtomicBool>,
+        net: Arc<NetStatus>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
@@ -46,6 +50,7 @@ impl Service {
             runner,
             root,
             ready,
+            net,
         })
     }
 
@@ -80,6 +85,103 @@ impl Service {
             },
             Err(problem) => self.server_error(problem),
         }
+    }
+
+    /// GUI 全量投影：`get_state` 的唯一产出（plan §6.1）。
+    ///
+    /// 任务按快照顺序（含 draft）给看板；`drafts` 另按 `seq` 升序给发布顺序。
+    pub fn ui_state(&self) -> Result<Value, Problem> {
+        let records = self.state.snapshot.load();
+        let config = self.state.config.get();
+        let output_dir = resolve_output(&self.root, &config.output_dir);
+        let snapshot = self.catalog.snapshot();
+        let catalog = snapshot.catalog.clone().unwrap_or_else(|| {
+            Arc::new(Catalog {
+                entries: Vec::new(),
+                fetched_at: 0,
+            })
+        });
+        let ready = self.ready.load(Ordering::SeqCst);
+
+        let mut tasks = Vec::with_capacity(records.len());
+        for record in records.iter() {
+            tasks.push(view::view(record, &catalog, &output_dir)?);
+        }
+
+        let mut draft_records: Vec<&Arc<crate::domain::record::TaskRecord>> = records
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .collect();
+        draft_records.sort_by(|left, right| {
+            (
+                left.seq.unwrap_or(u32::MAX),
+                left.created_at,
+                left.id.as_str(),
+            )
+                .cmp(&(
+                    right.seq.unwrap_or(u32::MAX),
+                    right.created_at,
+                    right.id.as_str(),
+                ))
+        });
+        let mut drafts = Vec::with_capacity(draft_records.len());
+        for record in draft_records {
+            drafts.push(view::view(record, &catalog, &output_dir)?);
+        }
+
+        let models: Vec<Value> = catalog.entries.iter().map(model_view).collect();
+        let problems = serde_json::to_value(&snapshot.problems).unwrap_or_else(|_| json!([]));
+        let paused = match self.runner.pause_reason() {
+            Some(reason) => serde_json::to_value(reason).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        let publish = match self.runner.publish_progress() {
+            Some(state) => json!({
+                "batchId": state.batch_id,
+                "done": state.done,
+                "total": state.total,
+            }),
+            None => Value::Null,
+        };
+        let has_catalog = snapshot.catalog.is_some();
+        let fetched_at = if has_catalog {
+            Value::from(catalog.fetched_at)
+        } else {
+            Value::Null
+        };
+
+        Ok(json!({
+            "counts": view::counts(records.as_slice(), false, ready),
+            "tasks": tasks,
+            "drafts": drafts,
+            "publish": publish,
+            "online": self.net.is_online(),
+            "catalog": {
+                "hasCatalog": has_catalog,
+                "fetchedAt": fetched_at,
+                "models": models,
+                "problems": problems,
+            },
+            "config": {
+                "defaults": {
+                    "model": config.defaults.model,
+                    "resolution": config.defaults.resolution,
+                    "ratio": config.defaults.ratio,
+                    "duration": config.defaults.duration,
+                },
+                "outputDir": config.output_dir,
+                "dateSubdir": config.date_subdir,
+                "concurrency": config.concurrency,
+                "maxAttempts": config.max_attempts,
+                "notifyOnFinish": config.notify_on_finish,
+                "clearEditorAfterQueue": config.clear_editor_after_queue,
+                "confirmBeforePublish": config.confirm_before_publish,
+                "confirmPresetOverwrite": config.confirm_preset_overwrite,
+            },
+            "hasApiKey": crate::adapters::http::has_api_key(&self.root),
+            "paused": paused,
+            "abnormalExit": Value::Null,
+        }))
     }
 
     fn drafts(&self, body: &[u8]) -> LocalResponse {
@@ -213,7 +315,10 @@ impl Service {
     pub fn delete(&self, id: &str) -> Result<(), Problem> {
         let now = self.now();
         let record = self.state.load_one(id)?;
-        if !actions(&record, false, now).can_delete {
+        // `can_delete` 只看状态；动作判定统一走 `view::actions`（plan §0.13），
+        // 代价是单条任务多一次 stat，换来「只有一个计算点」。
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_delete {
             let mut problem = Problem::invalid_at(
                 now,
                 format!("上游还在跑（{}），等它结束再删", row(record.status).label),
@@ -232,6 +337,34 @@ impl Handler for Service {
             Endpoint::Drafts => self.drafts(&request.body),
             Endpoint::Tasks => self.tasks(&request.body),
         }
+    }
+}
+
+/// 目录里的一项 → GUI 模型卡；不可用也列出，带原因（plan §6.3）。
+fn model_view(entry: &ModelEntry) -> Value {
+    match entry {
+        ModelEntry::Available(model) => json!({
+            "code": model.code,
+            "name": model.name,
+            "available": true,
+            "reason": Value::Null,
+            "resolutions": model.resolutions,
+            "ratios": model.ratios,
+            "durations": model.durations,
+            "maxImages": model.max_images,
+            "hasVoice": model.has_voice,
+        }),
+        ModelEntry::Unavailable { code, reason } => json!({
+            "code": code,
+            "name": code,
+            "available": false,
+            "reason": reason,
+            "resolutions": Vec::<String>::new(),
+            "ratios": Vec::<String>::new(),
+            "durations": Vec::<u32>::new(),
+            "maxImages": 0,
+            "hasVoice": false,
+        }),
     }
 }
 
@@ -602,12 +735,40 @@ mod tests {
             runner,
             dir.path().to_path_buf(),
             ready,
+            NetStatus::new(),
         );
         Harness {
             _dir: dir,
             service,
             state,
         }
+    }
+
+    #[test]
+    fn ui_state_projects_drafts_counts_and_session_fields() {
+        let harness = harness();
+        let response = post(&harness.service, Endpoint::Drafts, &valid_body(&harness, 2));
+        assert_eq!(response.status, 200);
+
+        let state = harness.service.ui_state().unwrap();
+        let drafts = state["drafts"].as_array().unwrap();
+        let tasks = state["tasks"].as_array().unwrap();
+        assert_eq!(drafts.len(), 2);
+        assert_eq!(tasks.len(), 2, "看板含待发");
+        assert_eq!(drafts[0]["id"], tasks[0]["id"], "同一条快照、同一顺序");
+
+        assert_eq!(state["counts"]["total"], 0, "counts 不含待发");
+        assert_eq!(state["counts"]["finished"], 0);
+        assert_eq!(state["counts"]["ready"], true);
+        assert_eq!(state["publish"], Value::Null);
+        assert_eq!(state["online"], true, "首个请求前按在线");
+        assert_eq!(state["hasApiKey"], false);
+        assert_eq!(state["abnormalExit"], Value::Null);
+        assert_eq!(state["catalog"]["hasCatalog"], true);
+
+        let text = state.to_string();
+        assert!(!text.contains("LINKFOX_API_KEY"), "任何投影都不回显 key");
+        assert!(!text.contains("schemaVersion"), "不暴露持久形状");
     }
 
     fn post(service: &Service, endpoint: Endpoint, body: &str) -> LocalResponse {
@@ -685,6 +846,7 @@ mod tests {
             runner,
             dir.path().to_path_buf(),
             Arc::new(AtomicBool::new(true)),
+            NetStatus::new(),
         );
 
         for endpoint in [Endpoint::Drafts, Endpoint::Tasks] {

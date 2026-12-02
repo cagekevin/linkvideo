@@ -5,6 +5,8 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -76,6 +78,72 @@ impl std::fmt::Display for UpstreamError {
     }
 }
 
+/// 可达性端口：适配器只认「在线变了」，不认识 `Event`。
+///
+/// 实现与装配都在 `app`（plan §0.7）；`adapters` 不许 `use crate::app`。
+pub(crate) trait OnlineListener: Send + Sync {
+    fn online_changed(&self, online: bool);
+}
+
+/// 上游可达性：唯一写者是 `Http`，唯一读者是 `Service::ui_state`。
+///
+/// 会话态、不落盘；首个请求前为 `true`（PRD §离线：不主动探活）。
+pub(crate) struct NetStatus {
+    online: AtomicBool,
+    listener: OnceLock<Arc<dyn OnlineListener>>,
+}
+
+impl NetStatus {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            online: AtomicBool::new(true),
+            listener: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn is_online(&self) -> bool {
+        self.online.load(Ordering::SeqCst)
+    }
+
+    /// 只许装一次；装配在 `startup::finish`。
+    pub(crate) fn set_listener(&self, listener: Arc<dyn OnlineListener>) {
+        let _ = self.listener.set(listener);
+    }
+
+    /// `None` = 这次没有形成观测（请求没发出去）；只有翻转才回调。
+    fn observe(&self, reachable: Option<bool>) {
+        let Some(value) = reachable else {
+            return;
+        };
+        let previous = self.online.swap(value, Ordering::SeqCst);
+        if previous == value {
+            return;
+        }
+        if let Some(listener) = self.listener.get() {
+            listener.online_changed(value);
+        }
+    }
+}
+
+/// 业务请求的可达性判定（plan §0.7 的表）：
+/// 有响应即为通（含 4xx）；无响应或 5xx 为不通；`MissingKey` 没有发出去，不构成观测。
+pub(crate) fn reachability(error: &UpstreamError) -> Option<bool> {
+    match error.fault {
+        Fault::Timeout | Fault::Connect => Some(false),
+        Fault::Status => Some(error.http_status < 500),
+        Fault::Business | Fault::Protocol => Some(true),
+        Fault::MissingKey => None,
+    }
+}
+
+/// 目录请求同上；`Body` 是读到一半失败，按不通算。
+fn catalog_reachability(error: &HttpError) -> Option<bool> {
+    match error {
+        HttpError::Timeout(_) | HttpError::Connect(_) | HttpError::Body(_) => Some(false),
+        HttpError::Status(code) => Some(*code < 500),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CreateTaskRequest {
     pub api_code: String,
@@ -122,6 +190,7 @@ pub(crate) trait LinkfoxTransport: Send + Sync {
 pub(crate) struct Http {
     client: Result<Client, String>,
     api_key: Option<String>,
+    net: Arc<NetStatus>,
 }
 
 impl Http {
@@ -133,7 +202,13 @@ impl Http {
         Self {
             client,
             api_key: read_api_key(root),
+            net: NetStatus::new(),
         }
+    }
+
+    /// `app` 侧拿读句柄装监听器；`new(root)` 签名不变，现有测试不受影响。
+    pub(crate) fn net_status(&self) -> Arc<NetStatus> {
+        Arc::clone(&self.net)
     }
 
     fn client(&self) -> Result<&Client, UpstreamError> {
@@ -156,7 +231,17 @@ impl Http {
         })
     }
 
+    /// 上传 / 建单 / 查询的唯一收尾点：一次请求一次观测。
     fn post_json(&self, path: &str, body: &Value) -> Result<(Value, String), UpstreamError> {
+        let result = self.post_json_inner(path, body);
+        self.net.observe(match &result {
+            Ok(_) => Some(true),
+            Err(error) => reachability(error),
+        });
+        result
+    }
+
+    fn post_json_inner(&self, path: &str, body: &Value) -> Result<(Value, String), UpstreamError> {
         let client = self.client()?;
         let request = client
             .post(format!("{BASE_URL}{path}"))
@@ -192,6 +277,17 @@ impl Http {
 
 impl CatalogTransport for Http {
     fn fetch_catalog(&self) -> Result<String, HttpError> {
+        let result = self.fetch_catalog_inner();
+        self.net.observe(match &result {
+            Ok(_) => Some(true),
+            Err(error) => catalog_reachability(error),
+        });
+        result
+    }
+}
+
+impl Http {
+    fn fetch_catalog_inner(&self) -> Result<String, HttpError> {
         let client = self
             .client
             .as_ref()
@@ -288,6 +384,17 @@ impl LinkfoxTransport for Http {
     }
 
     fn download(&self, url: &str, part: &Path) -> Result<u64, UpstreamError> {
+        let result = self.download_inner(url, part);
+        self.net.observe(match &result {
+            Ok(_) => Some(true),
+            Err(error) => reachability(error),
+        });
+        result
+    }
+}
+
+impl Http {
+    fn download_inner(&self, url: &str, part: &Path) -> Result<u64, UpstreamError> {
         let client = self.client()?;
         let mut response = client
             .get(url)
@@ -519,6 +626,11 @@ fn classify_read_http(error: reqwest::Error) -> HttpError {
     }
 }
 
+/// 界面只问「有没有 key」；不回显、不缓存，读法仍只有 `read_api_key` 一处。
+pub(crate) fn has_api_key(root: &Path) -> bool {
+    read_api_key(root).is_some()
+}
+
 /// 只认 `data/.env` 的 `LINKFOX_API_KEY`；缺失或不可读都按 MissingKey 处理。
 fn read_api_key(root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(long_path(&root.join("data").join(".env"))).ok()?;
@@ -544,9 +656,28 @@ fn read_api_key(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::adapters::test_support::TempDir;
+
+    fn upstream(fault: Fault, http_status: u16) -> UpstreamError {
+        UpstreamError {
+            http_status,
+            code: None,
+            message: "测试".into(),
+            raw: String::new(),
+            fault,
+        }
+    }
+
+    struct RecordingOnline(Arc<Mutex<Vec<bool>>>);
+
+    impl OnlineListener for RecordingOnline {
+        fn online_changed(&self, online: bool) {
+            self.0.lock().unwrap().push(online);
+        }
+    }
 
     fn request(images: Vec<&str>) -> CreateTaskRequest {
         CreateTaskRequest {
@@ -626,5 +757,103 @@ mod tests {
 
         assert_eq!(error.fault, Fault::Protocol);
         assert!(error.message.contains("mp4"), "{}", error.message);
+    }
+
+    #[test]
+    fn reachability_table() {
+        assert_eq!(reachability(&upstream(Fault::Timeout, 0)), Some(false));
+        assert_eq!(reachability(&upstream(Fault::Connect, 0)), Some(false));
+        assert_eq!(reachability(&upstream(Fault::Status, 500)), Some(false));
+        assert_eq!(reachability(&upstream(Fault::Status, 503)), Some(false));
+        assert_eq!(reachability(&upstream(Fault::Status, 401)), Some(true));
+        assert_eq!(reachability(&upstream(Fault::Status, 404)), Some(true));
+        assert_eq!(reachability(&upstream(Fault::Business, 200)), Some(true));
+        assert_eq!(reachability(&upstream(Fault::Protocol, 200)), Some(true));
+        assert_eq!(
+            reachability(&upstream(Fault::MissingKey, 0)),
+            None,
+            "没发出去的请求不构成观测"
+        );
+    }
+
+    #[test]
+    fn catalog_reachability_table() {
+        assert_eq!(catalog_reachability(&HttpError::Timeout("t".into())), Some(false));
+        assert_eq!(catalog_reachability(&HttpError::Connect("c".into())), Some(false));
+        assert_eq!(catalog_reachability(&HttpError::Body("b".into())), Some(false));
+        assert_eq!(catalog_reachability(&HttpError::Status(500)), Some(false));
+        assert_eq!(catalog_reachability(&HttpError::Status(403)), Some(true));
+    }
+
+    #[test]
+    fn net_status_only_reports_flips() {
+        let net = NetStatus::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        net.set_listener(Arc::new(RecordingOnline(Arc::clone(&seen))));
+
+        assert!(net.is_online(), "首个请求前为在线");
+        net.observe(Some(false));
+        net.observe(Some(false));
+        assert!(!net.is_online());
+        net.observe(None);
+        assert!(!net.is_online(), "无观测不改状态");
+        net.observe(Some(true));
+        net.observe(Some(true));
+
+        assert_eq!(*seen.lock().unwrap(), vec![false, true], "只有翻转才回调");
+    }
+
+    #[test]
+    fn download_5xx_marks_offline() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok(request) = server.recv() {
+                let _ = request.respond(tiny_http::Response::empty(500));
+            }
+        });
+
+        let dir = TempDir::new("http-net-500");
+        let http = Http::new(dir.path());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        http.net_status()
+            .set_listener(Arc::new(RecordingOnline(Arc::clone(&seen))));
+
+        let error = http
+            .download(
+                &format!("http://127.0.0.1:{port}/x.mp4"),
+                &dir.path().join("x.mp4.part"),
+            )
+            .unwrap_err();
+
+        assert_eq!(error.fault, Fault::Status);
+        assert!(!http.net_status().is_online());
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn download_404_keeps_online() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok(request) = server.recv() {
+                let _ = request.respond(tiny_http::Response::empty(404));
+            }
+        });
+
+        let dir = TempDir::new("http-net-404");
+        let http = Http::new(dir.path());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        http.net_status()
+            .set_listener(Arc::new(RecordingOnline(Arc::clone(&seen))));
+
+        http.download(
+            &format!("http://127.0.0.1:{port}/x.mp4"),
+            &dir.path().join("x.mp4.part"),
+        )
+        .unwrap_err();
+
+        assert!(http.net_status().is_online(), "4xx 说明网络通");
+        assert!(seen.lock().unwrap().is_empty(), "不翻转就不发事件");
     }
 }

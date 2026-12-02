@@ -14,24 +14,29 @@ use crate::adapters::fs::long_path;
 use crate::domain::catalog::{Catalog, ModelEntry};
 use crate::domain::problem::Problem;
 use crate::domain::record::TaskRecord;
-use crate::domain::status::{TaskStatus, row};
+use crate::domain::status::{Actions, TaskStatus, actions as status_actions, row};
 
 pub const VIEW_VERSION: u32 = 1;
 
 /// 单条记录 → `viewVersion: 1` 的投影。
 pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> Result<Value, Problem> {
+    let now = record.updated_at;
     let mut files = Vec::with_capacity(record.files.len());
     let mut any_missing = false;
     for file in &record.files {
-        let present = present(output_dir, &file.path, record.updated_at)?;
+        let present = present(output_dir, &file.path, now)?;
         any_missing |= !present;
         files.push(json!({
             "path": file.path,
             "name": file.name,
             "bytes": file.bytes,
             "present": present,
+            "absPath": absolute_path(output_dir, &file.path),
         }));
     }
+    // 动作只有一个计算点（plan §0.13）：这里用已经算出的 present 结果，不再 stat 第二遍。
+    let files_present = !record.files.is_empty() && !any_missing;
+    let actions = actions_from(record, files_present, now);
 
     let unit_cost = record
         .attempts
@@ -69,6 +74,8 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> Result
             .map_err(|error| Problem::internal_at(record.updated_at, format!("错误序列化失败: {error}")))?,
         "attemptCount": record.attempt_count,
         "downloadAttempts": record.download_attempts,
+        "timeoutCount": record.timeout_count,
+        "actions": actions_json(&actions),
         "createdAt": record.created_at,
         // 「已经等了多久」的唯一起点：`stateSinceWall` 会随状态重置，不能拿来算耗时。
         "submittedAt": record.submitted_at,
@@ -95,18 +102,28 @@ pub fn state(
         tasks.push(view(record, catalog, output_dir)?);
     }
 
-    let all: Vec<&Arc<TaskRecord>> = visible().collect();
-    let total = all.len();
+    Ok(json!({
+        "counts": counts(records, include_drafts, ready),
+        "tasks": tasks,
+    }))
+}
+
+/// 顶栏四个数的唯一口径：`/state` 与 `ui_state` 都从这里取（plan §6.1）。
+///
+/// `finished` 含 `unresolved` / `download_failed`：它们不占槽，但也不算完成。
+pub fn counts(records: &[Arc<TaskRecord>], include_drafts: bool, ready: bool) -> Value {
+    let all: Vec<&Arc<TaskRecord>> = records
+        .iter()
+        .filter(|record| include_drafts || record.status != TaskStatus::Draft)
+        .collect();
     let running = all
         .iter()
         .filter(|record| row(record.status).holds_slot)
         .count();
     let queued = all
         .iter()
-        .filter(|record| record.status.wire() == "pending")
+        .filter(|record| record.status == TaskStatus::Pending)
         .count();
-    // 「已结束」= 不在跑也不在排队：含失败、未解决、下载失败。
-    // 默认（不含待发）下 total = running + queued + finished，顶栏四个数必然加得齐。
     let finished = all
         .iter()
         .filter(|record| {
@@ -122,17 +139,14 @@ pub fn state(
         .map(u64::from)
         .sum();
 
-    Ok(json!({
-        "counts": {
-            "total": total,
-            "running": running,
-            "queued": queued,
-            "finished": finished,
-            "spentTotal": spent_total,
-            "ready": ready,
-        },
-        "tasks": tasks,
-    }))
+    json!({
+        "total": all.len(),
+        "running": running,
+        "queued": queued,
+        "finished": finished,
+        "spentTotal": spent_total,
+        "ready": ready,
+    })
 }
 
 fn model_name(catalog: &Catalog, code: &str) -> String {
@@ -145,6 +159,51 @@ fn model_name(catalog: &Catalog, code: &str) -> String {
             ModelEntry::Unavailable { .. } => None,
         })
         .unwrap_or_else(|| code.to_string())
+}
+
+/// 命令层复核用的唯一入口（plan §0.13）：自己 stat，再交给同一个决策函数。
+pub fn actions(
+    record: &TaskRecord,
+    output_dir: &Path,
+    now: u64,
+) -> Result<Actions, Problem> {
+    let mut files_present = !record.files.is_empty();
+    if files_present {
+        for file in &record.files {
+            if !present(output_dir, &file.path, now)? {
+                files_present = false;
+                break;
+            }
+        }
+    }
+    Ok(actions_from(record, files_present, now))
+}
+
+/// 动作判定的唯一落点；`view()` 与 `actions()` 都走这里。
+fn actions_from(record: &TaskRecord, files_present: bool, now: u64) -> Actions {
+    status_actions(record, files_present, now)
+}
+
+fn actions_json(actions: &Actions) -> Value {
+    json!({
+        "canEdit": actions.can_edit,
+        "canDelete": actions.can_delete,
+        "canLoadIntoEditor": actions.can_load_into_editor,
+        "canPlay": actions.can_play,
+        "canOpenFolder": actions.can_open_folder,
+        "canSaveToLibrary": actions.can_save_to_library,
+        "canDownload": actions.can_download,
+        "canRetry": actions.can_retry,
+        "canMarkLost": actions.can_mark_lost,
+    })
+}
+
+/// 播放 / 打开文件夹要的绝对路径；空路径返回 `null`，由界面按不可播处理。
+fn absolute_path(output_dir: &Path, relative: &str) -> Option<String> {
+    if relative.trim().is_empty() {
+        return None;
+    }
+    Some(output_dir.join(relative).to_string_lossy().to_string())
 }
 
 fn present(output_dir: &Path, relative: &str, now: u64) -> Result<bool, Problem> {
@@ -279,6 +338,44 @@ mod tests {
         assert_eq!(value["unitCost"], 70);
         assert_eq!(value["spent"], 70);
         assert_eq!(value["filesMissing"], false);
+        assert_eq!(
+            value["files"][0]["absPath"],
+            dir.path()
+                .join("2026-12-02/a3f9c1e2.mp4")
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert_eq!(value["timeoutCount"], 0);
+        assert_eq!(value["actions"]["canPlay"], true);
+        assert_eq!(value["actions"]["canDownload"], false);
+        assert_eq!(value["actions"]["canRetry"], false, "文件还在，重试会花钱");
+    }
+
+    #[test]
+    fn actions_entry_is_the_same_computation_as_view() {
+        let dir = TempDir::new("view-actions-agree");
+        fs::create_dir_all(dir.path().join("2026-12-02")).unwrap();
+        let file = FileEntry {
+            path: "2026-12-02/a3f9c1e2.mp4".into(),
+            name: "镜头推进_a3f9c1e2.mp4".into(),
+            bytes: 3,
+        };
+
+        let present_record = record(TaskStatus::Done, vec![file.clone()]);
+        fs::write(dir.path().join("2026-12-02/a3f9c1e2.mp4"), b"mp4").unwrap();
+        let projected = view(&present_record, &catalog(), dir.path()).unwrap();
+        let direct = actions(&present_record, dir.path(), present_record.updated_at).unwrap();
+        assert_eq!(projected["actions"]["canPlay"], direct.can_play);
+        assert_eq!(projected["actions"]["canDownload"], direct.can_download);
+        assert_eq!(projected["actions"]["canRetry"], direct.can_retry);
+        assert_eq!(projected["actions"]["canDelete"], direct.can_delete);
+        assert!(direct.can_play);
+
+        fs::remove_file(dir.path().join("2026-12-02/a3f9c1e2.mp4")).unwrap();
+        let missing = actions(&present_record, dir.path(), present_record.updated_at).unwrap();
+        assert!(!missing.can_play, "文件没了就不能播");
+        assert!(missing.can_download, "有 task_id 才能补下载");
+        assert!(missing.can_retry, "已完成后文件没了可以重试");
     }
 
     #[test]

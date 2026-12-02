@@ -73,6 +73,31 @@ impl Problem {
     }
 }
 
+impl ProblemKind {
+    /// wire 名：错误码只在这一处定义，`AppError.code` 与 JSON 序列化同源。
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Missing => "missing",
+            Self::NotFound => "not_found",
+            Self::TooLarge => "too_large",
+            Self::Network => "network",
+            Self::Upstream5xx => "upstream5xx",
+            Self::Upstream4xx => "upstream4xx",
+            Self::Auth => "auth",
+            Self::ContentReview => "content_review",
+            Self::NoArtifact => "no_artifact",
+            Self::Expired => "expired",
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::Verify => "verify",
+            Self::Storage => "storage",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProblemKind {

@@ -59,6 +59,8 @@ impl EventSink for NoopSink {
     fn send(&self, _event: Event) {}
 }
 
+/// 可克隆的发射器：`startup` 要把同一份 sink 同时给 `AppState` 与 `OnlineListener`。
+#[derive(Clone)]
 pub struct Events {
     sink: Arc<dyn EventSink>,
 }

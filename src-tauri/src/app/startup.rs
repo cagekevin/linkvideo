@@ -19,7 +19,7 @@ use crate::adapters::memory::OsMemory;
 use crate::adapters::root::{choose_root, resolve_output};
 use crate::app::catalog::CatalogStore;
 use crate::app::config::ConfigStore;
-use crate::app::events::Events;
+use crate::app::events::{Event, Events};
 use crate::app::records::{self, AppState, BootLoad, SkippedRecord};
 use crate::app::runner::Runner;
 use crate::app::service::Service;
@@ -46,8 +46,22 @@ pub struct Boot {
     pub skipped: Vec<SkippedRecord>,
     /// 后台执行者；线程自己持有 `Arc`。`lib.rs` 在窗口 `setup` 后用它安装通知通道。
     pub(crate) runner: Arc<Runner>,
+    /// GUI 命令的唯一业务入口；`lib.rs` 交给 Tauri 管理。
+    pub service: Arc<Service>,
     _http: Option<LocalHttp>,
     _lock: FileLock,
+}
+
+/// 可达性翻转 → `Event::OnlineChanged`。
+///
+/// `adapters` 只定义 `OnlineListener` 端口，不认识 `Event`（plan §0.7）；
+/// 实现与装配都在这里，`adapters` 不反向依赖 `app`。
+struct OnlineEvents(Events);
+
+impl crate::adapters::http::OnlineListener for OnlineEvents {
+    fn online_changed(&self, online: bool) {
+        self.0.emit(Event::OnlineChanged { online });
+    }
 }
 
 #[derive(Debug)]
@@ -267,7 +281,12 @@ fn finish(
         BootFailure::new("models", Problem::invalid_at(now, message), 5)
     })?;
     let catalog_codes = whitelist.codes.clone();
+
+    // 先建发射器与网络状态，再让任何请求开跑：listener 只在启动时装一次（plan §0.7）。
+    let events = Events::noop();
     let http_client = Arc::new(Http::new(&root));
+    let net = http_client.net_status();
+    net.set_listener(Arc::new(OnlineEvents(events.clone())));
     let catalog_transport: Arc<dyn CatalogTransport> = http_client.clone();
     let linkfox: Arc<dyn LinkfoxTransport> = http_client;
     let catalog = Arc::new(CatalogStore::new(
@@ -280,7 +299,7 @@ fn finish(
     let state = Arc::new(AppState::new(
         root.clone(),
         config,
-        Events::noop(),
+        events,
         log.clone(),
         Arc::new(RealClock),
         report.records,
@@ -299,8 +318,10 @@ fn finish(
         Arc::clone(&runner),
         root.clone(),
         Arc::clone(&ready),
+        net,
     );
-    if slot.set(service).is_err() {
+    let handler: Arc<dyn crate::adapters::local_http::Handler> = service.clone();
+    if slot.set(handler).is_err() {
         log.line(
             Level::Warn,
             "",
@@ -322,6 +343,7 @@ fn finish(
         catalog_codes,
         skipped: report.skipped,
         runner,
+        service,
         _http: http,
         _lock,
     })
