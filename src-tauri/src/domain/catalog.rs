@@ -77,7 +77,10 @@ pub fn effective_models(
         }
         let upper = trimmed.to_uppercase();
         if !seen.insert(upper.clone()) {
-            problems.push(Problem::invalid_at(now, format!("模型标识重复，已忽略: {upper}")));
+            problems.push(Problem::invalid_at(
+                now,
+                format!("模型标识重复，已忽略: {upper}"),
+            ));
             continue;
         }
         codes.push(upper);
@@ -107,11 +110,16 @@ pub fn parse_catalog(
         .as_object()
         .ok_or_else(|| vec![upstream_problem(now, "目录响应不是对象".into())])?;
 
-    let top_code = object
-        .get("code")
-        .and_then(|value| value.as_i64().or_else(|| value.as_str().and_then(|text| text.parse().ok())));
+    let top_code = object.get("code").and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    });
     if top_code != Some(200) {
-        let message = object.get("msg").and_then(|value| value.as_str()).unwrap_or("");
+        let message = object
+            .get("msg")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
         return Err(vec![upstream_problem(
             now,
             format!("目录返回异常: code={top_code:?} msg={message}"),
@@ -141,7 +149,10 @@ pub fn parse_catalog(
         });
     }
 
-    Ok(Catalog { entries, fetched_at })
+    Ok(Catalog {
+        entries,
+        fetched_at,
+    })
 }
 
 fn parse_entry(row: &Value, code: &str) -> ModelEntry {

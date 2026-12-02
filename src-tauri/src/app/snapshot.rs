@@ -54,10 +54,7 @@ impl Snapshot {
     /// 顺序视图：只在脏时物化一次，之后返回同一个 `Arc<Vec<..>>`。
     pub fn load(&self) -> Arc<Vec<Arc<TaskRecord>>> {
         {
-            let guard = self
-                .inner
-                .read()
-                .unwrap_or_else(|error| error.into_inner());
+            let guard = self.inner.read().unwrap_or_else(|error| error.into_inner());
             if let Some(view) = &guard.view {
                 return Arc::clone(view);
             }

@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use tauri_app_lib::domain::catalog::{Catalog, Model, ModelEntry};
-use tauri_app_lib::domain::pricing::{price, Pricing, PRICE_FIELD};
+use tauri_app_lib::domain::pricing::{PRICE_FIELD, Pricing, price};
 use tauri_app_lib::domain::problem::ProblemKind;
 use tauri_app_lib::domain::validate::Plan;
 
@@ -69,10 +69,7 @@ fn assert_expectations(group: &str, fixture: &str) {
 
 #[test]
 fn flat_pricing_ignores_duration_and_voice() {
-    assert_expectations(
-        "flat",
-        include_str!("fixtures/catalog/pricing_flat.json"),
-    );
+    assert_expectations("flat", include_str!("fixtures/catalog/pricing_flat.json"));
 }
 
 #[test]
@@ -119,7 +116,10 @@ fn zero_is_a_valid_price() {
     let model = model_with("FREE", pricing);
     let catalog = catalog_with(model.clone());
 
-    assert_eq!(price(&plan(&model, "720P", 5, false), &catalog, 0).unwrap(), 0);
+    assert_eq!(
+        price(&plan(&model, "720P", 5, false), &catalog, 0).unwrap(),
+        0
+    );
 }
 
 #[test]

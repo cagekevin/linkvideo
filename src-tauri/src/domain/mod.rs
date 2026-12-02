@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod config;
 pub mod ids;
+pub mod naming;
 pub mod pricing;
 pub mod problem;
 pub mod record;

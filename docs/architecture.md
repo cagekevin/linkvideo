@@ -24,7 +24,7 @@
 | 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（当前空骨架，未注册命令）     | 组件直接 `invoke` / `listen`；别处注册命令              | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
 | 配置            | 应用配置与默认值的读写                       | `ConfigStore`（`load` / `get` / `save` / `reload`）  | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `ConfigStore` 之外被打开；两套默认值或两个写入口 |
 
-本机 HTTP `/tasks` 是第 9 个入口：默认关闭，或要求 token；不能只靠约定挡网页 POST。
+本机 HTTP `/tasks` 是第 9 个入口：只监听 `127.0.0.1:17863`，每个请求必须带 `Authorization: Bearer <data/http-token>`；串行处理，不校验 Origin。传输在 `adapters::local_http`，业务编排在 `app::service`，两者只通过 `Endpoint + body` 连接。
 
 ## 根目录
 
@@ -56,7 +56,7 @@
 
 ## 分层
 
-当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore` 与当前白名单；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前调 `boot()`，并持有返回的 `Boot`（内含 `AppState`、`CatalogStore` 与 `FileLock`）直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view`；`domain` 新增 `naming`。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -91,7 +91,7 @@
 domain ◀── app ──▶ adapters
 ```
 
-`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `http` / `lock` / `log` / `root`；`http` 是唯一出网点，其他适配器不联网。
+`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `root`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON。
 
 （允许谁 import 谁；反过来会坏在哪。只写会被违反的那几条。）
 
@@ -121,7 +121,7 @@ domain ◀── app ──▶ adapters
 
 这五条是本轮加固的结论，比上面的"目标态"更硬：**已经有测试与静态门兜着，不是待办**。
 
-- **写入口只有四个**：`create_draft` / `create_drafts` / `patch` / `delete`。id 与 seq 只由 `AppState` 在写锁内分配（`Watermark { taken_ids, next_seq }` 与锁同体）。违反时：`Change` 出现在 `records.rs` 之外，或出现第二条创建线。
+- **写入口只有四个**：`create_draft` / `create_drafts` / `patch` / `delete`。id 与 seq 只由 `AppState` 在写锁内分配（`Watermark { taken_ids, next_seq }` 与锁同体）。`patch` 带 `expected_status`（CAS），返回 `Option<TaskRecord>`：`Some` = 已落盘，`None` = 前置状态不符、什么都没写；`status` 非空时 `expected_status` 必须非空。违反时：`Change` 出现在 `records.rs` 之外，或出现第二条创建线，或状态迁移没带期望状态。
 - **记录带版本、严格解析**：`schemaVersion` 缺省按 1 读，`0` 与更高版本判 `unsupported_schema`；全部持久类型 `deny_unknown_fields`，未知字段进 `LoadReport.skipped`，不静默忽略。新增字段必须同提交 bump 版本。违反时：`record_v1_*` 系列测试变红，或缺省字段被静默补值。
 - **装载是唯一过滤点**：`load_boot` / `load_report` 共用一次遍历与 `parse_record`；`AppState::new` 只接收已过滤记录；日志只在启动处写一次（`records::log_skipped`）。违反时：`AppState::new` 里出现 `check_invariants`，或运行期重读时 `run.log` 增长。
 - **不变量读写共用**：`check_invariants` 同时是写门与读门，违反写不进盘、读进 `skipped`；`attempt_count <= attempts.len()`（不是相等）、时间戳有序。`Failed => error` 不是不变量（没有 PRD/TECH 依据）。违反时：`load_all_reports_inconsistent_record` 或 `write_rejects_inconsistent_record` 变红。

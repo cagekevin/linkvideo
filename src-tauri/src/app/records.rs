@@ -41,6 +41,8 @@ enum Change {
 
 #[derive(Debug, Clone, Default)]
 pub struct RecordPatch {
+    /// CAS 前置条件：只有当前状态等于它才写。`status` 非空时必须非空。
+    pub expected_status: Option<TaskStatus>,
     pub status: Option<TaskStatus>,
     pub batch_id: Option<String>,
     pub task_id: Option<String>,
@@ -52,7 +54,6 @@ pub struct RecordPatch {
     pub voice: Option<bool>,
     pub images: Option<Vec<Spec>>,
     pub files: Option<Vec<crate::domain::record::FileEntry>>,
-    pub files_missing: Option<bool>,
     pub relocated_from: Option<String>,
     pub lost: Option<bool>,
     pub error: Option<Problem>,
@@ -153,9 +154,6 @@ fn apply(record: &mut TaskRecord, patch: RecordPatch, clock: &dyn Clock) {
     if let Some(value) = patch.files {
         record.files = value;
     }
-    if let Some(value) = patch.files_missing {
-        record.files_missing = value;
-    }
     if let Some(value) = patch.relocated_from {
         record.relocated_from = Some(value);
     }
@@ -225,7 +223,6 @@ fn durable_for(change: &Change) -> bool {
     }
 }
 
-
 /// 身份水位：只有持锁的写者能分配 id / seq。启动时从 `BootIndex` 装入，删除不回退。
 #[derive(Debug, Default)]
 struct Watermark {
@@ -283,13 +280,15 @@ impl AppState {
         }
         let record = self.draft_record(input, &guard.taken_ids, &HashSet::new(), guard.next_seq);
         let id = record.id.clone();
-        let written = self.write_locked(
-            &id,
-            Change::Create(record),
-            EmitMode::Changed,
-            SnapshotMode::Update,
-            None,
-        )?;
+        let written = self
+            .write_locked(
+                &id,
+                Change::Create(record),
+                EmitMode::Changed,
+                SnapshotMode::Update,
+                None,
+            )?
+            .ok_or_else(|| Problem::internal_at(self.clock.wall_ms(), "Create 未产生记录"))?;
         guard.taken_ids.insert(id);
         guard.next_seq = guard.next_seq.saturating_add(1);
         Ok(written)
@@ -321,13 +320,18 @@ impl AppState {
     }
 
     /// 就地更新一条已有记录：命中快照就不读盘，未命中才回退 `load_one`。
-    pub fn patch(&self, id: &str, patch: RecordPatch) -> Result<TaskRecord, Problem> {
+    ///
+    /// `Ok(None)` 表示 `expected_status` 与当前状态不符，什么都没写。
+    pub fn patch(&self, id: &str, patch: RecordPatch) -> Result<Option<TaskRecord>, Problem> {
+        if patch.status.is_some() && patch.expected_status.is_none() {
+            return Err(Problem::internal_at(
+                self.clock.wall_ms(),
+                "状态迁移必须带 expected_status",
+            ));
+        }
         let _guard = self.lock();
         // 命中只复制这一条记录（不是整表），再交给写门校验并落盘。
-        let cached = self
-            .snapshot
-            .get(id)
-            .map(|record| record.as_ref().clone());
+        let cached = self.snapshot.get(id).map(|record| record.as_ref().clone());
         self.write_locked(
             id,
             Change::Patch(patch),
@@ -465,10 +469,17 @@ impl AppState {
                 SnapshotMode::Skip,
                 None,
             ) {
-                Ok(record) => {
+                Ok(Some(record)) => {
                     guard.taken_ids.insert(id);
                     guard.next_seq = guard.next_seq.saturating_add(1);
                     written.push(record);
+                }
+                Ok(None) => {
+                    self.finish_batch(&written);
+                    return Err(BulkWriteError {
+                        written,
+                        problem: Problem::internal_at(now, "Create 未产生记录"),
+                    });
                 }
                 Err(problem) => {
                     self.finish_batch(&written);
@@ -531,7 +542,7 @@ impl AppState {
         emit: EmitMode,
         snapshot: SnapshotMode,
         cached: Option<TaskRecord>,
-    ) -> Result<TaskRecord, Problem> {
+    ) -> Result<Option<TaskRecord>, Problem> {
         let now = self.clock.wall_ms();
         if !is_valid_id(id) {
             return Err(Problem::invalid_at(now, "id 非法"));
@@ -559,6 +570,11 @@ impl AppState {
                     Some(record) => record,
                     None => self.load_one(id)?,
                 };
+                if let Some(expected) = patch.expected_status {
+                    if record.status != expected {
+                        return Ok(None);
+                    }
+                }
                 let from = record.status;
                 apply(&mut record, patch, self.clock.as_ref());
                 if sets_seq {
@@ -586,7 +602,7 @@ impl AppState {
         if emit == EmitMode::Changed {
             self.events.changed(&record);
         }
-        Ok(record)
+        Ok(Some(record))
     }
 
     fn disk_seqs(&self) -> Result<Vec<SeqEntry>, Problem> {
@@ -1092,10 +1108,7 @@ mod tests {
             !taken_before.contains(&record.id),
             "新 id 不得是启动时已占用的 id"
         );
-        assert!(
-            watermark(&h).0.contains(&record.id),
-            "创建后 id 必须占位"
-        );
+        assert!(watermark(&h).0.contains(&record.id), "创建后 id 必须占位");
         assert_eq!(record.seq, Some(0), "seq 应等于启动水位");
         assert_eq!(watermark(&h).1, 1);
     }
@@ -1131,6 +1144,7 @@ mod tests {
         let record = h.state.create_draft(input()).unwrap();
         let patch = RecordPatch {
             status: Some(TaskStatus::Pending),
+            expected_status: Some(TaskStatus::Draft),
             snapshot: Some(snapshot()),
             clear: vec![
                 Clear::TaskId,
@@ -1142,7 +1156,11 @@ mod tests {
             ],
             ..Default::default()
         };
-        let record = h.state.patch(&record.id, patch).unwrap();
+        let record = h
+            .state
+            .patch(&record.id, patch)
+            .unwrap()
+            .expect("Draft → Pending 应命中");
 
         assert_eq!(record.status, TaskStatus::Pending);
         assert!(record.task_id.is_none());
@@ -1150,6 +1168,64 @@ mod tests {
         assert!(record.ratio.is_none());
         assert!(record.error.is_none());
         assert!(record.files.is_empty());
+    }
+
+    #[test]
+    fn patch_requires_expected_status_for_transition() {
+        let h = harness();
+        let record = h.state.create_draft(input()).unwrap();
+        let path = record_path(&h.state.root, &record.id);
+        let bytes = fs::read(&path).unwrap();
+
+        let result = h.state.patch(
+            &record.id,
+            RecordPatch {
+                status: Some(TaskStatus::Pending),
+                ..Default::default()
+            },
+        );
+
+        assert!(result.is_err(), "状态迁移没带 expected_status 必须拒绝");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn patch_cas_miss_writes_nothing() {
+        let h = harness();
+        let record = h.state.create_draft(input()).unwrap();
+        let path = record_path(&h.state.root, &record.id);
+        let bytes = fs::read(&path).unwrap();
+        let events_before = h.events.lock().unwrap().len();
+
+        let missed = h
+            .state
+            .patch(
+                &record.id,
+                RecordPatch {
+                    status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Running),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(missed.is_none(), "前置状态不符应返回 None");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(h.events.lock().unwrap().len(), events_before);
+
+        let hit = h
+            .state
+            .patch(
+                &record.id,
+                RecordPatch {
+                    status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Draft),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(hit.is_some(), "前置状态相符应写入");
     }
 
     #[test]
@@ -1164,6 +1240,7 @@ mod tests {
 
         let patch = RecordPatch {
             status: Some(TaskStatus::Done),
+            expected_status: Some(TaskStatus::Draft),
             ..Default::default()
         };
         assert!(h.state.patch(&record.id, patch).is_err());
@@ -1190,6 +1267,7 @@ mod tests {
                     &record.id,
                     RecordPatch {
                         status: Some(TaskStatus::Done),
+                        expected_status: Some(TaskStatus::Draft),
                         ..Default::default()
                     },
                 )
@@ -1202,6 +1280,7 @@ mod tests {
 
         let patch = RecordPatch {
             status: Some(TaskStatus::Pending),
+            expected_status: Some(TaskStatus::Draft),
             snapshot: Some(snapshot()),
             clear: vec![Clear::Seq],
             ..Default::default()
@@ -1298,7 +1377,11 @@ mod tests {
                 .all(|record| record.attempt_count == 0),
             "自洽失败不得改快照"
         );
-        assert_eq!(h.events.lock().unwrap().len(), events_before, "自洽失败不得发事件");
+        assert_eq!(
+            h.events.lock().unwrap().len(),
+            events_before,
+            "自洽失败不得发事件"
+        );
     }
 
     #[test]
@@ -1333,10 +1416,7 @@ mod tests {
             },
         );
 
-        assert!(
-            result.is_err(),
-            "Problem.subject 是 DraftOrder 时不得落盘"
-        );
+        assert!(result.is_err(), "Problem.subject 是 DraftOrder 时不得落盘");
     }
 
     #[test]
@@ -1348,37 +1428,44 @@ mod tests {
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Draft),
                     snapshot: Some(snapshot()),
                     clear: vec![Clear::Seq],
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Draft → Pending 应命中");
         h.state
             .patch(
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Pending → Submitting 应命中");
         h.state
             .patch(
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Failed),
+                    expected_status: Some(TaskStatus::Submitting),
                     task_id: Some("2127604932748652544".into()),
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Submitting → Failed 应命中");
         let record = h
             .state
             .patch(
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Failed),
                     clear: vec![Clear::TaskId, Clear::Files, Clear::Error],
                     attempt_count: Some(0),
                     upload_attempts: Some(0),
@@ -1388,7 +1475,8 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Failed → Pending 应命中");
 
         assert_eq!(record.status, TaskStatus::Pending);
         assert!(record.task_id.is_none());
@@ -1407,7 +1495,8 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("无条件改提示词应命中");
         assert_eq!(record.state_since_wall, before.state_since_wall);
         // 命中快照后 patch 不再读盘，进程内单调钟起点必须原样保留；
         // 之前断言 None 是"每次都从磁盘读回"的副作用，不是契约。
@@ -1687,7 +1776,11 @@ mod tests {
 
         assert_eq!(report.skipped.len(), 1);
         assert!(path.exists(), "被跳过的文件必须留在原路径");
-        assert_eq!(fs::read(&path).unwrap(), bytes, "跳过时不得补默认或重写文件");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "跳过时不得补默认或重写文件"
+        );
     }
 
     #[test]
@@ -1746,11 +1839,7 @@ mod tests {
             assert_eq!(record.seq, Some(index as u32), "seq 应按输入顺序递增");
         }
         assert_eq!(watermark(&h).1, 3);
-        assert_eq!(
-            read_dir_calls(),
-            calls_before,
-            "批量创建不得读 logs/ 目录"
-        );
+        assert_eq!(read_dir_calls(), calls_before, "批量创建不得读 logs/ 目录");
     }
 
     #[test]
@@ -1820,7 +1909,9 @@ mod tests {
         fs::create_dir_all(dir.path().join("logs")).unwrap();
 
         let (first, _events) = boot_state(dir.path());
-        let written = first.create_drafts(vec![input(), input(), input()]).unwrap();
+        let written = first
+            .create_drafts(vec![input(), input(), input()])
+            .unwrap();
         assert_eq!(
             written.iter().filter_map(|r| r.seq).collect::<Vec<_>>(),
             vec![0, 1, 2]
@@ -1856,7 +1947,11 @@ mod tests {
         let report = h.state.load_all().unwrap();
 
         assert_eq!(report.skipped.len(), 1);
-        assert_eq!(watermark(&h), (taken_before, next_before), "运行期重读不得安装或改写水位");
+        assert_eq!(
+            watermark(&h),
+            (taken_before, next_before),
+            "运行期重读不得安装或改写水位"
+        );
     }
 
     #[test]
@@ -1979,11 +2074,7 @@ mod tests {
         assert_eq!(error.written.len(), 1);
         assert!(record_path(&h.state.root, &error.written[0].id).exists());
         assert_eq!(h.state.snapshot.load().len(), 1);
-        assert_eq!(
-            watermark(&h).1,
-            1,
-            "水位停在已写部分之后，失败那条不占 seq"
-        );
+        assert_eq!(watermark(&h).1, 1, "水位停在已写部分之后，失败那条不占 seq");
         assert!(watermark(&h).0.contains(&error.written[0].id));
     }
 
@@ -2051,7 +2142,8 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("无条件改提示词应命中");
 
         assert_eq!(patched.prompt, "新提示词");
         assert_eq!(load_one_calls(), 0, "命中快照的 Patch 不该读盘");
@@ -2159,31 +2251,37 @@ mod tests {
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Draft),
                     snapshot: Some(snapshot()),
                     clear: vec![Clear::Seq],
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Draft → Pending 应命中");
         h.state
             .patch(
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Pending → Submitting 应命中");
         h.state
             .patch(
                 &id,
                 RecordPatch {
                     status: Some(TaskStatus::Running),
+                    expected_status: Some(TaskStatus::Submitting),
                     task_id: Some("2127604932748652544".into()),
                     ..Default::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .expect("Submitting → Running 应命中");
 
         let path = record_path(&h.state.root, &id);
         let bytes = fs::read(&path).unwrap();
@@ -2195,6 +2293,7 @@ mod tests {
             &id,
             RecordPatch {
                 status: Some(TaskStatus::Done),
+                expected_status: Some(TaskStatus::Running),
                 files: Some(vec![FileEntry {
                     path: "2026-12-02/x.mp4".into(),
                     name: "x.mp4".into(),
@@ -2210,6 +2309,7 @@ mod tests {
             &id,
             RecordPatch {
                 status: Some(TaskStatus::Timeout),
+                expected_status: Some(TaskStatus::Running),
                 timeout_count: Some(1),
                 ..Default::default()
             },

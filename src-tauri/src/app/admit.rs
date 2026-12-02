@@ -17,7 +17,12 @@ pub const MAX_TOTAL_BYTES: u64 = 150 * 1024 * 1024;
 /// 校验一批素材；通过时返回带 `size_at_admit` 的副本。
 pub fn admit(images: &[Spec], model: &Model, now: u64) -> Result<Vec<Spec>, Vec<Problem>> {
     if images.is_empty() {
-        return Err(vec![media_problem(now, None, ProblemKind::Missing, "至少一张图")]);
+        return Err(vec![media_problem(
+            now,
+            None,
+            ProblemKind::Missing,
+            "至少一张图",
+        )]);
     }
     if model.max_images == 0 {
         return Err(vec![media_problem(
@@ -48,7 +53,12 @@ pub fn admit(images: &[Spec], model: &Model, now: u64) -> Result<Vec<Spec>, Vec<
 
     for (index, spec) in images.iter().enumerate() {
         if spec.kind != MediaKind::Image {
-            problems.push(media_problem(now, Some(index), ProblemKind::Invalid, "只收图片"));
+            problems.push(media_problem(
+                now,
+                Some(index),
+                ProblemKind::Invalid,
+                "只收图片",
+            ));
             continue;
         }
 
@@ -98,10 +108,20 @@ fn admit_local(path: &Path, index: usize, now: u64) -> Result<u64, Problem> {
         )
     })?;
     if metadata.is_dir() {
-        return Err(media_problem(now, Some(index), ProblemKind::Invalid, "是目录，不是图片"));
+        return Err(media_problem(
+            now,
+            Some(index),
+            ProblemKind::Invalid,
+            "是目录，不是图片",
+        ));
     }
     if metadata.len() == 0 {
-        return Err(media_problem(now, Some(index), ProblemKind::Invalid, "是空文件"));
+        return Err(media_problem(
+            now,
+            Some(index),
+            ProblemKind::Invalid,
+            "是空文件",
+        ));
     }
     if metadata.len() > MAX_IMAGE_BYTES {
         return Err(media_problem(
@@ -243,7 +263,11 @@ mod tests {
 
         let problems = admit(&[local(a), local(b)], &model, 1).unwrap_err();
 
-        assert!(problems.iter().any(|problem| problem.message.contains("最多")));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.message.contains("最多"))
+        );
     }
 
     #[test]
@@ -269,7 +293,11 @@ mod tests {
         let problems = admit(&[local(png_as_jpg), local(jpeg_as_png)], &model(), 1).unwrap_err();
 
         assert_eq!(problems.len(), 2);
-        assert!(problems.iter().all(|problem| problem.kind == ProblemKind::Invalid));
+        assert!(
+            problems
+                .iter()
+                .all(|problem| problem.kind == ProblemKind::Invalid)
+        );
         assert_eq!(problems[0].subject, Some(Subject::SpecIndex(0)));
         assert_eq!(problems[1].subject, Some(Subject::SpecIndex(1)));
     }
@@ -282,7 +310,11 @@ mod tests {
 
         let problems = admit(&[local(path)], &model(), 1).unwrap_err();
 
-        assert!(problems.iter().any(|problem| problem.message.contains("空文件")));
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.message.contains("空文件"))
+        );
     }
 
     #[test]

@@ -158,6 +158,14 @@ mod tests {
     }
 
     #[test]
+    fn config_bad_name_template_rejected() {
+        let (dir, _) = store();
+        write_config(&dir, r#"{"nameFormat":"custom","nameTemplate":"{nope}"}"#);
+        let error = ConfigStore::load(dir.path()).err().unwrap();
+        assert!(error.message.contains("占位符"), "{}", error.message);
+    }
+
+    #[test]
     fn config_unknown_key_rejected() {
         let (dir, _) = store();
         write_config(&dir, r#"{"concurreny":2}"#);

@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use tauri_app_lib::domain::catalog::{effective_models, parse_catalog, ModelEntry};
+use tauri_app_lib::domain::catalog::{ModelEntry, effective_models, parse_catalog};
 use tauri_app_lib::domain::pricing::Pricing;
 use tauri_app_lib::domain::problem::ProblemKind;
 
@@ -198,10 +198,12 @@ fn all_unavailable_is_still_ok() {
     let catalog = parse_catalog(&payload, &codes, 0, 0).unwrap();
 
     assert_eq!(catalog.entries.len(), 2);
-    assert!(catalog
-        .entries
-        .iter()
-        .all(|entry| matches!(entry, ModelEntry::Unavailable { .. })));
+    assert!(
+        catalog
+            .entries
+            .iter()
+            .all(|entry| matches!(entry, ModelEntry::Unavailable { .. }))
+    );
 }
 
 #[test]
@@ -255,7 +257,8 @@ fn top_level_failures_are_err() {
 
 #[test]
 fn effective_models_env_overrides_config() {
-    let whitelist = effective_models(&["SEED_MINI".to_string()], Some("seed_v25, SEED"), 42).unwrap();
+    let whitelist =
+        effective_models(&["SEED_MINI".to_string()], Some("seed_v25, SEED"), 42).unwrap();
 
     assert_eq!(whitelist.codes, vec!["SEED_V25", "SEED"]);
     assert!(whitelist.problems.is_empty());
@@ -267,17 +270,21 @@ fn effective_models_reports_invalid_and_duplicate() {
 
     assert_eq!(whitelist.codes, vec!["SEED"]);
     assert_eq!(whitelist.problems.len(), 2);
-    assert!(whitelist
-        .problems
-        .iter()
-        .all(|problem| problem.kind == ProblemKind::Invalid));
+    assert!(
+        whitelist
+            .problems
+            .iter()
+            .all(|problem| problem.kind == ProblemKind::Invalid)
+    );
 }
 
 #[test]
 fn effective_models_empty_is_err() {
     let problems = effective_models(&[], Some(" , "), 42).unwrap_err();
     assert!(!problems.is_empty());
-    assert!(problems
-        .iter()
-        .all(|problem| problem.kind == ProblemKind::Invalid));
+    assert!(
+        problems
+            .iter()
+            .all(|problem| problem.kind == ProblemKind::Invalid)
+    );
 }

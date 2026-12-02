@@ -4,7 +4,7 @@ use tauri_app_lib::domain::catalog::Model;
 use tauri_app_lib::domain::pricing::Pricing;
 use tauri_app_lib::domain::problem::ProblemKind;
 use tauri_app_lib::domain::spec::MediaKind;
-use tauri_app_lib::domain::validate::{collect, image_kind, plan, Ratio, Wish};
+use tauri_app_lib::domain::validate::{Ratio, Wish, collect, image_kind, plan};
 
 fn model() -> Model {
     Model {
@@ -37,15 +37,21 @@ fn missing_resolution_and_duration_are_reported_together() {
     let problems = collect(&model(), &wish(), 1);
 
     assert_eq!(problems.len(), 2);
-    assert!(problems
-        .iter()
-        .any(|problem| problem.field.as_deref() == Some("resolution")));
-    assert!(problems
-        .iter()
-        .any(|problem| problem.field.as_deref() == Some("duration")));
-    assert!(problems
-        .iter()
-        .all(|problem| problem.kind == ProblemKind::Missing));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.field.as_deref() == Some("resolution"))
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.field.as_deref() == Some("duration"))
+    );
+    assert!(
+        problems
+            .iter()
+            .all(|problem| problem.kind == ProblemKind::Missing)
+    );
 }
 
 #[test]
@@ -131,10 +137,7 @@ fn image_kind_requires_extension_and_magic_to_agree() {
         "PNG 只给前 4 字节"
     );
     assert_eq!(
-        image_kind(
-            "png",
-            &[0x89, 0x50, 0x4E, 0x48, 0x0D, 0x0A, 0x1A, 0x0A]
-        ),
+        image_kind("png", &[0x89, 0x50, 0x4E, 0x48, 0x0D, 0x0A, 0x1A, 0x0A]),
         None,
         "PNG 第 4 字节不对"
     );

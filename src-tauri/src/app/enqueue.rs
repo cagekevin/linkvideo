@@ -9,7 +9,12 @@ use crate::domain::problem::Problem;
 use crate::domain::record::{TaskRecord, TaskSnapshot};
 use crate::domain::validate::{Plan, Wish, plan};
 
-pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<TaskRecord, Vec<Problem>> {
+/// 入队的纯前半段：模型解析 → 素材准入 → 参数校验 → `DraftInput`，不写盘。
+pub fn prepare(
+    state: &AppState,
+    wish: Wish,
+    catalog: &Catalog,
+) -> Result<DraftInput, Vec<Problem>> {
     let now = state.clock.wall_ms();
     let config = state.config.get();
     let code = wish
@@ -18,11 +23,7 @@ pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<TaskRe
         .unwrap_or(&config.defaults.model)
         .to_uppercase();
 
-    let model = match catalog
-        .entries
-        .iter()
-        .find(|entry| entry.code() == code)
-    {
+    let model = match catalog.entries.iter().find(|entry| entry.code() == code) {
         Some(ModelEntry::Available(model)) => model,
         Some(ModelEntry::Unavailable { reason, .. }) => {
             return Err(vec![Problem::invalid_at(
@@ -69,18 +70,26 @@ pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<TaskRe
         ..
     } = planned;
 
-    state
-        .create_draft(DraftInput {
-            prompt,
-            model: model.code,
-            resolution,
-            ratio: Some(ratio),
-            duration,
-            voice,
-            images,
-            snapshot: TaskSnapshot::from(&config, now),
-        })
-        .map_err(|problem| vec![problem])
+    Ok(DraftInput {
+        prompt,
+        model: model.code,
+        resolution,
+        ratio: Some(ratio),
+        duration,
+        voice,
+        images,
+        snapshot: TaskSnapshot::from(&config, now),
+    })
+}
+
+/// 入队 = `prepare` + 唯一写入口 `create_draft`。
+pub fn enqueue(
+    state: &AppState,
+    wish: Wish,
+    catalog: &Catalog,
+) -> Result<TaskRecord, Vec<Problem>> {
+    let input = prepare(state, wish, catalog)?;
+    state.create_draft(input).map_err(|problem| vec![problem])
 }
 
 #[cfg(test)]

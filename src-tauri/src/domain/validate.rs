@@ -124,6 +124,23 @@ fn filter_voice(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Problem
     }
 }
 
+/// 比例的唯一兜底：显式值优先；缺失或空串按「9:16 优先，否则模型首项」。
+///
+/// `preflight` 与执行器提交必须共用这一份，否则 `ratio=None` 会在预检按 9:16 过、
+/// 提交时按空串算价失败。
+pub fn canonical_ratio(model: &Model, ratio: Option<&str>) -> String {
+    match ratio {
+        Some(value) if !value.trim().is_empty() => value.to_string(),
+        _ => {
+            if model.ratios.iter().any(|item| item == "9:16") {
+                "9:16".to_string()
+            } else {
+                model.ratios.first().cloned().unwrap_or_default()
+            }
+        }
+    }
+}
+
 /// 校验并组装确定参数；素材准入由调用方先跑 `admit`，这里只管业务字段。
 pub fn plan(model: &Model, wish: &Wish, now: u64) -> Result<Plan, Vec<Problem>> {
     let problems = collect(model, wish, now);
@@ -131,19 +148,10 @@ pub fn plan(model: &Model, wish: &Wish, now: u64) -> Result<Plan, Vec<Problem>> 
         return Err(problems);
     }
 
-    let resolution = wish
-        .resolution
-        .clone()
-        .expect("collect 已保证分辨率非空");
+    let resolution = wish.resolution.clone().expect("collect 已保证分辨率非空");
     let ratio = match &wish.ratio {
-        Ratio::NotChosen => {
-            if model.ratios.iter().any(|item| item == "9:16") {
-                "9:16".to_string()
-            } else {
-                model.ratios.first().cloned().unwrap_or_default()
-            }
-        }
-        Ratio::Value(value) => value.clone(),
+        Ratio::NotChosen => canonical_ratio(model, None),
+        Ratio::Value(value) => canonical_ratio(model, Some(value)),
     };
     let duration = wish.duration.expect("collect 已保证时长非空");
     let prompt = wish.prompt.clone().unwrap_or_default();

@@ -223,12 +223,12 @@ fn sync_dir(_dir: Option<&Path>) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
 #[cfg(windows)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
@@ -236,6 +236,39 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
     // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
     let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 目标已存在时失败，绝不覆盖。下载改显示名用；`.part → <id>.mp4` 用 `replace_file`。
+#[cfg(unix)]
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    let from = long_path(from);
+    let to = long_path(to);
+    // `link` 在目标存在时返回 EEXIST，天然是「检查 + 独占」的一步。
+    std::fs::hard_link(&from, &to)?;
+    std::fs::remove_file(&from)
+}
+
+#[cfg(windows)]
+pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from: Vec<u16> = long_path(from)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let to: Vec<u16> = long_path(to)
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // 不带 MOVEFILE_REPLACE_EXISTING：目标存在 ⇒ ERROR_ALREADY_EXISTS。
+    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x8) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }

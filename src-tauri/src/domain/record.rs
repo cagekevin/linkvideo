@@ -37,6 +37,8 @@ pub struct TaskRecord {
     pub images: Vec<Spec>,
 
     pub files: Vec<FileEntry>,
+    /// v1 遗留字段：P2 起不再写、不再读；文件在不在由 `view` 的 `stat` 裁决。
+    /// 删除它要 bump `CURRENT_SCHEMA_VERSION` 并提供 v1→v2 迁移，P2 只记债。
     pub files_missing: bool,
     pub relocated_from: Option<String>,
     pub lost: bool,

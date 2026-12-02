@@ -333,7 +333,11 @@ mod tests {
 
     #[test]
     fn actions_come_from_facts_not_status() {
-        let with_file = actions(&record(TaskStatus::Done, Some("2127604932748652544")), true, 0);
+        let with_file = actions(
+            &record(TaskStatus::Done, Some("2127604932748652544")),
+            true,
+            0,
+        );
         assert!(with_file.can_play);
         assert!(with_file.can_open_folder);
         assert!(with_file.can_save_to_library);
@@ -343,22 +347,36 @@ mod tests {
         assert!(!with_file.can_retry);
         assert!(!with_file.can_mark_lost);
 
-        let missing_file = actions(&record(TaskStatus::Done, Some("2127604932748652544")), false, 0);
+        let missing_file = actions(
+            &record(TaskStatus::Done, Some("2127604932748652544")),
+            false,
+            0,
+        );
         assert!(missing_file.can_download);
         assert!(missing_file.can_retry);
         assert!(missing_file.can_mark_lost);
         assert!(!missing_file.can_play);
 
         let failed_without_task = actions(&record(TaskStatus::Failed, None), false, 0);
-        assert!(failed_without_task.can_retry, "重试按参数重发，不需要 task_id");
-        assert!(!failed_without_task.can_download, "没有 task_id 就不能补下载");
+        assert!(
+            failed_without_task.can_retry,
+            "重试按参数重发，不需要 task_id"
+        );
+        assert!(
+            !failed_without_task.can_download,
+            "没有 task_id 就不能补下载"
+        );
 
         let draft = actions(&record(TaskStatus::Draft, None), false, 0);
         assert!(draft.can_edit);
         assert!(!draft.can_retry);
         assert!(!draft.can_download);
 
-        let running = actions(&record(TaskStatus::Running, Some("2127604932748652544")), false, 0);
+        let running = actions(
+            &record(TaskStatus::Running, Some("2127604932748652544")),
+            false,
+            0,
+        );
         assert!(!running.can_retry, "还在生成中不提供重试");
         assert!(!running.can_download, "还没到产物阶段不提供下载");
     }

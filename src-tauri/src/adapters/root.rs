@@ -26,6 +26,37 @@ where
     candidates.iter().find(|c| probe(c)).cloned()
 }
 
+/// 输出目录的唯一解析口：默认 `"output"` 落在 `<root>/output`，相对路径拼 root，
+/// 绝对路径原样使用。不会拼出 `output/output`。
+pub fn resolve_output(root: &Path, configured: &str) -> PathBuf {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return root.join("output");
+    }
+    let path = Path::new(configured);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+/// 按日期分目录；调用方只在 `config.date_subdir` 为真时用它。
+pub fn date_subdir(output: &Path, date: &str) -> PathBuf {
+    output.join(date)
+}
+
+/// 墙钟毫秒 → 本地日期 `YYYY-MM-DD`；只用于目录名和文件名模板。
+pub fn date_label(wall_ms: u64) -> String {
+    use chrono::{Local, TimeZone};
+
+    Local
+        .timestamp_millis_opt(wall_ms as i64)
+        .single()
+        .map(|time| time.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".to_string())
+}
+
 /// 真实写探测：先 mkdir data，再写 .writable-test，最后无论成败都删掉测试文件。
 pub fn probe_writable(root: &Path) -> io::Result<bool> {
     let data = root.join("data");
@@ -86,5 +117,39 @@ mod tests {
 
         assert_eq!(chosen, dir.path().to_path_buf());
         assert!(!dir.path().join("data/.writable-test").exists());
+    }
+
+    #[test]
+    fn resolve_output_never_doubles_output() {
+        let root = Path::new("/workspace");
+        assert_eq!(resolve_output(root, ""), Path::new("/workspace/output"));
+        assert_eq!(
+            resolve_output(root, "output"),
+            Path::new("/workspace/output")
+        );
+        assert_eq!(
+            resolve_output(root, "videos"),
+            Path::new("/workspace/videos")
+        );
+        assert_eq!(
+            resolve_output(root, "/mnt/e/videos"),
+            Path::new("/mnt/e/videos")
+        );
+    }
+
+    #[test]
+    fn date_subdir_joins_under_output() {
+        assert_eq!(
+            date_subdir(Path::new("/workspace/output"), "2026-12-02"),
+            Path::new("/workspace/output/2026-12-02")
+        );
+    }
+
+    #[test]
+    fn date_label_is_yyyy_mm_dd() {
+        let label = date_label(1_796_097_366_428);
+        assert_eq!(label.len(), 10);
+        assert!(label.chars().filter(|ch| *ch == '-').count() == 2);
+        assert!(label.chars().all(|ch| ch.is_ascii_digit() || ch == '-'));
     }
 }

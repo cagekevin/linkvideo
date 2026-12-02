@@ -1,0 +1,768 @@
+//! 唯一对外业务入口：HTTP 与 P4 命令共用这套编排。
+//!
+//! 只做「解析 → prepare → preflight → 写 → 发布 / 读投影」；校验、算价、命名都复用已有模块。
+//! `Service` 不改已有记录，状态迁移只由 Runner 与恢复流程做。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+
+use crate::adapters::local_http::{Endpoint, Handler, LocalRequest, LocalResponse};
+use crate::adapters::root::resolve_output;
+use crate::app::catalog::CatalogStore;
+use crate::app::enqueue::prepare;
+use crate::app::preflight::preflight;
+use crate::app::records::{AppState, BulkWriteError, DraftInput};
+use crate::app::runner::Runner;
+use crate::app::view;
+use crate::domain::catalog::Catalog;
+use crate::domain::problem::{Problem, ProblemKind, Subject};
+use crate::domain::spec::{MediaKind, Source, Spec};
+use crate::domain::validate::{Ratio, Wish};
+
+pub struct Service {
+    state: Arc<AppState>,
+    catalog: Arc<CatalogStore>,
+    runner: Arc<Runner>,
+    root: PathBuf,
+    ready: Arc<AtomicBool>,
+}
+
+impl Service {
+    pub fn new(
+        state: Arc<AppState>,
+        catalog: Arc<CatalogStore>,
+        runner: Arc<Runner>,
+        root: PathBuf,
+        ready: Arc<AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state,
+            catalog,
+            runner,
+            root,
+            ready,
+        })
+    }
+
+    fn now(&self) -> u64 {
+        self.state.clock.wall_ms()
+    }
+
+    fn catalog(&self) -> Option<Arc<Catalog>> {
+        self.catalog.snapshot().catalog
+    }
+
+    fn state_view(&self, include_drafts: bool) -> LocalResponse {
+        let records = self.state.snapshot.load();
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        let catalog = self.catalog().unwrap_or_else(|| {
+            Arc::new(Catalog {
+                entries: Vec::new(),
+                fetched_at: 0,
+            })
+        });
+        let ready = self.ready.load(Ordering::SeqCst);
+        match view::state(
+            records.as_slice(),
+            &catalog,
+            &output_dir,
+            include_drafts,
+            ready,
+        ) {
+            Ok(value) => LocalResponse {
+                status: 200,
+                body: value.to_string(),
+            },
+            Err(problem) => self.server_error(problem),
+        }
+    }
+
+    fn drafts(&self, body: &[u8]) -> LocalResponse {
+        let now = self.now();
+        let Some(catalog) = self.catalog() else {
+            return self.server_error(Problem::internal_at(now, "目录不可用，不能入队"));
+        };
+        let parsed = match parse_tasks(body, now) {
+            Ok(parsed) => parsed,
+            Err(problem) => return self.bad_request(vec![problem]),
+        };
+        let (inputs, problems) = prepare_all(&self.state, parsed, &catalog);
+        if !problems.is_empty() {
+            return self.bad_request(problems);
+        }
+
+        match self.state.create_drafts(inputs) {
+            Ok(records) => {
+                let ids: Vec<String> = records.into_iter().map(|record| record.id).collect();
+                LocalResponse {
+                    status: 200,
+                    body: json!({ "ids": ids }).to_string(),
+                }
+            }
+            Err(error) => self.bulk_error(error),
+        }
+    }
+
+    fn tasks(&self, body: &[u8]) -> LocalResponse {
+        let now = self.now();
+        let Some(catalog) = self.catalog() else {
+            return self.server_error(Problem::internal_at(now, "目录不可用，不能发布"));
+        };
+        let parsed = match parse_tasks(body, now) {
+            Ok(parsed) => parsed,
+            Err(problem) => return self.bad_request(vec![problem]),
+        };
+        let (inputs, problems) = prepare_all(&self.state, parsed, &catalog);
+        if !problems.is_empty() {
+            return self.bad_request(problems);
+        }
+
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if let Err(problems) = preflight(
+            &inputs,
+            &catalog,
+            &output_dir,
+            Subject::RequestIndex(0),
+            now,
+        ) {
+            return self.bad_request(problems);
+        }
+
+        let written = match self.state.create_drafts(inputs) {
+            Ok(records) => records,
+            Err(error) => return self.bulk_error(error),
+        };
+        let ids: Vec<String> = written.into_iter().map(|record| record.id).collect();
+        let accepted = ids.len();
+
+        match self.runner.publish(ids.clone()) {
+            Ok(batch_id) => LocalResponse {
+                status: 200,
+                body: json!({
+                    "batchId": batch_id,
+                    "ids": ids,
+                    "accepted": accepted,
+                    "receivedAt": now,
+                })
+                .to_string(),
+            },
+            Err(problems) => {
+                if problems
+                    .iter()
+                    .any(|problem| problem.kind == ProblemKind::Internal)
+                {
+                    let problem = problems
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| Problem::internal_at(now, "发布失败"));
+                    self.server_error(problem)
+                } else {
+                    self.bad_request(problems)
+                }
+            }
+        }
+    }
+
+    fn bad_request(&self, problems: Vec<Problem>) -> LocalResponse {
+        let error = format_problems(&problems);
+        LocalResponse {
+            status: 400,
+            body: json!({ "error": error, "problems": problems }).to_string(),
+        }
+    }
+
+    fn server_error(&self, mut problem: Problem) -> LocalResponse {
+        if problem.detail.is_none() {
+            problem.detail = Some(problem.message.clone());
+        }
+        let error = problem.message.clone();
+        LocalResponse {
+            status: 500,
+            body: json!({ "error": error, "problems": [problem] }).to_string(),
+        }
+    }
+
+    fn bulk_error(&self, error: BulkWriteError) -> LocalResponse {
+        let mut problem = error.problem;
+        let ids: Vec<String> = error.written.into_iter().map(|record| record.id).collect();
+        let extra = format!("已写 id: {}", ids.join(", "));
+        problem.detail = Some(match problem.detail {
+            Some(detail) => format!("{detail}; {extra}"),
+            None => extra,
+        });
+        self.server_error(problem)
+    }
+}
+
+impl Handler for Service {
+    fn handle(&self, request: LocalRequest) -> LocalResponse {
+        match request.endpoint {
+            Endpoint::State { include_drafts } => self.state_view(include_drafts),
+            Endpoint::Drafts => self.drafts(&request.body),
+            Endpoint::Tasks => self.tasks(&request.body),
+        }
+    }
+}
+
+struct Parsed {
+    index: usize,
+    wish: Wish,
+    problems: Vec<Problem>,
+}
+
+fn parse_tasks(body: &[u8], now: u64) -> Result<Vec<Parsed>, Problem> {
+    let value: Value = serde_json::from_slice(body)
+        .map_err(|error| Problem::invalid_at(now, format!("请求体不是合法 JSON: {error}")))?;
+    let tasks = value
+        .get("tasks")
+        .and_then(Value::as_array)
+        .filter(|tasks| !tasks.is_empty())
+        .ok_or_else(|| Problem::invalid_at(now, "tasks 必须是非空数组"))?;
+
+    let mut parsed = Vec::with_capacity(tasks.len());
+    for (index, item) in tasks.iter().enumerate() {
+        let mut problems = Vec::new();
+        let Some(object) = item.as_object() else {
+            problems.push(index_problem(now, index, "任务必须是对象"));
+            parsed.push(Parsed {
+                index,
+                wish: empty_wish(),
+                problems,
+            });
+            continue;
+        };
+
+        let prompt = text_field(object, "prompt", now, index, &mut problems);
+        let model = text_field(object, "model", now, index, &mut problems);
+        if model
+            .as_deref()
+            .map_or(true, |value| value.trim().is_empty())
+        {
+            let mut problem = Problem::missing_at(now, "model", "模型必填");
+            problem.subject = Some(Subject::RequestIndex(index));
+            problems.push(problem);
+        }
+        let resolution = text_field(object, "resolution", now, index, &mut problems);
+        let ratio = ratio_field(object, now, index, &mut problems);
+        let duration = duration_field(object, now, index, &mut problems);
+        let voice = voice_field(object, now, index, &mut problems);
+        let images = images_field(object, now, index, &mut problems);
+
+        parsed.push(Parsed {
+            index,
+            wish: Wish {
+                images,
+                model,
+                resolution,
+                ratio,
+                duration,
+                prompt,
+                voice,
+            },
+            problems,
+        });
+    }
+    Ok(parsed)
+}
+
+fn prepare_all(
+    state: &AppState,
+    parsed: Vec<Parsed>,
+    catalog: &Catalog,
+) -> (Vec<DraftInput>, Vec<Problem>) {
+    let mut inputs = Vec::with_capacity(parsed.len());
+    let mut problems = Vec::new();
+
+    for Parsed {
+        index,
+        wish,
+        problems: mut found,
+    } in parsed
+    {
+        problems.append(&mut found);
+        match prepare(state, wish, catalog) {
+            Ok(input) => inputs.push(input),
+            Err(mut found) => {
+                for problem in &mut found {
+                    problem.subject = Some(Subject::RequestIndex(index));
+                }
+                problems.append(&mut found);
+            }
+        }
+    }
+
+    (inputs, problems)
+}
+
+fn empty_wish() -> Wish {
+    Wish {
+        images: Vec::new(),
+        model: None,
+        resolution: None,
+        ratio: Ratio::NotChosen,
+        duration: None,
+        prompt: None,
+        voice: None,
+    }
+}
+
+fn text_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    now: u64,
+    index: usize,
+    problems: &mut Vec<Problem>,
+) -> Option<String> {
+    match object.get(key) {
+        None => None,
+        Some(Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            problems.push(index_problem(now, index, format!("{key} 必须是字符串")));
+            None
+        }
+    }
+}
+
+fn ratio_field(
+    object: &serde_json::Map<String, Value>,
+    now: u64,
+    index: usize,
+    problems: &mut Vec<Problem>,
+) -> Ratio {
+    match object.get("ratio") {
+        None => Ratio::NotChosen,
+        Some(Value::String(value)) => Ratio::Value(value.clone()),
+        Some(_) => {
+            problems.push(index_problem(now, index, "ratio 必须是字符串"));
+            Ratio::NotChosen
+        }
+    }
+}
+
+fn duration_field(
+    object: &serde_json::Map<String, Value>,
+    now: u64,
+    index: usize,
+    problems: &mut Vec<Problem>,
+) -> Option<u32> {
+    match object.get("duration") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(number) if number <= u64::from(u32::MAX) => Some(number as u32),
+            _ => {
+                problems.push(index_problem(now, index, "duration 必须是非负整数"));
+                None
+            }
+        },
+    }
+}
+
+fn voice_field(
+    object: &serde_json::Map<String, Value>,
+    now: u64,
+    index: usize,
+    problems: &mut Vec<Problem>,
+) -> Option<bool> {
+    match object.get("voice") {
+        None => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => {
+            problems.push(index_problem(now, index, "voice 必须是布尔值"));
+            None
+        }
+    }
+}
+
+fn images_field(
+    object: &serde_json::Map<String, Value>,
+    now: u64,
+    index: usize,
+    problems: &mut Vec<Problem>,
+) -> Vec<Spec> {
+    let Some(value) = object.get("images") else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        problems.push(index_problem(now, index, "images 必须是字符串数组"));
+        return Vec::new();
+    };
+
+    let mut images = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.as_str() else {
+            problems.push(index_problem(now, index, "images 里每一项都必须是字符串"));
+            continue;
+        };
+        let source = if text.starts_with("http://") || text.starts_with("https://") {
+            Source::Url(text.to_string())
+        } else {
+            Source::Local(PathBuf::from(text))
+        };
+        images.push(Spec {
+            source,
+            kind: MediaKind::Image,
+            size_at_admit: None,
+        });
+    }
+    images
+}
+
+fn index_problem(now: u64, index: usize, message: impl Into<String>) -> Problem {
+    let mut problem = Problem::invalid_at(now, message);
+    problem.subject = Some(Subject::RequestIndex(index));
+    problem
+}
+
+fn format_problems(problems: &[Problem]) -> String {
+    let mut indexed: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut plain = Vec::new();
+    for problem in problems {
+        match &problem.subject {
+            Some(Subject::RequestIndex(index)) => {
+                indexed
+                    .entry(*index)
+                    .or_default()
+                    .push(problem.message.clone());
+            }
+            _ => plain.push(problem.message.clone()),
+        }
+    }
+
+    let mut lines = Vec::new();
+    for (index, messages) in indexed {
+        lines.push(format!("第 {} 条：{}", index + 1, messages.join("；")));
+    }
+    for message in plain {
+        lines.push(format!("请求：{message}"));
+    }
+    if lines.is_empty() {
+        "请求无效".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::*;
+    use crate::adapters::clock::FakeClock;
+    use crate::adapters::fs::{FailMode, clear_fail_mode, set_fail_mode};
+    use crate::adapters::http::{CatalogTransport, HttpError, LinkfoxTransport};
+    use crate::adapters::local_http::{Handler, LocalRequest};
+    use crate::adapters::log::LogSink;
+    use crate::adapters::test_support::TempDir;
+    use crate::app::catalog::CatalogStore;
+    use crate::app::runner::Runner;
+
+    const LIVE: &str = include_str!("../../tests/fixtures/catalog/live-2026-12-02.json");
+
+    struct CatalogFetch(String);
+
+    impl CatalogTransport for CatalogFetch {
+        fn fetch_catalog(&self) -> Result<String, HttpError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    struct NoTransport;
+
+    impl LinkfoxTransport for NoTransport {
+        fn upload(
+            &self,
+            _file_name: &str,
+            _bytes: &[u8],
+        ) -> Result<String, crate::adapters::http::UpstreamError> {
+            unreachable!()
+        }
+
+        fn create_task(
+            &self,
+            _request: &crate::adapters::http::CreateTaskRequest,
+        ) -> Result<crate::adapters::http::CreateTaskResult, crate::adapters::http::UpstreamError>
+        {
+            unreachable!()
+        }
+
+        fn query_task(
+            &self,
+            _id: &str,
+        ) -> Result<crate::adapters::http::QueryTaskResult, crate::adapters::http::UpstreamError>
+        {
+            unreachable!()
+        }
+
+        fn download(
+            &self,
+            _url: &str,
+            _part: &Path,
+        ) -> Result<u64, crate::adapters::http::UpstreamError> {
+            unreachable!()
+        }
+    }
+
+    struct Harness {
+        _dir: TempDir,
+        service: Arc<Service>,
+        state: Arc<AppState>,
+    }
+
+    fn codes() -> Vec<String> {
+        vec!["SEED_MINI".into(), "NO_PRICE".into()]
+    }
+
+    fn catalog_body() -> String {
+        let mut value: Value = serde_json::from_str(LIVE).unwrap();
+        value["data"].as_array_mut().unwrap().push(json!({
+            "code": "NO_PRICE",
+            "apiCode": "no-price",
+            "name": "No Price",
+            "supportedResolutions": ["720P", "1080P"],
+            "supportedRatios": ["9:16"],
+            "supportedDurations": ["5"],
+            "refImageCount": 9,
+            "supportVoice": true,
+            // 故意缺 720P：prepare 能过，preflight 的 price 过不了。
+            "pricing": { "1080P": { "5": 70 } }
+        }));
+        value.to_string()
+    }
+
+    fn harness() -> Harness {
+        let dir = TempDir::new("service");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let log = LogSink::disabled();
+        let clock = Arc::new(FakeClock::new(1_000, 0));
+        let codes = codes();
+        let catalog = Arc::new(CatalogStore::new(
+            dir.path(),
+            Arc::new(CatalogFetch(catalog_body())),
+            clock.clone(),
+            &codes,
+        ));
+        catalog.refresh(&codes, true, &log).unwrap();
+        let boot = crate::app::startup::boot_at(dir.path()).unwrap();
+        let state = Arc::clone(&boot.state);
+        let runner = Runner::new(
+            Arc::clone(&state),
+            Arc::clone(&catalog),
+            Arc::new(NoTransport),
+            dir.path().to_path_buf(),
+        );
+        let ready = Arc::new(AtomicBool::new(true));
+        let service = Service::new(
+            Arc::clone(&state),
+            catalog,
+            runner,
+            dir.path().to_path_buf(),
+            ready,
+        );
+        Harness {
+            _dir: dir,
+            service,
+            state,
+        }
+    }
+
+    fn post(service: &Service, endpoint: Endpoint, body: &str) -> LocalResponse {
+        service.handle(LocalRequest {
+            endpoint,
+            body: body.as_bytes().to_vec(),
+        })
+    }
+
+    const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    fn image(harness: &Harness, name: &str) -> std::path::PathBuf {
+        let path = harness._dir.path().join(name);
+        fs::write(&path, PNG).unwrap();
+        path
+    }
+
+    fn valid_body(harness: &Harness, count: usize) -> String {
+        let tasks: Vec<Value> = (0..count)
+            .map(|index| {
+                let path = image(harness, &format!("a{index}.png"));
+                json!({
+                    "prompt": format!("第 {index} 条"),
+                    "model": "SEED_MINI",
+                    "resolution": "720P",
+                    "duration": 5,
+                    "images": [path.to_string_lossy()],
+                })
+            })
+            .collect();
+        json!({ "tasks": tasks }).to_string()
+    }
+
+    #[test]
+    fn drafts_writes_in_order_and_returns_ids() {
+        let harness = harness();
+        let response = post(&harness.service, Endpoint::Drafts, &valid_body(&harness, 2));
+
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        let ids = value["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        let records = harness.state.snapshot.load();
+        assert_eq!(records.len(), 2);
+        assert_eq!(ids[0], records[0].id);
+        assert_eq!(ids[1], records[1].id);
+    }
+
+    #[test]
+    fn one_bad_task_rejects_whole_batch() {
+        let harness = harness();
+        let good = valid_body(&harness, 1);
+        let mut value: Value = serde_json::from_str(&good).unwrap();
+        value["tasks"].as_array_mut().unwrap().push(json!({
+            "prompt": "坏的那条",
+            "model": "SEED_MINI",
+            "resolution": "720P",
+            "duration": 5,
+            "images": [harness._dir.path().join("missing.png").to_string_lossy()],
+        }));
+
+        let response = post(&harness.service, Endpoint::Drafts, &value.to_string());
+
+        assert_eq!(response.status, 400);
+        assert!(response.body.contains("第 2 条"));
+        assert_eq!(harness.state.snapshot.load().len(), 0);
+    }
+
+    #[test]
+    fn tasks_preflight_failure_writes_nothing() {
+        let harness = harness();
+        let mut value: Value = serde_json::from_str(&valid_body(&harness, 1)).unwrap();
+        value["tasks"][0]["images"] =
+            json!([harness._dir.path().join("missing.png").to_string_lossy()]);
+
+        let response = post(&harness.service, Endpoint::Tasks, &value.to_string());
+
+        assert_eq!(response.status, 400);
+        assert_eq!(harness.state.snapshot.load().len(), 0);
+    }
+
+    #[test]
+    fn tasks_price_missing_after_prepare_writes_nothing() {
+        let harness = harness();
+        let path = image(&harness, "price.png");
+        let body = json!({
+            "tasks": [{
+                "prompt": "缺价",
+                "model": "NO_PRICE",
+                "resolution": "720P",
+                "duration": 5,
+                "images": [path.to_string_lossy()],
+            }]
+        })
+        .to_string();
+
+        let response = post(&harness.service, Endpoint::Tasks, &body);
+
+        assert_eq!(response.status, 400);
+        assert!(response.body.contains("价格"), "实际: {}", response.body);
+        assert_eq!(harness.state.snapshot.load().len(), 0);
+    }
+
+    #[test]
+    fn tasks_returns_batch_and_moves_drafts_to_pending() {
+        let harness = harness();
+        let response = post(&harness.service, Endpoint::Tasks, &valid_body(&harness, 2));
+
+        assert_eq!(response.status, 200);
+        let value: Value = serde_json::from_str(&response.body).unwrap();
+        assert!(value["batchId"].as_str().unwrap().len() == 8);
+        assert_eq!(value["accepted"], 2);
+        assert_eq!(value["ids"].as_array().unwrap().len(), 2);
+        assert!(value["receivedAt"].is_number());
+
+        let records = harness.state.snapshot.load();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.status == crate::domain::status::TaskStatus::Pending)
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.batch_id.as_deref() == value["batchId"].as_str())
+        );
+    }
+
+    #[test]
+    fn missing_model_is_400_without_write() {
+        let harness = harness();
+        let path = image(&harness, "a.png");
+        let body = json!({
+            "tasks": [{
+                "prompt": "一",
+                "resolution": "720P",
+                "duration": 5,
+                "images": [path.to_string_lossy()],
+            }]
+        })
+        .to_string();
+
+        let response = post(&harness.service, Endpoint::Drafts, &body);
+
+        assert_eq!(response.status, 400);
+        assert!(response.body.contains("model"));
+        assert_eq!(harness.state.snapshot.load().len(), 0);
+    }
+
+    #[test]
+    fn partial_write_is_500_with_written_ids() {
+        let harness = harness();
+        let body = valid_body(&harness, 2);
+
+        set_fail_mode(FailMode::FailAfterWrites(1));
+        let response = post(&harness.service, Endpoint::Drafts, &body);
+        clear_fail_mode();
+
+        assert_eq!(response.status, 500);
+        assert!(response.body.contains("已写 id"), "实际: {}", response.body);
+        assert_eq!(harness.state.snapshot.load().len(), 1);
+    }
+
+    #[test]
+    fn invalid_json_is_400() {
+        let harness = harness();
+        let response = post(&harness.service, Endpoint::Drafts, "{not json");
+        assert_eq!(response.status, 400);
+        assert!(response.body.contains("problems"));
+    }
+
+    #[test]
+    fn state_reads_same_snapshot_and_include_drafts() {
+        let harness = harness();
+        let state = post(
+            &harness.service,
+            Endpoint::State {
+                include_drafts: false,
+            },
+            "",
+        );
+        assert_eq!(state.status, 200);
+        let value: Value = serde_json::from_str(&state.body).unwrap();
+        assert_eq!(value["counts"]["total"], 0);
+        assert_eq!(value["counts"]["ready"], true);
+    }
+
+    #[test]
+    fn tasks_without_catalog_price_is_rejected_before_write() {
+        let harness = harness();
+        // 目录里没有 1080P：预检失败，一条记录都不写。
+        let body = r#"{"tasks":[{"prompt":"一","model":"SEED_MINI","resolution":"1080P","duration":5,"images":["D:/a.png"]}]}"#;
+        let response = post(&harness.service, Endpoint::Tasks, body);
+        assert_eq!(response.status, 400);
+        assert_eq!(harness.state.snapshot.load().len(), 0);
+    }
+}

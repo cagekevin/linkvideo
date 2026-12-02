@@ -142,6 +142,7 @@ fn allowed_fields(event: &str) -> &'static [&'static str] {
         "upload" => &["kind", "bytes", "ms"],
         "panic" => &["worker", "msg"],
         "invariant" => &["msg"],
+        "storage" => &["detail"],
         "read_failed" => &["detail"],
         "parse_failed" => &["detail"],
         "cleanup" => &["detail"],

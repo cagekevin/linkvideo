@@ -100,7 +100,11 @@ fn enqueue_failure_leaves_logs_unchanged() {
 
     let problems = enqueue(&boot.state, wish, &catalog()).unwrap_err();
 
-    assert!(problems.iter().any(|problem| problem.field.as_deref() == Some("resolution")));
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.field.as_deref() == Some("resolution"))
+    );
     assert_eq!(record_count(&root), 0);
 
     drop(boot);

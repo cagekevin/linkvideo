@@ -1120,29 +1120,30 @@ pub fn plan(model: &Model, wish: &Wish, now: u64) -> Result<Plan, Vec<Problem>>;
 pub fn price(plan: &Plan, catalog: &Catalog, now: u64) -> Result<u32, Vec<Problem>>;
 
 /// 花钱前的唯一闸门。GUI 的「发布」和 /tasks 都调它。
+/// P2 只做 ③④⑤；参数与语音已由 `prepare` 的 `admit + plan` 做过。
 pub fn preflight(
-    records: &[TaskRecord],
+    inputs: &[DraftInput],
     catalog: &Catalog,
     output_dir: &Path,
+    base: Subject,
     now: u64,
-) -> Result<Vec<Plan>, Vec<Problem>>;
+) -> Result<(), Vec<Problem>>;
 ```
 
-`preflight` 五步，全过才返回 `Plan`：
+`base` 只取变体：`Subject::RequestIndex(_)` / `Subject::DraftOrder(_)`；实际下标由输入位置重写，
+传其他变体是调用方错误。`preflight` 三步全过才返回 `Ok(())`：
 
 | # | 检查 |
 |---|---|
-| ① | 参数合法（`plan()`，不查价） |
-| ② | 语音合法（模型不支持时传 true ⇒ Problem） |
-| ③ | 算得出价（`price()`，唯一一处） |
-| ④ | 素材文件都存在 |
-| ⑤ | 单条合计 ≤ 150 MB；磁盘 ≥ 本批估算 × 1.5 + 500 MB |
+| ① | 算得出价（`price()`，唯一一处） |
+| ② | 素材文件都存在（`DraftInput.images` 的 `Local` 路径） |
+| ③ | 单条素材合计 ≤ 150 MB；磁盘余量 P2 不做（记债） |
 
 `collect` **收集全部问题，不是第一条就停**。它把分辨率 / 比例 / 时长错误一起返回。
 
 `plan` 只在 `collect` 为空时返回 `Plan`，否则返回 `Err(Vec<Problem>)` —— 一次把全部问题交给调用方，不新增 `Invalid` 包装。
 
-`preflight` 的五步也要跑完再汇总：某条素材文件不存在，不应让同一条的分辨率错误被吞掉。素材检查读 `TaskRecord.images`（`admit` 已补 `size_at_admit`），不从 `Plan` 取；`Plan` 只放提交参数。
+`preflight` 的三步也要跑完再汇总：某条素材文件不存在，不应让同一条的价格错误被吞掉。素材检查读 `DraftInput.images`（`prepare` 已补 `size_at_admit`），不从 `Plan` 取；`Plan` 只放提交参数。参数合法性在 `prepare` 里已由 `admit + plan` 一次报全，`preflight` 不重复跑。
 
 **`admit` 收 `now`** —— 它产出带 `Problem.at` 的错误；但读盘仍只在 `app` 层，`domain` 不碰 fs。
 
@@ -1151,7 +1152,11 @@ pub fn preflight(
 ### 2.16 读出口
 
 ```rust
-pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> serde_json::Value;
+pub fn view(
+    record: &TaskRecord,
+    catalog: &Catalog,
+    output_dir: &Path,
+) -> Result<serde_json::Value, Problem>;
 ```
 
 **三个参数够了，不需要 `config`。** `output_dir` 由调用方用 `resolve_output(root, &config.output_dir)` 解析好后传入；`view()` 自己不再拼目录。
@@ -1178,7 +1183,7 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> serde_
   "ratio": "9:16",
   "duration": 5,
   "voice": false,
-  "images": [{ "source": { "Local": "D:/a.jpg" }, "kind": "Image" }],
+  "images": [{ "source": { "type": "local", "path": "D:/a.jpg" }, "kind": "image", "sizeAtAdmit": null }],
   "files": [
     { "path": "2026-12-01/a3f9c1e2.mp4", "name": "镜头推进_a3f9c1e2.mp4",
       "bytes": 2025074, "present": true }
@@ -1199,29 +1204,20 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> serde_
 
 **`files[].name` 不是派生字段** —— 它直接取存好的 `FileEntry.name`（下载改名时写入），不在 `view()` 里按 `display_name` 重算。上面的对照表就是理由。
 
-`unitCost` 取 `attempts.last().points`（历史价，不是当前目录价）。
+`unitCost` 取 `attempts` 里**最后一个 `Some(points)`**（历史价，不是当前目录价）——查询失败追加的 `None` 不能把它冲掉。
 `spent` 取 `attempts` 全部 `points` 求和。
 
-#### `present` 有 2 秒缓存
+#### `present` 的 stat 策略
 
-```rust
-static PRESENCE: Lazy<Mutex<HashMap<PathBuf, (bool, Instant)>>>;
+P2 不做 2 秒缓存（记债），每次 `view` 都 `stat`：
 
-/// abs 必须是拼好 output_dir 之后的完整路径。
-fn present_cached(abs: &Path) -> bool {
-    let mut cache = PRESENCE.lock().unwrap();
-    if let Some((v, at)) = cache.get(abs) {
-        if at.elapsed() < Duration::from_secs(2) { return *v; }
-    }
-    let v = abs.exists();
-    cache.insert(abs.to_path_buf(), (v, Instant::now()));
-    v
-}
-```
+- `Ok(metadata)` 且是文件 ⇒ `present: true`；
+- `NotFound` ⇒ `present: false`（正常态，不报错）；
+- 其他 IO 错误（权限、不是目录等）⇒ `view` 返回 `Err(Problem)`，`/state` 映射 500，不谎报丢失。
 
-**key 是完整绝对路径** —— 用相对路径当 key，改 `outputDir` 后会命中旧目录的缓存。
+**路径是 `output_dir` 拼 `FileEntry.path` 后的完整路径** —— 用相对路径 stat 会查错目录。
 
-写操作和 `outputDir` 变更都主动清缓存。
+`filesMissing` 由本次 `present` 派生：有任何一条 `present: false` 才是 `true`；没有产物时 `false`。`TaskRecord.files_missing` 是 v1 遗留字段，P2 起不再写、不再读；删除它要 bump `CURRENT_SCHEMA_VERSION` 并提供 v1→v2 迁移（见 `TD-03-8`）。
 
 #### `viewVersion` 是契约版本
 
@@ -1654,9 +1650,7 @@ pub fn publish(root: &Path, ids: &[String], catalog: &Catalog, config: &Config)
     }
     if !problems.is_empty() { return Err(problems); }
 
-    // ② 花钱前的唯一闸门（输出目录走 resolve_output）
-    let output_dir = resolve_output(root, &config.output_dir);
-    preflight(&records, catalog, &output_dir, now_ms())?;
+    // ② P2：Service 已经 prepare + preflight；publish 不再重复（输出目录走 resolve_output）
 
     // ③ 交给唯一的后台发布线程：它分配 batch_id 并回 ack，然后逐条 durable 迁移
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
@@ -1683,20 +1677,21 @@ fn publisher_loop(rx: Receiver<PublishJob>) {
         let total = job.ids.len() as u32;
         for (i, id) in job.ids.iter().enumerate() {
             // 只迁还是 draft 的：等待落盘期间被删 / 被别的批次拿走 ⇒ 跳过
-            let moved = write_if(&job.root, id, |r| r.status == Draft, Change::Patch(RecordPatch {
+            let moved = state.patch(id, RecordPatch {
                 status: Some(Pending),
+                expected_status: Some(Draft),
                 batch_id: Some(batch_id.clone()),
                 clear: vec![Clear::Seq],
                 ..Default::default()
-            }));
+            });
             match moved {
-                Ok(true) => EVENTS.emit(Event::PublishProgress {
+                Ok(Some(_)) => EVENTS.emit(Event::PublishProgress {
                     batch_id: batch_id.clone(), done: i as u32 + 1, total,
                 }),
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(p) => {
-                    // 存储失败 ⇒ 暂停提交（§3.4）；已经迁的保持 pending
-                    scheduler.pause(PauseReason::StorageFailure(p));
+                    // 存储失败 ⇒ 登记 storage；已经迁的保持 pending，本条及之后仍是 draft
+                    log_storage(id, p);
                     break;
                 }
             }
@@ -1708,6 +1703,8 @@ fn publisher_loop(rx: Receiver<PublishJob>) {
 
 `PUBLISHER` 在启动流程里创建（§5.6 ⑤），整个进程只有这一个发布落盘线程 —— 排队串行，不并发抢 `batch_id`。
 
+**P2 现状：** `/tasks` 的 `Service` 已先跑 `preflight`；`Runner::publish(Vec<String>)` 先验证全部记录存在且是 `draft`，不是就返回 `Err(Vec<Problem>)`（`Subject::DraftOrder(i)`），再分配 `batchId` 并把作业投给发布线程。发布线程逐条用 `patch(expected_status: Some(Draft))` 迁移，不手写文件；`Ok(None)` 表示等待期间被删/被别的批次拿走，直接跳过。每成功迁移一条发 `PublishProgress`，整批结束发 `PublishDone`。代码见 `app/runner.rs`。
+
 #### 四条必须有的保护
 
 | 保护 | 为什么 |
@@ -1715,9 +1712,9 @@ fn publisher_loop(rx: Receiver<PublishJob>) {
 | **唯一的后台发布线程** | GUI 和 `/tasks` 同时发也只排队串行，两批不会互相覆盖 `batchId` |
 | **全部必须 `draft`** | 否则第二批会给已经在 `pending`/`running` 的记录换新 `batchId`，甚至重复提交 |
 | **`preflight` 用 `resolve_output`** | 参数表里没有 `output_dir`，且默认 `"output"` 不能拼成 `output/output` |
-| **逐条 `write_if(draft)`** | 等待落盘期间记录被删 / 被再次发布时跳过，不覆盖别人的 `batchId` |
+| **逐条 `patch(expected_status: Draft)`** | 等待落盘期间记录被删 / 被再次发布时跳过，不覆盖别人的 `batchId` |
 
-`preflight` 返回 `Vec<Problem>`，`write` 返回 `Problem` —— **手动包成 `vec![p]`**，不实现 `From<Problem> for Vec<Problem>`（那会让所有 `?` 都变隐式，掩盖错误来源）。
+`preflight` 返回 `Vec<Problem>`，`patch` 返回 `Problem` —— **手动包成 `vec![p]`**，不实现 `From<Problem> for Vec<Problem>`（那会让所有 `?` 都变隐式，掩盖错误来源）。
 
 **发布不新建记录，不改快照，不写 `attempts`。**
 
@@ -1995,6 +1992,19 @@ fn classify(http_status: u16, payload: &Value) -> ErrorClass {
 
 **`Concurrency` 和 `RateLimit` 不能计入 `attempt_count`** —— 那是「排队」，不是「失败」。混进去会让默认 3 次的重试把「另一批占着几小时」直接判死。
 
+#### P2 子集：不暂停队列
+
+P2 只有一个执行线程，没有「暂停整批」的调度器。失败落点收窄为：
+
+| 类别 | 记录 | 后续 |
+|---|---|---|
+| `AuthFailed` | 提交阶段留 `pending` + `error`；查询阶段保持 `running` + `error` | **不重投**，下次启动恢复再试（换 key 续跑归 P3） |
+| `Concurrency` / `RateLimit` | 提交留 `pending` + `ready_at` + `busy_retries+1`；查询保持 `running` + `ready_at` + 计数 | 按 `ready_at` 退避重投，不暂停队列 |
+| `Transient` | 提交按 `attempt_count`，查询按同一上限 | 到 `max_attempts` 才 `failed` |
+| `Hard` | `failed` | 不重试 |
+
+上传阶段的 P2 子集：401/403 留 `pending` 不重投；429 按 `ready_at` 退避；408/5xx/网络按 `upload_attempts` 重试，到 `max_attempts` 才 `failed`；402/409 直接 `Hard`。上传失败只加 `attempts`，不加 `attempt_count`。
+
 **每次退避加 0–20% 抖动**，避免多条任务同一秒一起重投。
 
 **退避时间按任务各自记**（`ready_at` 落盘），不是全局一个闸门 —— 全局闸门会被最后一条重置，一开就整批齐撞。429 只影响当前任务：它的 `ready_at` 推后，其他任务照常提交。
@@ -2218,6 +2228,18 @@ fn verify_before_upload(spec: &Spec) -> Result<(), Problem> {
 
 **`status = 3` 不等于有产物** —— 必须同时看结果级 `status` 和 `url`。
 
+#### P2 子集：查询失败落点
+
+| 上游表现 | P2 落点 |
+|---|---|
+| 401 / 403 | 保持 `running`，只写 `error`；**不重投**，重启再试 |
+| 402 / 409 / 429 | 保持 `running` + `ready_at` + 退避计数 |
+| 408 / 5xx / 网络 | 保持 `running` + `attempt_count+1`；到 `max_attempts` 才 `failed` |
+| HTTP 404 | 保持 `running` + WARN；P2 不动 `gone_count`，按正常轮询继续 |
+| `status = 4` | `failed`，`error.detail` 存上游原文 |
+| `status = 3` 且无 `result.status = 1` + 非空 `url` | `no_artifact` |
+| 未知 `status` | 保持 `running` + WARN，原始值进 `run.log` |
+
 #### 上游变更的降级策略
 
 上游随时可能加状态、改字段名、改错误码。**默认行为是「不判死、保留原文、告诉用户」**，不是「报错」。
@@ -2427,19 +2449,19 @@ const MAX_QUERY_FAILURES: u32 = 3;   // = config.max_attempts 的默认值
 
 ```rust
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);  // 建连
-const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);     // 两次 read 的间隔上限
 const DOWNLOAD_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);   // 整段总预算
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;                   // 512 MB
 
 pub fn download(url: &str, part: &Path) -> Result<u64, Problem> {
-    // 单次 read 的上限挂在 Client 上（reqwest 的 read_timeout）。
-    // 不要用 RequestBuilder::timeout —— 那是整段请求的 deadline，不是单次 read。
+    // 全局唯一 client；超时挂在请求上。blocking 没有独立 read_timeout，循环 deadline 再兜一层。
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
-        .read_timeout(DOWNLOAD_READ_TIMEOUT)
         .build()?;
     let deadline = Instant::now() + DOWNLOAD_TOTAL_TIMEOUT;
-    let mut resp = client.get(url).send()?;
+    let mut resp = client
+        .get(url)
+        .timeout(DOWNLOAD_TOTAL_TIMEOUT)
+        .send()?;
 
     // ① Content-Type 先判
     let ct = header_lowercase(&resp, CONTENT_TYPE);
@@ -2492,24 +2514,25 @@ pub fn download(url: &str, part: &Path) -> Result<u64, Problem> {
 }
 ```
 
-**四个上限，各有各的语义：**
+**三个上限，各有各的语义：**
 
 | 上限 | 语义 | 防什么 |
 |---|---|---|
 | `DOWNLOAD_CONNECT_TIMEOUT` 10s | 建立连接最多等多久 | 连不上时 worker 占槽 |
-| `DOWNLOAD_READ_TIMEOUT` 30s | **两次 read 之间**最多等多久（socket 空闲） | CDN 卡住时 worker 永久占槽 |
 | `DOWNLOAD_TOTAL_TIMEOUT` 5min | **整段**最多花多久（连接 + 所有 read + 写盘） | 慢速持续传输（每秒 1 KB 也能拖 5 小时） |
 | `MAX_DOWNLOAD_BYTES` 512 MB | 单次产物大小 | 上游返回无限流写满磁盘 |
 
-**`RequestBuilder::timeout()` 不能用在这里：** 在 reqwest 里它是**整段请求的 deadline**，不是单次 read 的超时。写成 `.timeout(30s)` 会让请求在 30 秒时整体中断，300 秒的总预算永远走不到。
-
-所以两个常量必须分工：**30 秒管「一次 read 最多等多久」**，放在 Client 的 `read_timeout` 上；**300 秒管「整段最多花多久」**，只靠循环里的 `deadline` 检查。两者都不能省 —— 只有 read 超时，慢速传输能拖几小时；只有总超时，CDN 卡住时那 300 秒里 worker 一直被占着。
+blocking `reqwest` 没有按 read 的独立超时：唯一 client 只设 `connect_timeout`，目录 / 建单用请求级 30s，下载用请求级 300s，循环里的 `deadline` 再兜一层。三者都保留 —— 只有循环检查，socket 卡住时仍可能超过总预算；只有请求超时，某些读阻塞不会及时返回。
 
 **512 MB 的依据：** 30 秒 4K 视频约 60 MB。512 MB 是 8 倍余量，正常任务碰不到。
 
 **流式，不整段读内存。** 100 MB × 2 worker 整段读是 200 MB 峰值；流式是 64 KB × 2。
 
 **看第 4–8 字节** —— mp4 的 `ftyp` 前面是 4 字节长度字段。
+
+#### P2 子集：只下一次
+
+P2 下载只尝试一次；任一步失败（网络、非 mp4、写盘、改名）⇒ `download_failed`，**不补下载、不下载重试**。补下载 / 下载重试 / `redownload` 归 P3。`.part` 启动清理 P2 不做（同 id 重下会覆盖自己的 `.part`，不影响正确性）。
 
 #### 下载 → 改名的两步
 
@@ -2630,12 +2653,13 @@ pub enum Action {
 启动流程：
 
 ```
-① 抢单实例锁（失败 ⇒ 激活已开窗口，退出 0）
-② 清理残留：`logs/`、`data/` 下 `*.tmp` 全删；当前输出目录与 `previous_output_dir` 里 `.part` 超 1 小时删（规则同 §5.5）
-③ 扫 logs/ 全部记录
-④ 逐条 recover()，按 priority 排进队列
-⑤ 起 worker + 发布落盘线程
-⑥ READY = true，发 BulkChanged
+① 抢单实例锁（失败 ⇒ 激活已开窗口，退出 0）；建日志、生成 / 校验 `data/http-token`
+② 清理残留：`logs/`、`data/` 下 `*.tmp` 全删（`.part` 清理 P2 不做）
+③ 本机 HTTP 先起，`ready=false`
+④ 扫 logs/ 全部记录，装 `AppState` / `CatalogStore` / `Runner` / `Service`
+⑤ 逐条 recover()，把作业排进 `Runner` 的内存队列（`now < ready_at` 的延后）
+⑥ READY = true
+⑦ `runner.start()` 起发布线程 + 执行线程
 ```
 
 **5000 个文件在机械盘 + 杀软下可能 10–30 秒** —— 所以界面先出，扫描后台跑，`/state` 在 `READY` 前返回 503。
@@ -2872,6 +2896,31 @@ pub fn publish(spec: &Spec) -> Result<String, Problem> {
 `uploadByBase64` 是上游唯一的上传端点 —— 它只收 base64。没有 multipart 接口。
 
 代价是内存峰值 4 倍（读 → base64 → 拼 JSON → 序列化），所以上传串行（§5.3）。
+
+#### typed 传输与错误形状（P2）
+
+`adapters::http::Http` 同时实现 `CatalogTransport` 与 `LinkfoxTransport`，仍是唯一 `reqwest` 客户端；上游字段名只出现在这个文件。
+
+```rust
+pub(crate) trait LinkfoxTransport: Send + Sync {
+    fn upload(&self, file_name: &str, bytes: &[u8]) -> Result<String, UpstreamError>;
+    fn create_task(&self, request: &CreateTaskRequest) -> Result<CreateTaskResult, UpstreamError>;
+    fn query_task(&self, id: &str) -> Result<QueryTaskResult, UpstreamError>;
+    fn download(&self, url: &str, part: &Path) -> Result<u64, UpstreamError>;
+}
+```
+
+`UpstreamError { http_status, code, message, raw, fault }`；`Fault` → `ErrorClass` 的唯一映射：
+
+| `Fault` | 判据 | `ErrorClass` |
+|---|---|---|
+| `Timeout` / `Connect` | 超时、建连失败 | Transient |
+| `Status(http)` | 非 2xx | 按 §5.3.1 查 `http` |
+| `Business` | 2xx 且 `code != 200` | Hard |
+| `MissingKey` | `data/.env` 没有 key | AuthFailed |
+| `Protocol` | 2xx、`code = 200` 但 JSON 或必需字段缺失 | Hard |
+
+建单成功但响应无 `task_id` 走 `Protocol`，错误文案固定为「结果未知，可能已扣点，未自动重试」，**绝不重提**。
 
 ### 6.4 目录漂移检测
 
@@ -3618,6 +3667,9 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 - 串行处理请求
 - **不校验 Origin**（用户明确要求任何网页都能 POST）
 - 端口占用 ⇒ 告警，不启动 HTTP，GUI 照常可用，**不换端口**
+- token 在启动 `prepare` 生成 / 校验：`data/http-token` 是 32 位十六进制（Unix 0600）；不存在或为空 ⇒ 生成，非空但不合法或不可读 ⇒ **不启动 HTTP**，只写 `run.log`，不改写文件
+- `ready=false` 时所有已知端点返回 `503 {error, ready:false}`，**先于鉴权**；`finish` 写完 `AppState` / `Runner` / `Service` 并完成恢复后才置 `true`
+- `/tasks` 在 `create_drafts` 之前先跑 `preflight`；预检失败 400，一条记录都不写
 
 ### 9.1 端点
 

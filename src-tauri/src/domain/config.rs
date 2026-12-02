@@ -117,10 +117,12 @@ impl Config {
         if self.output_dir.is_empty() {
             return invalid("outputDir", "不能为空");
         }
-        if self.name_format == NameFormat::Custom
-            && self.name_template.as_deref().unwrap_or_default().is_empty()
-        {
-            return invalid("nameTemplate", "自定义格式时必须非空");
+        if self.name_format == NameFormat::Custom {
+            let template = self.name_template.as_deref().unwrap_or_default();
+            if template.is_empty() {
+                return invalid("nameTemplate", "自定义格式时必须非空");
+            }
+            crate::domain::naming::validate_template(template, now)?;
         }
         if let SoundOnFinish::Custom { path } = &self.sound_on_finish {
             if path.is_empty() {
@@ -249,11 +251,19 @@ pub fn converge_defaults(
 
     next.model = model.code.clone();
 
-    if !model.resolutions.iter().any(|item| item == &next.resolution) {
+    if !model
+        .resolutions
+        .iter()
+        .any(|item| item == &next.resolution)
+    {
         let fallback = if model.resolutions.iter().any(|item| item == "720P") {
             "720P"
         } else {
-            model.resolutions.first().map(String::as_str).unwrap_or_default()
+            model
+                .resolutions
+                .first()
+                .map(String::as_str)
+                .unwrap_or_default()
         };
         hints.push(format!(
             "你选的模型不支持 {}，已换成 {fallback}",

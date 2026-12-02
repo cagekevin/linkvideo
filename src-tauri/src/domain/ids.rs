@@ -36,6 +36,11 @@ pub fn new_id(taken: &HashSet<String>) -> String {
     }
 }
 
+/// 批次号只由发布线程生成；8 位十六进制与任务短码同形，但两者不共用命名空间。
+pub fn new_batch_id() -> String {
+    random_hex8(rand::random::<u32>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

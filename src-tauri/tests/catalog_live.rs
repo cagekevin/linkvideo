@@ -16,10 +16,7 @@ fn live_catalog_shape() {
     let rows = payload["data"].as_array().expect("data 必须是数组");
     assert_eq!(rows.len(), 13, "上游返回 13 个模型");
 
-    let codes: Vec<&str> = rows
-        .iter()
-        .filter_map(|row| row["code"].as_str())
-        .collect();
+    let codes: Vec<&str> = rows.iter().filter_map(|row| row["code"].as_str()).collect();
     for expected in ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"] {
         assert!(
             codes.contains(&expected),
@@ -65,14 +62,15 @@ fn live_get_matches_saved_shape() {
 
     let live: Value = serde_json::from_str(&body).expect("上游不是 JSON");
     let saved: Value = serde_json::from_str(LIVE).expect("fixture 不是 JSON");
-    assert_eq!(without_trace(live.clone()), without_trace(saved), "上游结构变了：重抓 fixture；traceId 不参与比较");
+    assert_eq!(
+        without_trace(live.clone()),
+        without_trace(saved),
+        "上游结构变了：重抓 fixture；traceId 不参与比较"
+    );
     assert_eq!(live["code"], 200);
     let rows = live["data"].as_array().expect("data 不是数组");
     assert_eq!(rows.len(), 13);
-    let codes: Vec<&str> = rows
-        .iter()
-        .filter_map(|row| row["code"].as_str())
-        .collect();
+    let codes: Vec<&str> = rows.iter().filter_map(|row| row["code"].as_str()).collect();
     for expected in ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"] {
         assert!(codes.contains(&expected), "缺 {expected}");
     }

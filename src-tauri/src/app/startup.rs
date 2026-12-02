@@ -1,12 +1,18 @@
-//! 启动顺序：root → mkdir → lock → log → 清 tmp → load_all → config → AppState。
-//! `Boot` 持有单实例锁直到进程退出；失败经 `BootFailure` 带到 `run()`。
+//! 启动顺序：root → prepare（mkdir / lock / log / 清 tmp / token / ready 标志）
+//! → 本机 HTTP（ready=false）→ finish（装载 / 配置 / 目录 / AppState / Runner / Service）
+//! → 恢复 → ready=true → runner.start。
+//!
+//! `Boot` 持有单实例锁与本机 HTTP 句柄直到进程退出；失败经 `BootFailure` 带到 `run()`。
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::adapters::clock::{Clock, RealClock};
 use crate::adapters::fs::{cleanup_orphan_tmp, long_path};
-use crate::adapters::http::Http;
+use crate::adapters::http::{CatalogTransport, Http, LinkfoxTransport};
+use crate::adapters::local_http::{HandlerSlot, LocalHttp};
 use crate::adapters::lock::FileLock;
 use crate::adapters::log::{Level, LogSink};
 use crate::adapters::root::choose_root;
@@ -14,17 +20,33 @@ use crate::app::catalog::CatalogStore;
 use crate::app::config::ConfigStore;
 use crate::app::events::Events;
 use crate::app::records::{self, AppState, BootLoad, SkippedRecord};
+use crate::app::runner::Runner;
+use crate::app::service::Service;
 use crate::domain::catalog::effective_models;
 use crate::domain::problem::Problem;
 
+/// 启动前半段：目录、锁、日志、token、`ready=false`。HTTP 在它之后、`finish` 之前启动。
+pub struct Prepared {
+    pub root: PathBuf,
+    pub log: LogSink,
+    pub ready: Arc<AtomicBool>,
+    /// token 生成/校验失败时仍出窗口，只是不启动 HTTP。
+    pub token: Result<String, String>,
+    _lock: FileLock,
+}
+
 pub struct Boot {
-    pub state: AppState,
+    pub state: Arc<AppState>,
     /// 目录的持有者；后台刷新与 P4 都只经它读写。
     pub(crate) catalog: Arc<CatalogStore>,
     /// 当前白名单；改白名单后必须用新 codes 调 `refresh(force = true)`。
     pub(crate) catalog_codes: Vec<String>,
     /// 启动时被跳过的记录。诊断的唯一载体，不再由别的模块二次扫描推导。
     pub skipped: Vec<SkippedRecord>,
+    /// 后台执行者；线程自己持有 `Arc`，这个字段保证 `Boot` 生命周期内可被诊断/关闭。
+    #[allow(dead_code)]
+    pub(crate) runner: Arc<Runner>,
+    _http: Option<LocalHttp>,
     _lock: FileLock,
 }
 
@@ -63,7 +85,32 @@ pub fn boot() -> Result<Boot, BootFailure> {
     let candidates = root_candidates();
     let root = resolve_root(&candidates)?;
     let env_models = std::env::var("LINK_VIDEO_MODELS").ok();
-    boot_at_with_env(&root, env_models.as_deref())
+
+    let prepared = prepare(&root)?;
+    let slot: HandlerSlot = Arc::new(OnceLock::new());
+    let http = match &prepared.token {
+        Ok(token) => match LocalHttp::start(
+            &prepared.root,
+            token,
+            Arc::clone(&prepared.ready),
+            Arc::clone(&slot),
+        ) {
+            Ok(http) => Some(http),
+            Err(error) => {
+                prepared.log.line(
+                    Level::Warn,
+                    "",
+                    "cleanup",
+                    &[("detail", &format!("本机 HTTP 未启动: {error}"))],
+                );
+                None
+            }
+        },
+        // `prepare` 已经把原因写进 run.log；token 失败只是不启动 HTTP。
+        Err(_) => None,
+    };
+
+    finish(prepared, slot, env_models.as_deref(), http, true)
 }
 
 /// 生产与测试共用 root 探测；失败列出全部候选路径，退出码 2。
@@ -87,12 +134,19 @@ pub fn resolve_root(candidates: &[PathBuf]) -> Result<PathBuf, BootFailure> {
     })
 }
 
-/// 测试入口：不探测 root、不读 env，直接按写死顺序启动。
+/// 测试入口：不探测 root、不读 env、不启动 HTTP / 线程，保持 P0 行为。
 pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
     boot_at_with_env(root, None)
 }
 
 fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootFailure> {
+    let prepared = prepare(root)?;
+    let slot: HandlerSlot = Arc::new(OnceLock::new());
+    finish(prepared, slot, env_models, None, false)
+}
+
+/// 前半段：只做不会失败的启动骨架；token 失败不阻断 GUI。
+pub fn prepare(root: &Path) -> Result<Prepared, BootFailure> {
     let now = RealClock.wall_ms();
     let data_dir = root.join("data");
     let logs_dir = root.join("logs");
@@ -148,13 +202,52 @@ fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootF
         );
     }
 
-    let BootLoad { report, index } = records::load_boot(root, RealClock.wall_ms())
+    let token = match load_or_create_token(root) {
+        Ok(token) => Ok(token),
+        Err(error) => {
+            log.line(
+                Level::Warn,
+                "",
+                "cleanup",
+                &[("detail", &format!("本机 HTTP 未启动: {error}"))],
+            );
+            Err(error)
+        }
+    };
+
+    Ok(Prepared {
+        root: root.to_path_buf(),
+        log,
+        ready: Arc::new(AtomicBool::new(false)),
+        token,
+        _lock: lock,
+    })
+}
+
+/// 后半段：装载、配置、目录、AppState、Runner、Service、恢复。`ready` 只在这里置一次。
+fn finish(
+    prepared: Prepared,
+    slot: HandlerSlot,
+    env_models: Option<&str>,
+    http: Option<LocalHttp>,
+    start_runner: bool,
+) -> Result<Boot, BootFailure> {
+    let Prepared {
+        root,
+        log,
+        ready,
+        token: _token,
+        _lock,
+    } = prepared;
+    let now = RealClock.wall_ms();
+
+    let BootLoad { report, index } = records::load_boot(&root, now)
         .map_err(|problem| BootFailure::new("load_all", problem, 6))?;
     // 跳过清单只在启动处写一次日志；装载器与运行期重读都不写。
     records::log_skipped(&log, &report.skipped);
 
     let config =
-        ConfigStore::load(root).map_err(|problem| BootFailure::new("config", problem, 7))?;
+        ConfigStore::load(&root).map_err(|problem| BootFailure::new("config", problem, 7))?;
 
     let models = config.get();
     let whitelist = effective_models(&models.models, env_models, now).map_err(|problems| {
@@ -171,30 +264,110 @@ fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootF
         BootFailure::new("models", Problem::invalid_at(now, message), 5)
     })?;
     let catalog_codes = whitelist.codes.clone();
+    let http_client = Arc::new(Http::new(&root));
+    let catalog_transport: Arc<dyn CatalogTransport> = http_client.clone();
+    let linkfox: Arc<dyn LinkfoxTransport> = http_client;
     let catalog = Arc::new(CatalogStore::new(
-        root,
-        Arc::new(Http::new()),
+        &root,
+        catalog_transport,
         Arc::new(RealClock),
         &catalog_codes,
     ));
 
-    let state = AppState::new(
-        root.to_path_buf(),
+    let state = Arc::new(AppState::new(
+        root.clone(),
         config,
         Events::noop(),
-        log,
+        log.clone(),
         Arc::new(RealClock),
         report.records,
         index,
+    ));
+    let runner = Runner::new(
+        Arc::clone(&state),
+        Arc::clone(&catalog),
+        linkfox,
+        root.clone(),
     );
+    let service = Service::new(
+        Arc::clone(&state),
+        Arc::clone(&catalog),
+        Arc::clone(&runner),
+        root.clone(),
+        Arc::clone(&ready),
+    );
+    if slot.set(service).is_err() {
+        log.line(
+            Level::Warn,
+            "",
+            "cleanup",
+            &[("detail", "本机 HTTP handler 已被设置")],
+        );
+    }
+
+    let records = state.snapshot.load();
+    runner.recover(records.as_slice(), now);
+    ready.store(true, Ordering::SeqCst);
+    if start_runner {
+        runner.start();
+    }
 
     Ok(Boot {
         state,
         catalog,
         catalog_codes,
         skipped: report.skipped,
-        _lock: lock,
+        runner,
+        _http: http,
+        _lock,
     })
+}
+
+fn load_or_create_token(root: &Path) -> Result<String, String> {
+    let path = root.join("data").join("http-token");
+    match std::fs::read_to_string(long_path(&path)) {
+        Ok(text) => {
+            let token = text.trim();
+            if token.is_empty() {
+                return write_token(&path);
+            }
+            if is_token(token) {
+                Ok(token.to_string())
+            } else {
+                Err("data/http-token 不是 32 位十六进制".into())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => write_token(&path),
+        Err(error) => Err(format!("读取 data/http-token 失败: {error}")),
+    }
+}
+
+fn write_token(path: &Path) -> Result<String, String> {
+    let token = format!("{:032x}", rand::random::<u128>());
+    let path = long_path(path);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("写入 data/http-token 失败: {error}"))?;
+    file.write_all(token.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("写入 data/http-token 失败: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(token)
+}
+
+fn is_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn root_candidates() -> Vec<PathBuf> {
@@ -304,6 +477,37 @@ mod tests {
         fs::create_dir_all(root.join("logs")).unwrap();
         let bytes = serde_json::to_vec(record).unwrap();
         fs::write(root.join("logs").join(format!("{}.json", record.id)), bytes).unwrap();
+    }
+
+    #[test]
+    fn prepare_generates_and_reuses_http_token() {
+        let dir = TempDir::new("boot-token");
+        let first = prepare(dir.path()).unwrap();
+        let token = first.token.as_ref().unwrap().clone();
+        assert_eq!(token.len(), 32);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        drop(first);
+
+        let second = prepare(dir.path()).unwrap();
+        assert_eq!(second.token.as_ref().unwrap(), &token);
+        drop(second);
+
+        fs::remove_file(dir.path().join("data/http-token")).unwrap();
+        let third = prepare(dir.path()).unwrap();
+        assert_ne!(third.token.as_ref().unwrap(), &token);
+    }
+
+    #[test]
+    fn invalid_token_does_not_block_boot() {
+        let dir = TempDir::new("boot-token-invalid");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/http-token"), b"not-a-token").unwrap();
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert_eq!(boot.state.snapshot.load().len(), 0);
+        let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
+        assert!(log.contains("本机 HTTP 未启动"), "实际: {log}");
     }
 
     #[test]

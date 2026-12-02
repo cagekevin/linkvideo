@@ -138,11 +138,7 @@ struct CatalogCache {
     body: String,
 }
 
-fn load_cache(
-    path: &Path,
-    codes: &[String],
-    now: u64,
-) -> (Option<Arc<Catalog>>, Vec<Problem>) {
+fn load_cache(path: &Path, codes: &[String], now: u64) -> (Option<Arc<Catalog>>, Vec<Problem>) {
     let text = match std::fs::read_to_string(long_path(path)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (None, Vec::new()),
@@ -193,11 +189,7 @@ fn load_cache(
                 .join("; ");
             (
                 None,
-                vec![Problem::storage_at(
-                    now,
-                    "目录缓存无法解析",
-                    Some(detail),
-                )],
+                vec![Problem::storage_at(now, "目录缓存无法解析", Some(detail))],
             )
         }
     }
@@ -242,7 +234,10 @@ fn write_cache(path: &Path, body: &str, fetched_at: u64, log: &LogSink) {
             Level::Warn,
             "",
             "cache",
-            &[("detail", &format!("写目录缓存失败 {}: {error}", path.display()))],
+            &[(
+                "detail",
+                &format!("写目录缓存失败 {}: {error}", path.display()),
+            )],
         );
     }
 }
@@ -385,11 +380,7 @@ mod tests {
         let dir = TempDir::new("catalog-cache-version");
         let path = catalog_cache(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            path,
-            br#"{"schemaVersion":99,"fetchedAt":1,"body":"{}"}"#,
-        )
-        .unwrap();
+        std::fs::write(path, br#"{"schemaVersion":99,"fetchedAt":1,"body":"{}"}"#).unwrap();
         let transport = FakeTransport::new(Vec::new());
         let clock = Arc::new(FakeClock::new(2_000, 0));
 
@@ -409,9 +400,7 @@ mod tests {
         let store = store_with(dir.path(), Arc::clone(&transport), clock);
         assert!(store.snapshot().catalog.is_none());
 
-        store
-            .refresh(&codes(), true, &LogSink::disabled())
-            .unwrap();
+        store.refresh(&codes(), true, &LogSink::disabled()).unwrap();
 
         let snapshot = store.snapshot();
         assert!(snapshot.problems.is_empty());
@@ -499,17 +488,17 @@ mod tests {
         let clock = Arc::new(FakeClock::new(2_000, 0));
         let store = store_with(dir.path(), transport, clock);
 
-        store
-            .refresh(&codes(), true, &LogSink::disabled())
-            .unwrap();
+        store.refresh(&codes(), true, &LogSink::disabled()).unwrap();
 
         let snapshot = store.snapshot();
         let catalog = snapshot.catalog.expect("零可用也应替换成有效目录");
         assert_eq!(catalog.entries.len(), 4);
-        assert!(catalog
-            .entries
-            .iter()
-            .all(|entry| matches!(entry, ModelEntry::Unavailable { .. })));
+        assert!(
+            catalog
+                .entries
+                .iter()
+                .all(|entry| matches!(entry, ModelEntry::Unavailable { .. }))
+        );
         assert!(snapshot.problems.is_empty());
     }
 
