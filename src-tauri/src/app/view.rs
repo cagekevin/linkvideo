@@ -70,6 +70,8 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> Result
         "attemptCount": record.attempt_count,
         "downloadAttempts": record.download_attempts,
         "createdAt": record.created_at,
+        // 「已经等了多久」的唯一起点：`stateSinceWall` 会随状态重置，不能拿来算耗时。
+        "submittedAt": record.submitted_at,
         "stateSinceWall": record.state_since_wall,
     }))
 }
@@ -262,6 +264,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(value["viewVersion"], 1);
+        assert_eq!(value["submittedAt"], 20, "耗时起点只认 submittedAt");
         assert_eq!(value["status"], "done");
         assert_eq!(value["statusLabel"], "已完成");
         assert_eq!(value["modelName"], "Seedance 2.0 mini");

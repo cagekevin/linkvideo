@@ -37,7 +37,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            concurrency: 2,
+            concurrency: 10,
             submit_interval_ms: 0,
             task_timeout_min: 20,
             max_timeouts: 3,

@@ -23,6 +23,9 @@
 | 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
 | 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（当前空骨架，未注册命令）     | 组件直接 `invoke` / `listen`；别处注册命令              | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
 | 配置            | 应用配置与默认值的读写                       | `ConfigStore`（`load` / `get` / `save` / `reload`）  | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `ConfigStore` 之外被打开；两套默认值或两个写入口 |
+| 后台执行        | 唯一的任务调度与执行者                       | `Runner` 的 `start` / `publish` / `pause` / `resume` / `shutdown`；内部 `Scheduler` 是唯一算槽位与顺序的地方 | 第二个调度者；进程内槽位计数器；`in_flight` 落盘；worker 自己判断槽位 | `row(status).holds_slot` 之外出现槽位计数；`select_due` 之外出现任务挑选；`logs/` 里出现队列 |
+| 通知            | 完成 / 限流提醒的判定与发送                  | `app::notify` 的纯判定 + `NotifySink`；`record_batch` 是 `last_notified_batch` 唯一写者 | 组件或 worker 直接发系统通知；第二处写 `last_notified_batch`；通知读 `logs/` | `NotificationExt` 只出现在 `lib.rs`；`last_notified_batch` 在 `notify.rs` 之外被赋值 |
+| 进程内存        | RSS 只读探针                                 | `adapters::memory::MemoryProbe`（生产 `OsMemory`，测试 `FakeMemory`） | 业务层直接读 OS 内存；读数失败时暂停队列 | `rss_bytes` 在 `runner.rs` 之外被调用；读不到 RSS 却暂停了新提交 |
 
 本机 HTTP `/tasks` 是第 9 个入口：只监听 `127.0.0.1:17863`，每个请求必须带 `Authorization: Bearer <data/http-token>`；串行处理，不校验 Origin。传输在 `adapters::local_http`，业务编排在 `app::service`，两者只通过 `Endpoint + body` 连接。
 
@@ -56,7 +59,7 @@
 
 ## 分层
 
-当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view`；`domain` 新增 `naming`。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `notify` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view`；`domain` 新增 `naming`。`Runner` 内部是发布线程 + `Scheduler` + 最多 10 个 worker：`Scheduler` 每轮从快照算槽位与顺序，`in_flight` 只做进程内去重，`upload_lock` 保证上传串行；系统通知实现放在 `lib.rs`，`app::notify` 只依赖 `NotifySink`，`adapters::memory` 只提供 RSS 读数。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -91,14 +94,14 @@
 domain ◀── app ──▶ adapters
 ```
 
-`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `root`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON。
+`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `memory` / `root`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON；`memory` 只读 RSS，不写任何东西。
 
 （允许谁 import 谁；反过来会坏在哪。只写会被违反的那几条。）
 
 | 允许                                        | 反过来 / 越级会坏在哪                                              |
 | ------------------------------------------- | ------------------------------------------------------------------ |
 | `app/` → `domain/`                          | 领域引应用层：纯规则带上运行时依赖，无法单测                        |
-| `app/` → `adapters`（`clock` / `fs` / `http` / `lock` / `log` / `root`） | 适配器反向引 `app/` / `domain/`：外界依赖反向决定业务，测试无法替换 |
+| `app/` → `adapters`（`clock` / `fs` / `http` / `lock` / `log` / `memory` / `root`） | 适配器反向引 `app/` / `domain/`：外界依赖反向决定业务，测试无法替换 |
 | `domain/` → 标准库与领域值类型               | 领域引 Tauri / HTTP / fs：纯逻辑带上运行时依赖，无法单测、无法换壳  |
 | `commands/` → `app/`（P4 起，当前为空骨架）  | 命令调领域或适配器：绕过服务编排与校验，入口各写一套                |
 

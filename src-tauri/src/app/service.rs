@@ -21,6 +21,7 @@ use crate::app::view;
 use crate::domain::catalog::Catalog;
 use crate::domain::problem::{Problem, ProblemKind, Subject};
 use crate::domain::spec::{MediaKind, Source, Spec};
+use crate::domain::status::{actions, row};
 use crate::domain::validate::{Ratio, Wish};
 
 pub struct Service {
@@ -84,7 +85,7 @@ impl Service {
     fn drafts(&self, body: &[u8]) -> LocalResponse {
         let now = self.now();
         let Some(catalog) = self.catalog() else {
-            return self.server_error(Problem::internal_at(now, "目录不可用，不能入队"));
+            return self.catalog_missing("目录不可用，不能入队");
         };
         let parsed = match parse_tasks(body, now) {
             Ok(parsed) => parsed,
@@ -110,7 +111,7 @@ impl Service {
     fn tasks(&self, body: &[u8]) -> LocalResponse {
         let now = self.now();
         let Some(catalog) = self.catalog() else {
-            return self.server_error(Problem::internal_at(now, "目录不可用，不能发布"));
+            return self.catalog_missing("目录不可用，不能发布");
         };
         let parsed = match parse_tasks(body, now) {
             Ok(parsed) => parsed,
@@ -175,6 +176,14 @@ impl Service {
         }
     }
 
+    /// 目录缓存还没就绪：不是请求的问题，脚本可以原样重试（`TD-03-11` 裁定）。
+    fn catalog_missing(&self, message: &str) -> LocalResponse {
+        let mut problem = Problem::internal_at(self.now(), message);
+        problem.detail = Some("catalog_missing".into());
+        problem.retryable = true;
+        self.server_error(problem)
+    }
+
     fn server_error(&self, mut problem: Problem) -> LocalResponse {
         if problem.detail.is_none() {
             problem.detail = Some(problem.message.clone());
@@ -195,6 +204,24 @@ impl Service {
             None => extra,
         });
         self.server_error(problem)
+    }
+
+    /// 单删唯一入口（P4 命令用；P3 不开 HTTP 删除端点）。
+    ///
+    /// 删除资格只看状态：占并发位的 `submitting/running/timeout` 一律拒绝，
+    /// 一个字节都不写。不 stat 产物文件 —— 文件在不在不影响能不能删。
+    pub fn delete(&self, id: &str) -> Result<(), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        if !actions(&record, false, now).can_delete {
+            let mut problem = Problem::invalid_at(
+                now,
+                format!("上游还在跑（{}），等它结束再删", row(record.status).label),
+            );
+            problem.subject = Some(Subject::Task(id.to_string()));
+            return Err(problem);
+        }
+        self.state.delete(id)
     }
 }
 
@@ -459,7 +486,10 @@ mod tests {
     use crate::adapters::log::LogSink;
     use crate::adapters::test_support::TempDir;
     use crate::app::catalog::CatalogStore;
+    use crate::app::records::{Clear, DraftInput, RecordPatch};
     use crate::app::runner::Runner;
+    use crate::domain::record::TaskSnapshot;
+    use crate::domain::status::TaskStatus;
 
     const LIVE: &str = include_str!("../../tests/fixtures/catalog/live-2026-12-02.json");
 
@@ -468,6 +498,14 @@ mod tests {
     impl CatalogTransport for CatalogFetch {
         fn fetch_catalog(&self) -> Result<String, HttpError> {
             Ok(self.0.clone())
+        }
+    }
+
+    struct NoMemory;
+
+    impl crate::adapters::memory::MemoryProbe for NoMemory {
+        fn rss_bytes(&self) -> Option<u64> {
+            None
         }
     }
 
@@ -554,6 +592,7 @@ mod tests {
             Arc::clone(&state),
             Arc::clone(&catalog),
             Arc::new(NoTransport),
+            Arc::new(NoMemory),
             dir.path().to_path_buf(),
         );
         let ready = Arc::new(AtomicBool::new(true));
@@ -615,6 +654,46 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(ids[0], records[0].id);
         assert_eq!(ids[1], records[1].id);
+    }
+
+    #[test]
+    fn catalog_missing_is_retryable_500() {
+        let dir = TempDir::new("service-catalog-missing");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let clock = Arc::new(FakeClock::new(1_000, 0));
+        let codes = codes();
+        // 不 refresh：目录缓存为 None，等同于「ready=true 但目录还没刷新好」。
+        let catalog = Arc::new(CatalogStore::new(
+            dir.path(),
+            Arc::new(CatalogFetch(catalog_body())),
+            clock,
+            &codes,
+        ));
+        let boot = crate::app::startup::boot_at(dir.path()).unwrap();
+        let state = Arc::clone(&boot.state);
+        let runner = Runner::new(
+            Arc::clone(&state),
+            Arc::clone(&catalog),
+            Arc::new(NoTransport),
+            Arc::new(NoMemory),
+            dir.path().to_path_buf(),
+        );
+        let service = Service::new(
+            Arc::clone(&state),
+            catalog,
+            runner,
+            dir.path().to_path_buf(),
+            Arc::new(AtomicBool::new(true)),
+        );
+
+        for endpoint in [Endpoint::Drafts, Endpoint::Tasks] {
+            let response = post(&service, endpoint, "{}");
+            assert_eq!(response.status, 500);
+            let value: Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(value["problems"][0]["detail"], "catalog_missing");
+            assert_eq!(value["problems"][0]["retryable"], true);
+        }
     }
 
     #[test]
@@ -729,6 +808,87 @@ mod tests {
 
         assert_eq!(response.status, 500);
         assert!(response.body.contains("已写 id"), "实际: {}", response.body);
+        assert_eq!(harness.state.snapshot.load().len(), 1);
+    }
+
+    fn draft_without_images(harness: &Harness) -> String {
+        harness
+            .state
+            .create_draft(DraftInput {
+                prompt: "镜头推进".into(),
+                model: "SEED_MINI".into(),
+                resolution: "720P".into(),
+                ratio: Some("9:16".into()),
+                duration: 5,
+                voice: false,
+                images: Vec::new(),
+                snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+            })
+            .unwrap()
+            .id
+    }
+
+    fn advance(harness: &Harness, id: &str, to: TaskStatus) {
+        let steps: &[TaskStatus] = match to {
+            TaskStatus::Pending => &[TaskStatus::Pending],
+            TaskStatus::Submitting => &[TaskStatus::Pending, TaskStatus::Submitting],
+            other => panic!("测试只推进到 Pending / Submitting，接到 {other:?}"),
+        };
+        let mut from = TaskStatus::Draft;
+        for next in steps {
+            harness
+                .state
+                .patch(
+                    id,
+                    RecordPatch {
+                        status: Some(*next),
+                        expected_status: Some(from),
+                        // 测试 helper 造干净基线时顺手清 seq；生产路径由认领负责清（plan §0.5.1）。
+                        clear: if *next == TaskStatus::Pending {
+                            vec![Clear::Seq]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+                .expect("CAS 应命中");
+            from = *next;
+        }
+    }
+
+    fn record_file(harness: &Harness, id: &str) -> std::path::PathBuf {
+        harness._dir.path().join("logs").join(format!("{id}.json"))
+    }
+
+    #[test]
+    fn delete_draft_removes_record() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+
+        assert!(harness.service.delete(&id).is_ok());
+
+        assert_eq!(harness.state.snapshot.load().len(), 0);
+        assert!(!record_file(&harness, &id).exists());
+    }
+
+    #[test]
+    fn delete_refuses_holds_slot_record() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        advance(&harness, &id, TaskStatus::Submitting);
+        let before = fs::read(record_file(&harness, &id)).unwrap();
+
+        let problem = harness.service.delete(&id).unwrap_err();
+
+        assert!(
+            problem.message.contains("上游还在跑"),
+            "实际: {}",
+            problem.message
+        );
+        assert_eq!(problem.subject, Some(Subject::Task(id.clone())));
+        assert_eq!(fs::read(record_file(&harness, &id)).unwrap(), before);
         assert_eq!(harness.state.snapshot.load().len(), 1);
     }
 

@@ -3,46 +3,56 @@
 //! 状态迁移全部走 `AppState::patch` 的 `expected_status`；认领、迁移、下载改名都不猜。
 //! P2 只有一个发布线程和一个执行线程，作业串行。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::any::Any;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::adapters::fs::{long_path, rename_noreplace, replace_file};
 use crate::adapters::http::{CreateTaskRequest, Fault, LinkfoxTransport, UpstreamError};
 use crate::adapters::log::Level;
+use crate::adapters::memory::MemoryProbe;
 use crate::adapters::root::{date_label, date_subdir, resolve_output};
 use crate::app::catalog::CatalogStore;
-use crate::app::events::Event;
+use crate::app::events::{Event, PauseReason};
+use crate::app::notify::{self, NotifySink, RateLimitTracker};
 use crate::app::records::{AppState, Clear, RecordPatch};
 use crate::domain::ids::new_batch_id;
 use crate::domain::naming;
 use crate::domain::pricing::price;
 use crate::domain::problem::{Problem, ProblemKind, Subject};
-use crate::domain::record::{Attempt, AttemptStatus, FileEntry, TaskRecord};
+use crate::domain::record::{Attempt, AttemptStatus, FileEntry, TaskRecord, elapsed_since_state};
 use crate::domain::spec::Source;
-use crate::domain::status::TaskStatus;
+use crate::domain::status::{Job, TaskStatus, row};
 use crate::domain::validate::{Plan, canonical_ratio};
 
 const FIRST_POLL_MS: u64 = 60_000;
 
-#[derive(Debug, Clone)]
-enum Work {
-    Submit { id: String },
-    Recheck(String),
-}
+/// 固定的 worker 线程数：实际并发由 `Scheduler` 的槽位控制，改 `concurrency` 立刻生效。
+const MAX_WORKERS: usize = 10;
 
-impl Work {
-    fn id(&self) -> &str {
-        match self {
-            Self::Submit { id } => id,
-            Self::Recheck(id) => id,
-        }
-    }
+/// 关窗口时等正在提交的最多 5 秒（PRD §9）；超时按 `submitting` 留待下次启动恢复。
+const SUBMIT_GRACE: Duration = Duration::from_secs(5);
+
+/// `Unresolved` 只由启动时的 `RecheckFinal` 查一轮：查完停在这里等下次启动。
+const UNRESOLVED_PARKED: u64 = u64::MAX;
+
+/// 连续几次 HTTP 404 才判「真的没了」（PRD §13）。
+const GONE_LIMIT: u32 = 3;
+
+/// 进程 RSS 硬阈值：达到后暂停新提交，已跑的继续（plan §5.6）。不展示、不可调。
+const MEMORY_LIMIT_BYTES: u64 = 1_610_612_736; // 1.5 GiB
+
+#[derive(Debug, Clone)]
+struct Work {
+    id: String,
+    /// 派发那一刻 `row(status).job` 的快照，不是独立真相。
+    job: Job,
 }
 
 struct PublishJob {
@@ -50,13 +60,56 @@ struct PublishJob {
     ack: Sender<Result<String, Vec<Problem>>>,
 }
 
+/// 会话态，不落盘：重启后 key 可能已换，暂停必须重评（plan §5.2）。
+#[derive(Debug, Clone, Default)]
+enum RunState {
+    #[default]
+    Running,
+    /// 原因留一份：P4 挂载晚于暂停时，靠它补展示；P3 只经 `Event::Paused` 发出。
+    Paused(#[allow(dead_code)] PauseReason),
+}
+
 #[derive(Default)]
 struct Core {
-    work: VecDeque<Work>,
-    queued: HashSet<String>,
-    submit_at: HashMap<String, u64>,
-    recheck_at: HashMap<String, u64>,
+    /// 本进程内正在跑的 id；只防重复派发，不是「下次什么时候跑」（那是 `ready_at`）。
+    in_flight: HashSet<String>,
+    /// 上次 `Submit` 认领时刻，供 `submit_interval_ms` 用；重启归零。
+    last_submit_at: u64,
+    run_state: RunState,
     shutdown: bool,
+    /// 限流累计等待与上次提醒；会话态，不落盘（plan §0.5.2）。
+    rate_limit: RateLimitTracker,
+    /// 上一轮队列是否非空闲：完成通知只在「忙 → 闲」那一轮发一次。
+    was_busy: bool,
+}
+
+/// 这一轮该跑的：`row(status).job` 有值、`ready_at <= now`、不在 `in_flight`。
+///
+/// 排序 `(priority, seq [None 在后], created_at, id)`：同档按发布顺序（plan §0.5.1）。
+/// 只做选路，不做槽位与提交间隔判断 —— 那是派发阶段的事。
+fn select_due(records: &[Arc<TaskRecord>], in_flight: &HashSet<String>, now: u64) -> Vec<Work> {
+    let mut due: Vec<(u32, u32, u64, String, Job)> = records
+        .iter()
+        .filter_map(|record| {
+            let row = row(record.status);
+            let job = row.job?;
+            if record.ready_at > now || in_flight.contains(&record.id) {
+                return None;
+            }
+            Some((
+                row.priority,
+                record.seq.unwrap_or(u32::MAX),
+                record.created_at,
+                record.id.clone(),
+                job,
+            ))
+        })
+        .collect();
+
+    due.sort_by(|a, b| (a.0, a.1, a.2, &a.3).cmp(&(b.0, b.1, b.2, &b.3)));
+    due.into_iter()
+        .map(|(_, _, _, id, job)| Work { id, job })
+        .collect()
 }
 
 pub struct Runner {
@@ -65,10 +118,24 @@ pub struct Runner {
     transport: Arc<dyn LinkfoxTransport>,
     root: PathBuf,
     core: Arc<Mutex<Core>>,
+    /// 与 `core` 配对：`in_flight` 清空时唤醒 `wait_idle`。
+    idle: Arc<Condvar>,
+    /// 上传逐张、进程内串行（TECH §5.3）：`uploadByBase64` 峰值 ≈ 4N。
+    upload_lock: Mutex<()>,
+    memory: Arc<dyn MemoryProbe>,
+    /// 上一轮是否因 RSS 暂停；只在翻转时记一次日志。
+    memory_limited: AtomicBool,
+    /// 上一轮是否读不到 RSS；只在第一次失败时记 WARN，避免每 100 ms 刷屏。
+    memory_failing: AtomicBool,
     publish_tx: Sender<PublishJob>,
     publish_rx: Mutex<Option<Receiver<PublishJob>>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    work_tx: Sender<Work>,
+    work_rx: Mutex<Option<Receiver<Work>>>,
     started: AtomicBool,
+    /// worker 池是否在消费：没有时 `dispatch` 同步执行，保证测试确定性。
+    workers_started: AtomicBool,
+    /// 系统通知通道：`boot` 时还没有 `AppHandle`，窗口 `setup` 后由 `lib.rs` 晚绑定。
+    notify: RwLock<Option<Arc<dyn NotifySink>>>,
 }
 
 impl Runner {
@@ -76,19 +143,29 @@ impl Runner {
         state: Arc<AppState>,
         catalog: Arc<CatalogStore>,
         transport: Arc<dyn LinkfoxTransport>,
+        memory: Arc<dyn MemoryProbe>,
         root: PathBuf,
     ) -> Arc<Self> {
         let (publish_tx, publish_rx) = mpsc::channel();
+        let (work_tx, work_rx) = mpsc::channel();
         Arc::new(Self {
             state,
             catalog,
             transport,
             root,
             core: Arc::new(Mutex::new(Core::default())),
+            idle: Arc::new(Condvar::new()),
+            upload_lock: Mutex::new(()),
+            memory,
+            memory_limited: AtomicBool::new(false),
+            memory_failing: AtomicBool::new(false),
             publish_tx,
             publish_rx: Mutex::new(Some(publish_rx)),
-            threads: Mutex::new(Vec::new()),
+            work_tx,
+            work_rx: Mutex::new(Some(work_rx)),
             started: AtomicBool::new(false),
+            workers_started: AtomicBool::new(false),
+            notify: RwLock::new(None),
         })
     }
 
@@ -97,13 +174,16 @@ impl Runner {
             return;
         }
 
+        self.start_workers();
+
         let publisher = Arc::clone(self);
         let receiver = self
             .publish_rx
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        let publish_thread = thread::spawn(move || {
+        // 不保留句柄：关窗口只等 `submitting` 落盘，不等这些线程。
+        let _ = thread::spawn(move || {
             let Some(receiver) = receiver else {
                 return;
             };
@@ -122,33 +202,90 @@ impl Runner {
             }
         });
 
-        let executor = Arc::clone(self);
-        let exec_thread = thread::spawn(move || {
-            while !executor.is_shutdown() {
-                let now = executor.state.clock.wall_ms();
-                executor.run_due(now);
+        let scheduler = Arc::clone(self);
+        let _ = thread::spawn(move || {
+            while !scheduler.is_shutdown() {
+                let now = scheduler.state.clock.wall_ms();
+                scheduler.run_due(now);
                 thread::sleep(Duration::from_millis(100));
             }
         });
-
-        *self
-            .threads
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = vec![publish_thread, exec_thread];
     }
 
+    /// 只起 worker 池：测试要确定性，自己驱动 `run_due` 并用 `wait_idle` 等完成。
+    pub(crate) fn start_workers(self: &Arc<Self>) {
+        let receiver = self
+            .work_rx
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let Some(receiver) = receiver else {
+            return;
+        };
+        self.workers_started.store(true, Ordering::SeqCst);
+        let receiver = Arc::new(Mutex::new(receiver));
+        for _ in 0..MAX_WORKERS {
+            let worker = Arc::clone(self);
+            let rx = Arc::clone(&receiver);
+            // 不保留句柄：正在下载/查询的 worker 可能跑几十秒，关窗口不能等它。
+            let _ = thread::spawn(move || {
+                loop {
+                    let work = {
+                        let rx = rx.lock().unwrap_or_else(|error| error.into_inner());
+                        rx.recv_timeout(Duration::from_millis(100))
+                    };
+                    match work {
+                        Ok(work) => worker.execute(work),
+                        Err(RecvTimeoutError::Timeout) => {
+                            if worker.is_shutdown() {
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            });
+        }
+    }
+
+    /// 关窗口：先停新提交，再等正在 `submitting` 的最多 5 秒（plan §5.11）。
+    ///
+    /// **不 join 任何线程**：下载 / 查询可能跑几十秒，join 会把「最多等 5 秒」变成无限等。
+    /// 返回后进程退出，线程被结束；记录只做原子写，残留 `.tmp` / `.part` 由下次启动清理。
     pub fn shutdown(&self) {
+        self.shutdown_with_grace(SUBMIT_GRACE);
+    }
+
+    /// grace 可注入：测试用毫秒级，生产用 5 秒。重复调用直接返回。
+    pub(crate) fn shutdown_with_grace(&self, grace: Duration) {
+        if self.is_shutdown() {
+            return;
+        }
         {
             let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
             core.shutdown = true;
         }
-        let mut threads = self
-            .threads
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for handle in threads.drain(..) {
-            let _ = handle.join();
+
+        let deadline = Instant::now() + grace;
+        while self.has_submitting() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
         }
+        if self.has_submitting() {
+            self.state.log.line(
+                Level::Warn,
+                "",
+                "cleanup",
+                &[("detail", "关窗口时提交未落盘，下次启动按 submitting 恢复")],
+            );
+        }
+    }
+
+    fn has_submitting(&self) -> bool {
+        self.state
+            .snapshot
+            .load()
+            .iter()
+            .any(|record| record.status == TaskStatus::Submitting)
     }
 
     fn is_shutdown(&self) -> bool {
@@ -156,6 +293,211 @@ impl Runner {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .shutdown
+    }
+
+    /// 读一次 RSS：返回「本轮是否因内存暂停新提交」。
+    ///
+    /// 读不到时**不暂停**（读数故障不能把队列永久卡死），只在第一次失败时记 WARN。
+    fn memory_gate(&self) -> bool {
+        let Some(rss) = self.memory.rss_bytes() else {
+            if !self.memory_failing.swap(true, Ordering::SeqCst) {
+                self.state.log.line(
+                    Level::Warn,
+                    "",
+                    "memory",
+                    &[("detail", "RSS 读取失败，本轮不因内存暂停")],
+                );
+            }
+            self.memory_limited.store(false, Ordering::SeqCst);
+            return false;
+        };
+
+        self.memory_failing.store(false, Ordering::SeqCst);
+        let limited = rss >= MEMORY_LIMIT_BYTES;
+        let previous = self.memory_limited.swap(limited, Ordering::SeqCst);
+        if previous != limited {
+            self.state.log.line(
+                if limited { Level::Warn } else { Level::Info },
+                "",
+                "memory",
+                &[(
+                    "detail",
+                    &format!(
+                        "RSS {} MB，{}新提交",
+                        rss / 1_048_576,
+                        if limited { "暂停" } else { "恢复" }
+                    ),
+                )],
+            );
+        }
+        limited
+    }
+
+    /// 窗口 `setup` 后由 `lib.rs` 安装系统通知；`boot` 阶段还没有 `AppHandle`。
+    pub fn set_notify_sink(&self, sink: Arc<dyn NotifySink>) {
+        let mut slot = self.notify.write().unwrap_or_else(|error| error.into_inner());
+        *slot = Some(sink);
+    }
+
+    /// 一轮结束后判一次：本进程里队列从「忙」转到「闲」，给最近一批发一条。
+    ///
+    /// 启动时就空闲不算跑完，不发 —— 否则第一次打开会补发上一批的历史通知。
+    fn notify_if_finished(&self) {
+        let records = self.state.snapshot.load();
+        if !notify::queue_idle(&records) {
+            self.core
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .was_busy = true;
+            return;
+        }
+
+        let transitioned = {
+            let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+            let was_busy = core.was_busy;
+            core.was_busy = false;
+            was_busy
+        };
+        if !transitioned {
+            return;
+        }
+
+        let Some(batch) = notify::latest_batch(&records) else {
+            return;
+        };
+        let config = self.state.config.get();
+        if config.last_notified_batch.as_deref() == Some(batch.batch_id.as_str()) {
+            return;
+        }
+
+        // 只剩 unresolved / download_failed 时是 0/0，发出去只是噪音；仍记账，避免以后补发。
+        if config.notify_on_finish && batch.done + batch.failed > 0 {
+            self.send_notification(&notify::completion_body(batch.done, batch.failed));
+        }
+        self.mark_notified(&batch.batch_id);
+    }
+
+    /// 发送失败（含权限被拒绝）只记 WARN：不重试、不二次请求（plan §5.5）。
+    fn send_notification(&self, body: &str) {
+        let sink = self
+            .notify
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let Some(sink) = sink else {
+            self.state.log.line(
+                Level::Warn,
+                "",
+                "notify",
+                &[("detail", "通知通道未安装，跳过发送")],
+            );
+            return;
+        };
+        if let Err(error) = sink.notify(notify::TITLE, body) {
+            self.state.log.line(
+                Level::Warn,
+                "",
+                "notify",
+                &[("detail", &format!("通知发送失败: {error}")), ("body", body)],
+            );
+        }
+    }
+
+    /// 写 `last_notified_batch`；写失败只记 WARN，不阻断任务、不暂停（plan §5.5）。
+    fn mark_notified(&self, batch_id: &str) {
+        if let Err(problem) = notify::record_batch(&self.state.config, batch_id) {
+            self.state.log.line(
+                Level::Warn,
+                "",
+                "notify",
+                &[("detail", &format!("记录通知批次失败: {}", problem.message))],
+            );
+        }
+    }
+
+    /// 每次 `RateLimit` 退避累计一次；达阈值且距上次提醒 >1 小时发一条（plan §0.5.2）。
+    fn note_rate_limit_wait(&self, wait_ms: u64, now: u64) {
+        let hours = self.state.config.get().rate_limit_alert_hours;
+        let total = {
+            let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+            core.rate_limit.record_wait(wait_ms);
+            if !core.rate_limit.take_alert(now, hours) {
+                return;
+            }
+            core.rate_limit.total_wait_ms()
+        };
+        self.send_notification(&notify::rate_limit_body(total));
+    }
+
+    /// 任一任务转 `Done`：限流结束了，累计清零。
+    fn reset_rate_limit(&self) {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rate_limit
+            .reset();
+    }
+
+    fn is_paused(&self) -> bool {
+        matches!(
+            self.core
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .run_state,
+            RunState::Paused(_)
+        )
+    }
+
+    /// 暂停只停新提交；`Recheck` 不受影响（plan §5.2）。重复暂停不重复发事件。
+    fn pause(&self, reason: PauseReason) {
+        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+        if !matches!(core.run_state, RunState::Running) {
+            return;
+        }
+        core.run_state = RunState::Paused(reason.clone());
+        drop(core);
+        self.state.events.emit(Event::Paused { reason });
+    }
+
+    /// P4 的「继续」；P3 只有单测调用。不落盘 —— 重启等价于重新评估。
+    pub fn resume(&self) {
+        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+        if matches!(core.run_state, RunState::Running) {
+            return;
+        }
+        core.run_state = RunState::Running;
+        drop(core);
+        self.state.events.emit(Event::Resumed);
+    }
+
+    fn mark_in_flight(&self, id: &str) {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .in_flight
+            .insert(id.to_string());
+    }
+
+    fn clear_in_flight(&self, id: &str) {
+        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+        core.in_flight.remove(id);
+        if core.in_flight.is_empty() {
+            self.idle.notify_all();
+        }
+    }
+
+    fn last_submit_at(&self) -> u64 {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_submit_at
+    }
+
+    fn set_last_submit_at(&self, at: u64) {
+        self.core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_submit_at = at;
     }
 
     /// 发布只分配 `batchId` 并投递发布线程；逐条 `draft → pending` 在后台。
@@ -188,64 +530,151 @@ impl Runner {
         })?
     }
 
-    /// 恢复流程用：`pending` 投 `Submit`，`running` 投 `Recheck`。
-    pub fn enqueue_recheck(&self, id: &str) {
-        let now = self.state.clock.wall_ms();
-        let at = self
-            .load(id)
-            .map(|record| record.ready_at.max(now))
-            .unwrap_or(now);
-        self.schedule_recheck(id, at);
-    }
-
     /// 纯驱动入口：测试用 FakeClock 推进后直接调用，不 sleep。
+    ///
+    /// 每轮从快照算 due，不维护到期表；`ready_at` 是「下次什么时候」的唯一来源。
     pub(crate) fn run_due(&self, now: u64) {
+        if self.is_shutdown() {
+            return;
+        }
+
+        // 本轮读一次 RSS：超阈值就不认领新 `pending`，已跑的继续。
+        let memory_limited = self.memory_gate();
+
+        let records = self.state.snapshot.load();
+        let config = self.state.config.get();
+        let mut slots = records
+            .iter()
+            .filter(|record| row(record.status).holds_slot)
+            .count();
+
         let due = {
-            let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
-
-            let submits: Vec<String> = core
-                .submit_at
-                .iter()
-                .filter(|(_, at)| **at <= now)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in submits {
-                core.submit_at.remove(&id);
-                if core.queued.insert(id.clone()) {
-                    core.work.push_back(Work::Submit { id });
-                }
-            }
-
-            let rechecks: Vec<String> = core
-                .recheck_at
-                .iter()
-                .filter(|(_, at)| **at <= now)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in rechecks {
-                core.recheck_at.remove(&id);
-                if core.queued.insert(id.clone()) {
-                    core.work.push_back(Work::Recheck(id));
-                }
-            }
-
-            let mut due = Vec::new();
-            while let Some(work) = core.work.pop_front() {
-                core.queued.remove(work.id());
-                due.push(work);
-            }
-            due
+            let core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+            select_due(records.as_slice(), &core.in_flight, now)
         };
 
         for work in due {
-            match work {
-                Work::Submit { id } => self.submit(&id, now),
-                Work::Recheck(id) => self.recheck(&id, now),
+            if self.is_shutdown() {
+                break;
             }
+            match work.job {
+                Job::Submit => {
+                    // 每条现查：同一轮里前一条 401 触发的暂停必须立刻生效。
+                    if self.is_paused() || memory_limited {
+                        continue;
+                    }
+                    if slots >= config.concurrency {
+                        continue;
+                    }
+                    if now.saturating_sub(self.last_submit_at()) < config.submit_interval_ms {
+                        continue;
+                    }
+                    slots += 1;
+                    self.set_last_submit_at(now);
+                    self.dispatch(work);
+                }
+                Job::Recheck => {
+                    self.dispatch(work);
+                }
+                Job::RecheckFinal | Job::Redownload => {
+                    self.dispatch(work);
+                }
+            }
+        }
+
+        // 放在派发之后：worker 同步执行时，本轮完成的记录已经在快照里。
+        self.notify_if_finished();
+    }
+
+    /// 派发：未启动 worker 时同步执行（测试确定性），启动后交给线程池。
+    fn dispatch(&self, work: Work) {
+        self.mark_in_flight(&work.id);
+        if !self.workers_started.load(Ordering::SeqCst) {
+            self.execute(work);
+            return;
+        }
+        let id = work.id.clone();
+        if self.work_tx.send(work).is_err() {
+            self.clear_in_flight(&id);
+        }
+    }
+
+    fn execute(&self, work: Work) {
+        let now = self.state.clock.wall_ms();
+        let id = work.id.clone();
+        let job = work.job;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+            Job::Submit => self.submit(&id, now),
+            Job::Recheck => self.recheck(&id, now),
+            Job::RecheckFinal => self.recheck_final(&id, now),
+            Job::Redownload => self.redownload(&id, now),
+        }));
+        if let Err(panic) = result {
+            self.recover_panic(&work, now, &panic);
+        }
+        self.clear_in_flight(&work.id);
+    }
+
+    /// worker panic 回填（plan §5.8）：不让记录停在半路，也不重启进程。
+    fn recover_panic(&self, work: &Work, now: u64, panic: &Box<dyn Any + Send>) {
+        let message = if let Some(text) = panic.downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = panic.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "未知 panic".to_string()
+        };
+        self.state.log.line(
+            Level::Warn,
+            &work.id,
+            "panic",
+            &[("worker", job_name(work.job)), ("msg", &message)],
+        );
+
+        let Some(record) = self.load(&work.id) else {
+            return;
+        };
+        // `submitting + task_id` 与 `recover` 一样只是内存防御：写入口不会产生这个形状。
+        let patch = match record.status {
+            TaskStatus::Submitting if record.task_id.is_some() => RecordPatch {
+                status: Some(TaskStatus::Running),
+                expected_status: Some(TaskStatus::Submitting),
+                ..Default::default()
+            },
+            TaskStatus::Submitting => RecordPatch {
+                status: Some(TaskStatus::Pending),
+                expected_status: Some(TaskStatus::Submitting),
+                ready_at: Some(now + transient_backoff(1)),
+                ..Default::default()
+            },
+            TaskStatus::Running | TaskStatus::Timeout | TaskStatus::DownloadFailed => RecordPatch {
+                ready_at: Some(now + poll_interval(&record)),
+                ..Default::default()
+            },
+            _ => return,
+        };
+        self.patch(&work.id, patch);
+    }
+
+    /// 测试用：等本轮派发的全部完成（`in_flight` 清空）。
+    #[cfg(test)]
+    pub(crate) fn wait_idle(&self) {
+        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
+        while !core.in_flight.is_empty() {
+            core = self
+                .idle
+                .wait(core)
+                .unwrap_or_else(|error| error.into_inner());
         }
     }
 
     /// 启动恢复：`finish` 在 `ready=true` 之前同步调用。
+    ///
+    /// 只做「停在半路」的两条迁移；`pending` / `running` 不排程 —— `run_due` 每轮从快照算。
+    ///
+    /// 磁盘上只可能出现「`submitting` 无 `task_id`」：建单成功是 `running + task_id` 一次写入，
+    /// 而「`submitting` + `task_id`」会被 `check_invariants` 判不合法、装载时跳过。
+    /// 那个分支只为内存态兜底，重启路径不会走到。
     pub(crate) fn recover(&self, records: &[Arc<TaskRecord>], now: u64) {
         for record in records {
             match record.status {
@@ -255,9 +684,7 @@ impl Runner {
                         expected_status: Some(TaskStatus::Submitting),
                         ..Default::default()
                     };
-                    if self.patch(&record.id, patch).is_some() {
-                        self.schedule_recheck(&record.id, record.ready_at.max(now));
-                    }
+                    self.patch(&record.id, patch);
                 }
                 TaskStatus::Submitting => {
                     let patch = RecordPatch {
@@ -265,15 +692,15 @@ impl Runner {
                         expected_status: Some(TaskStatus::Submitting),
                         ..Default::default()
                     };
-                    if self.patch(&record.id, patch).is_some() {
-                        self.schedule_submit(&record.id, record.ready_at.max(now));
-                    }
+                    self.patch(&record.id, patch);
                 }
-                TaskStatus::Pending => {
-                    self.schedule_submit(&record.id, record.ready_at.max(now));
-                }
-                TaskStatus::Running => {
-                    self.schedule_recheck(&record.id, record.ready_at.max(now));
+                TaskStatus::Unresolved => {
+                    // 每次启动查一轮：把上次停下的 `u64::MAX` 拉回现在。
+                    let patch = RecordPatch {
+                        ready_at: Some(now),
+                        ..Default::default()
+                    };
+                    self.patch(&record.id, patch);
                 }
                 _ => {}
             }
@@ -319,12 +746,12 @@ impl Runner {
                 status: Some(TaskStatus::Pending),
                 expected_status: Some(TaskStatus::Draft),
                 batch_id: Some(batch_id.clone()),
-                clear: vec![Clear::Seq],
+                // 保留 `seq`：PRD §7 要求发布顺序 = 提交顺序，重启后 `recover` 靠它重建（plan §0.5.1）。
                 ..Default::default()
             };
             match self.state.patch(&id, patch) {
                 Ok(Some(_)) => {
-                    self.push_work(Work::Submit { id });
+                    // 不投内存队列：`run_due` 每轮从快照按 `ready_at` 算 due。
                     self.state.events.emit(Event::PublishProgress {
                         batch_id: batch_id.clone(),
                         done: index as u32 + 1,
@@ -348,6 +775,8 @@ impl Runner {
         let patch = RecordPatch {
             status: Some(TaskStatus::Submitting),
             expected_status: Some(TaskStatus::Pending),
+            // 认领即离开队列：`seq` 只活在 draft / pending（plan §0.5.1）。
+            clear: vec![Clear::Seq],
             ..Default::default()
         };
         let Some(record) = self.patch(id, patch) else {
@@ -364,6 +793,11 @@ impl Runner {
             return;
         };
 
+        // 上传逐张、进程内串行（TECH §5.3）：拿不到锁就等，不重新入队。
+        let _upload_guard = self
+            .upload_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut urls = Vec::with_capacity(record.images.len());
         for spec in &record.images {
             match &spec.source {
@@ -404,6 +838,9 @@ impl Runner {
                 }
             }
         }
+
+        // 素材传完就放锁：建单不占上传带宽，不该被串行化。
+        drop(_upload_guard);
 
         let Some(model) = catalog.entries.iter().find_map(|entry| match entry {
             crate::domain::catalog::ModelEntry::Available(model) if model.code == record.model => {
@@ -453,6 +890,7 @@ impl Runner {
                     expected_status: Some(TaskStatus::Submitting),
                     task_id: Some(result.task_id.clone()),
                     submitted_at: Some(now),
+                    ready_at: Some(now + FIRST_POLL_MS),
                     clear: vec![Clear::Error],
                     attempt: Some(Attempt {
                         at: now,
@@ -463,9 +901,7 @@ impl Runner {
                     }),
                     ..Default::default()
                 };
-                if self.patch(id, patch).is_some() {
-                    self.schedule_recheck(id, now + FIRST_POLL_MS);
-                }
+                self.patch(id, patch);
             }
             Err(error) => self.handle_submit_failure(id, &record, error, now, FailureStage::Submit),
         }
@@ -494,10 +930,11 @@ impl Runner {
                     status: Some(TaskStatus::Pending),
                     expected_status: Some(TaskStatus::Submitting),
                     error: Some(problem.clone()),
-                    attempt: Some(failed_attempt(now, problem)),
+                    attempt: Some(failed_attempt(now, problem.clone())),
                     ..Default::default()
                 };
                 self.patch(id, patch);
+                self.pause(PauseReason::AuthFailed { problem });
             }
             Class::Concurrency => {
                 let wait = concurrency_backoff(record.busy_retries);
@@ -510,9 +947,7 @@ impl Runner {
                     attempt: Some(failed_attempt(now, problem)),
                     ..Default::default()
                 };
-                if self.patch(id, patch).is_some() {
-                    self.schedule_submit(id, now + wait);
-                }
+                self.patch(id, patch);
             }
             Class::RateLimit => {
                 let wait = rate_limit_backoff(record.busy_retries);
@@ -526,7 +961,7 @@ impl Runner {
                     ..Default::default()
                 };
                 if self.patch(id, patch).is_some() {
-                    self.schedule_submit(id, now + wait);
+                    self.note_rate_limit_wait(wait, now);
                 }
             }
             Class::Transient => {
@@ -547,9 +982,7 @@ impl Runner {
                     attempt: Some(failed_attempt(now, problem)),
                     ..Default::default()
                 };
-                if self.patch(id, patch).is_some() && next == TaskStatus::Pending {
-                    self.schedule_submit(id, now + wait);
-                }
+                self.patch(id, patch);
             }
             Class::Hard => {
                 let patch = RecordPatch {
@@ -578,10 +1011,11 @@ impl Runner {
                     status: Some(TaskStatus::Pending),
                     expected_status: Some(TaskStatus::Submitting),
                     error: Some(problem.clone()),
-                    attempt: Some(failed_attempt(now, problem)),
+                    attempt: Some(failed_attempt(now, problem.clone())),
                     ..Default::default()
                 };
                 self.patch(id, patch);
+                self.pause(PauseReason::AuthFailed { problem });
             }
             Class::RateLimit => {
                 let wait = rate_limit_backoff(record.busy_retries);
@@ -595,7 +1029,7 @@ impl Runner {
                     ..Default::default()
                 };
                 if self.patch(id, patch).is_some() {
-                    self.schedule_submit(id, now + wait);
+                    self.note_rate_limit_wait(wait, now);
                 }
             }
             Class::Transient => {
@@ -615,9 +1049,7 @@ impl Runner {
                     attempt: Some(failed_attempt(now, problem)),
                     ..Default::default()
                 };
-                if self.patch(id, patch).is_some() && next == TaskStatus::Pending {
-                    self.schedule_submit(id, now + wait);
-                }
+                self.patch(id, patch);
             }
             // 上传阶段的 402/409 是硬错误；429 已单独走退避。
             Class::Concurrency | Class::Hard => {
@@ -637,16 +1069,55 @@ impl Runner {
         let Some(record) = self.load(id) else {
             return;
         };
-        if record.status != TaskStatus::Running {
-            return;
-        }
         let Some(task_id) = record.task_id.clone() else {
             return;
         };
 
+        // 上限已达标时无条件转 `Unresolved`：`mark_timeout` 的第二次写入可能失败（写盘 / CAS），
+        // 不能只依赖那一次 —— 否则记录会永远停在 `Timeout` 轮询。
+        if record.status == TaskStatus::Timeout && record.timeout_count >= max_timeouts(&record) {
+            let patch = RecordPatch {
+                status: Some(TaskStatus::Unresolved),
+                expected_status: Some(TaskStatus::Timeout),
+                ready_at: Some(UNRESOLVED_PARKED),
+                ..Default::default()
+            };
+            self.patch(id, patch);
+            return;
+        }
+
+        // 超时判定只对 `Running`：`Timeout` 已计过一次，下次查回 1/2 会翻回 `Running` 重新计时。
+        if record.status == TaskStatus::Running {
+            let mono = self.state.clock.mono_ms();
+            if elapsed_since_state(&record, now, mono) >= task_timeout_ms(&record) {
+                self.mark_timeout(&record, now);
+                return;
+            }
+        }
+
+        if !matches!(record.status, TaskStatus::Running | TaskStatus::Timeout) {
+            return;
+        }
+
         match self.transport.query_task(&task_id) {
             Ok(result) => match result.status {
-                1 | 2 => self.schedule_recheck(id, now + poll_interval(&record)),
+                1 | 2 => {
+                    // 查回正常：`gone_count` 清零（PRD §13「正常状态清零」）；
+                    // `Timeout` 顺带翻回 `Running`，超时从零再计。
+                    let mut patch = RecordPatch {
+                        expected_status: Some(record.status),
+                        ready_at: Some(now + poll_interval(&record)),
+                        ..Default::default()
+                    };
+                    if record.gone_count > 0 {
+                        patch.gone_count = Some(0);
+                    }
+                    if record.status == TaskStatus::Timeout {
+                        patch.status = Some(TaskStatus::Running);
+                        patch.expected_status = Some(TaskStatus::Timeout);
+                    }
+                    self.patch(id, patch);
+                }
                 4 => {
                     let message = result
                         .error_msg
@@ -708,25 +1179,191 @@ impl Runner {
                         "state",
                         &[("state", &format!("unknown:{unknown}"))],
                     );
-                    self.schedule_recheck(id, now + poll_interval(&record));
+                    self.patch(
+                        id,
+                        RecordPatch {
+                            expected_status: Some(record.status),
+                            ready_at: Some(now + poll_interval(&record)),
+                            ..Default::default()
+                        },
+                    );
                 }
             },
             Err(error) => self.handle_query_failure(id, &record, error, now),
         }
     }
 
-    fn handle_query_failure(&self, id: &str, record: &TaskRecord, error: UpstreamError, now: u64) {
-        // 404 不是判死：P2 不生产 expired，保持 running + WARN，按轮询节奏继续。
-        if error.fault == Fault::Status && error.http_status == 404 {
-            self.log_upstream(id, &error);
-            let problem = self.problem(id, &error, Class::Hard, now);
+    /// `Running` 跑满一轮超时：先落 `Timeout`，次数到上限再落 `Unresolved` 并释放槽位。
+    fn mark_timeout(&self, record: &TaskRecord, now: u64) {
+        let count = record.timeout_count.saturating_add(1);
+        let patch = RecordPatch {
+            status: Some(TaskStatus::Timeout),
+            expected_status: Some(TaskStatus::Running),
+            timeout_count: Some(count),
+            ready_at: Some(now + poll_interval(record)),
+            ..Default::default()
+        };
+        if self.patch(&record.id, patch).is_none() {
+            return;
+        }
+
+        if count >= max_timeouts(record) {
             let patch = RecordPatch {
-                expected_status: Some(TaskStatus::Running),
-                error: Some(problem),
+                status: Some(TaskStatus::Unresolved),
+                expected_status: Some(TaskStatus::Timeout),
+                // 停在这里等下次启动的 `RecheckFinal`，不在本轮再被选中。
+                ready_at: Some(UNRESOLVED_PARKED),
                 ..Default::default()
             };
-            self.patch(id, patch);
-            self.schedule_recheck(id, now + poll_interval(record));
+            self.patch(&record.id, patch);
+        }
+    }
+
+    /// 启动时对 `Unresolved` 查一次就落终态，**不转 `Running`、不进正常轮询**。
+    fn recheck_final(&self, id: &str, now: u64) {
+        let Some(record) = self.load(id) else {
+            return;
+        };
+        if record.status != TaskStatus::Unresolved {
+            return;
+        }
+        let Some(task_id) = record.task_id.clone() else {
+            return;
+        };
+
+        match self.transport.query_task(&task_id) {
+            Ok(result) => match result.status {
+                1 | 2 => self.park_unresolved(id, true),
+                3 => {
+                    let url = result
+                        .results
+                        .iter()
+                        .find(|row| row.status == 1)
+                        .and_then(|row| row.url.clone());
+                    match url {
+                        Some(url) => self.download(id, &record, &url, now),
+                        None => {
+                            let problem = Problem {
+                                kind: ProblemKind::NoArtifact,
+                                message: "上游说成功，但没返回可下载的视频".into(),
+                                detail: Some(result.raw.clone()),
+                                retryable: false,
+                                field: None,
+                                allowed: Vec::new(),
+                                alternatives: Vec::new(),
+                                subject: Some(Subject::Task(id.to_string())),
+                                at: now,
+                            };
+                            self.patch(
+                                id,
+                                RecordPatch {
+                                    status: Some(TaskStatus::NoArtifact),
+                                    expected_status: Some(TaskStatus::Unresolved),
+                                    error: Some(problem),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                }
+                4 => {
+                    let message = result
+                        .error_msg
+                        .clone()
+                        .unwrap_or_else(|| "上游任务失败".to_string());
+                    let problem = Problem {
+                        kind: ProblemKind::Upstream4xx,
+                        message,
+                        detail: Some(result.raw.clone()),
+                        retryable: false,
+                        field: None,
+                        allowed: Vec::new(),
+                        alternatives: Vec::new(),
+                        subject: Some(Subject::Task(id.to_string())),
+                        at: now,
+                    };
+                    self.patch(
+                        id,
+                        RecordPatch {
+                            status: Some(TaskStatus::Failed),
+                            expected_status: Some(TaskStatus::Unresolved),
+                            error: Some(problem),
+                            ..Default::default()
+                        },
+                    );
+                }
+                unknown => {
+                    self.state.log.line(
+                        Level::Warn,
+                        id,
+                        "state",
+                        &[("state", &format!("unknown:{unknown}"))],
+                    );
+                    // 未知状态既不是「存在」也不是「不存在」，不清零。
+                    self.park_unresolved(id, false);
+                }
+            },
+            Err(error) => {
+                if error.fault == Fault::Status && error.http_status == 404 {
+                    self.log_upstream(id, &error);
+                    self.gone_once(id, &record, &error, now, UNRESOLVED_PARKED);
+                } else {
+                    // 网络 / 5xx / 401：不判死，等下次启动再查一轮；计数不变。
+                    self.log_upstream(id, &error);
+                    self.park_unresolved(id, false);
+                }
+            }
+        }
+    }
+
+    /// 404 计数：满 `GONE_LIMIT` 次转 `Expired`，否则保持当前状态并按 `park_at` 重摆。
+    fn gone_once(
+        &self,
+        id: &str,
+        record: &TaskRecord,
+        error: &UpstreamError,
+        now: u64,
+        park_at: u64,
+    ) {
+        let count = record.gone_count.saturating_add(1);
+        let problem = self.problem(id, error, Class::Hard, now);
+        let patch = if count >= GONE_LIMIT {
+            RecordPatch {
+                status: Some(TaskStatus::Expired),
+                expected_status: Some(record.status),
+                gone_count: Some(count),
+                error: Some(problem),
+                ..Default::default()
+            }
+        } else {
+            RecordPatch {
+                expected_status: Some(record.status),
+                gone_count: Some(count),
+                error: Some(problem),
+                ready_at: Some(park_at),
+                ..Default::default()
+            }
+        };
+        self.patch(id, patch);
+    }
+
+    /// 停泊到下次启动。`reset_gone` 用于「查回正常」：任务还在，404 计数必须归零。
+    fn park_unresolved(&self, id: &str, reset_gone: bool) {
+        let mut patch = RecordPatch {
+            ready_at: Some(UNRESOLVED_PARKED),
+            ..Default::default()
+        };
+        if reset_gone {
+            patch.gone_count = Some(0);
+        }
+        self.patch(id, patch);
+    }
+
+    fn handle_query_failure(&self, id: &str, record: &TaskRecord, error: UpstreamError, now: u64) {
+        // 404 是「不存在」的唯一信号：连续 3 次才判失效，其余按轮询节奏继续（PRD §13）。
+        if error.fault == Fault::Status && error.http_status == 404 {
+            self.log_upstream(id, &error);
+            self.gone_once(id, record, &error, now, now + poll_interval(record));
             return;
         }
 
@@ -736,12 +1373,15 @@ impl Runner {
 
         match class {
             Class::AuthFailed => {
+                // 已 running 的查询继续（plan §5.2）：按正常轮询间隔重摆，不在查询侧卡住。
                 let patch = RecordPatch {
                     expected_status: Some(TaskStatus::Running),
-                    error: Some(problem),
+                    ready_at: Some(now + poll_interval(record)),
+                    error: Some(problem.clone()),
                     ..Default::default()
                 };
                 self.patch(id, patch);
+                self.pause(PauseReason::AuthFailed { problem });
             }
             Class::Concurrency => {
                 let wait = concurrency_backoff(record.busy_retries);
@@ -752,9 +1392,7 @@ impl Runner {
                     error: Some(problem),
                     ..Default::default()
                 };
-                if self.patch(id, patch).is_some() {
-                    self.schedule_recheck(id, now + wait);
-                }
+                self.patch(id, patch);
             }
             Class::RateLimit => {
                 let wait = rate_limit_backoff(record.busy_retries);
@@ -766,7 +1404,7 @@ impl Runner {
                     ..Default::default()
                 };
                 if self.patch(id, patch).is_some() {
-                    self.schedule_recheck(id, now + wait);
+                    self.note_rate_limit_wait(wait, now);
                 }
             }
             Class::Transient => {
@@ -792,9 +1430,7 @@ impl Runner {
                         ..Default::default()
                     }
                 };
-                if self.patch(id, patch).is_some() && n < max {
-                    self.schedule_recheck(id, now + wait);
-                }
+                self.patch(id, patch);
             }
             Class::Hard => {
                 let patch = RecordPatch {
@@ -822,6 +1458,8 @@ impl Runner {
         if let Err(error) = std::fs::create_dir_all(long_path(&dir)) {
             self.fail_download(
                 id,
+                &record,
+                now,
                 Problem::storage_at(
                     now,
                     format!("创建输出目录失败 {}", dir.display()),
@@ -838,7 +1476,7 @@ impl Runner {
             Err(error) => {
                 self.log_upstream(id, &error);
                 let problem = self.problem(id, &error, classify(&error), now);
-                self.fail_download(id, problem);
+                self.fail_download(id, &record, now, problem);
                 return;
             }
         };
@@ -847,6 +1485,8 @@ impl Runner {
         if let Err(error) = replace_file(&part, &internal_path) {
             self.fail_download(
                 id,
+                &record,
+                now,
                 Problem::storage_at(
                     now,
                     format!("重命名 .part 失败 {}", internal_path.display()),
@@ -859,7 +1499,7 @@ impl Runner {
         let display = match naming::display_name(&record.prompt, &record.id, &config, &date, now) {
             Ok(name) => name,
             Err(problem) => {
-                self.fail_download(id, problem);
+                self.fail_download(id, &record, now, problem);
                 return;
             }
         };
@@ -873,6 +1513,8 @@ impl Runner {
                 Err(error) => {
                     self.fail_download(
                         id,
+                        &record,
+                        now,
                         Problem::storage_at(
                             now,
                             format!("改显示名失败 {}", desired.display()),
@@ -897,7 +1539,10 @@ impl Runner {
 
         let patch = RecordPatch {
             status: Some(TaskStatus::Done),
-            expected_status: Some(TaskStatus::Running),
+            // 从 `Running` / `Timeout` / `Unresolved` 都可能进来。
+            expected_status: Some(record.status),
+            // 成功也算一次尝试：PRD 卡片上的 `(2/3)` 直接用它。
+            download_attempts: Some(record.download_attempts.saturating_add(1)),
             files: Some(vec![FileEntry {
                 path: relative,
                 name,
@@ -906,7 +1551,10 @@ impl Runner {
             clear: vec![Clear::Error],
             ..Default::default()
         };
-        if self.patch(id, patch).is_none() {
+        if self.patch(id, patch).is_some() {
+            // 有产物落地即说明限流结束，累计等待清零（plan §0.5.2）。
+            self.reset_rate_limit();
+        } else {
             // 文件已经在；记录没写上时重启会重下并落 `_r1`，不覆盖、不丢数据。
             self.state.log.line(
                 Level::Warn,
@@ -928,11 +1576,116 @@ impl Runner {
         self.patch(id, patch);
     }
 
-    fn fail_download(&self, id: &str, problem: Problem) {
+    /// 下载失败：`download_attempts + 1`；没到上限按退避重投，到上限停泊等 P4 手动触发。
+    fn fail_download(&self, id: &str, record: &TaskRecord, now: u64, problem: Problem) {
+        let attempt = record.download_attempts.saturating_add(1);
+        let retries = download_retries(record);
         let patch = RecordPatch {
             status: Some(TaskStatus::DownloadFailed),
-            expected_status: Some(TaskStatus::Running),
+            // 从 `Running` / `Timeout` / `Unresolved` 都可能进来。
+            expected_status: Some(record.status),
+            download_attempts: Some(attempt),
             error: Some(problem),
+            ready_at: Some(if attempt < retries {
+                now + download_backoff(attempt)
+            } else {
+                UNRESOLVED_PARKED
+            }),
+            ..Default::default()
+        };
+        self.patch(id, patch);
+    }
+
+    /// `DownloadFailed` 的重查重下：先拿新 URL，再走同一条下载逻辑。
+    fn redownload(&self, id: &str, now: u64) {
+        let Some(record) = self.load(id) else {
+            return;
+        };
+        if record.status != TaskStatus::DownloadFailed {
+            return;
+        }
+        let Some(task_id) = record.task_id.clone() else {
+            return;
+        };
+        // 双保险：`fail_download` 已把到上限的记录停泊，这里再挡一次手工改 `ready_at`。
+        if record.download_attempts >= download_retries(&record) {
+            self.park_download(id);
+            return;
+        }
+
+        match self.transport.query_task(&task_id) {
+            Ok(result) => match result.status {
+                3 => {
+                    let url = result
+                        .results
+                        .iter()
+                        .find(|row| row.status == 1)
+                        .and_then(|row| row.url.clone());
+                    match url {
+                        Some(url) => self.download(id, &record, &url, now),
+                        None => {
+                            let problem = Problem {
+                                kind: ProblemKind::NoArtifact,
+                                message: "上游说成功，但没返回可下载的视频".into(),
+                                detail: Some(result.raw.clone()),
+                                retryable: false,
+                                field: None,
+                                allowed: Vec::new(),
+                                alternatives: Vec::new(),
+                                subject: Some(Subject::Task(id.to_string())),
+                                at: now,
+                            };
+                            self.fail_download(id, &record, now, problem);
+                        }
+                    }
+                }
+                4 => {
+                    let message = result
+                        .error_msg
+                        .clone()
+                        .unwrap_or_else(|| "上游任务失败".to_string());
+                    let problem = Problem {
+                        kind: ProblemKind::Upstream4xx,
+                        message,
+                        detail: Some(result.raw.clone()),
+                        retryable: false,
+                        field: None,
+                        allowed: Vec::new(),
+                        alternatives: Vec::new(),
+                        subject: Some(Subject::Task(id.to_string())),
+                        at: now,
+                    };
+                    self.fail_download(id, &record, now, problem);
+                }
+                // 1/2：任务还在跑（产物丢了但任务又活了），按轮询间隔再查，不算一次下载尝试。
+                _ => {
+                    self.patch(
+                        id,
+                        RecordPatch {
+                            expected_status: Some(TaskStatus::DownloadFailed),
+                            ready_at: Some(now + poll_interval(&record)),
+                            ..Default::default()
+                        },
+                    );
+                }
+            },
+            Err(error) => {
+                self.log_upstream(id, &error);
+                if error.fault == Fault::Status && error.http_status == 404 {
+                    // 任务没了但拿不到产物：保持 `DownloadFailed`，不复用 `Expired`
+                    // （白名单没有这条迁移），等用户重试。
+                    self.state
+                        .log
+                        .line(Level::Warn, id, "state", &[("state", "download_gone")]);
+                }
+                self.park_download(id);
+            }
+        }
+    }
+
+    fn park_download(&self, id: &str) {
+        let patch = RecordPatch {
+            ready_at: Some(UNRESOLVED_PARKED),
             ..Default::default()
         };
         self.patch(id, patch);
@@ -943,6 +1696,8 @@ impl Runner {
             Ok(record) => record,
             Err(problem) => {
                 self.log_problem(id, &problem);
+                // 存储失败 ⇒ 暂停新提交，已跑的继续（plan §5.2）。
+                self.pause(PauseReason::StorageFailure { problem });
                 None
             }
         }
@@ -954,33 +1709,6 @@ impl Runner {
             .get(id)
             .map(|record| record.as_ref().clone())
             .or_else(|| self.state.load_one(id).ok())
-    }
-
-    fn push_work(&self, work: Work) {
-        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
-        if core.queued.insert(work.id().to_string()) {
-            core.work.push_back(work);
-        }
-    }
-
-    fn schedule_submit(&self, id: &str, at: u64) {
-        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
-        if !core.queued.contains(id) {
-            core.submit_at
-                .entry(id.to_string())
-                .and_modify(|current| *current = (*current).min(at))
-                .or_insert(at);
-        }
-    }
-
-    fn schedule_recheck(&self, id: &str, at: u64) {
-        let mut core = self.core.lock().unwrap_or_else(|error| error.into_inner());
-        if !core.queued.contains(id) {
-            core.recheck_at
-                .entry(id.to_string())
-                .and_modify(|current| *current = (*current).min(at))
-                .or_insert(at);
-        }
     }
 
     fn problem(&self, id: &str, error: &UpstreamError, class: Class, now: u64) -> Problem {
@@ -1063,6 +1791,15 @@ fn classify(error: &UpstreamError) -> Class {
     }
 }
 
+fn job_name(job: Job) -> &'static str {
+    match job {
+        Job::Submit => "submit",
+        Job::Recheck => "recheck",
+        Job::RecheckFinal => "recheck_final",
+        Job::Redownload => "redownload",
+    }
+}
+
 fn draft_order_problem(index: usize, message: impl Into<String>, now: u64) -> Problem {
     let mut problem = Problem::invalid_at(now, message);
     problem.subject = Some(Subject::DraftOrder(index));
@@ -1118,6 +1855,40 @@ fn max_attempts(record: &TaskRecord) -> u32 {
         .as_ref()
         .map(|snapshot| snapshot.max_attempts.max(1))
         .unwrap_or(1)
+}
+
+fn max_timeouts(record: &TaskRecord) -> u32 {
+    record
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.max_timeouts.max(1))
+        .unwrap_or(3)
+}
+
+fn download_retries(record: &TaskRecord) -> u32 {
+    record
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.download_retries)
+        .unwrap_or(3)
+}
+
+/// 下载退避比查询慢：失败通常是网络或上游产物问题，密集重试没有意义。
+fn download_backoff(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 5_000,
+        2 => 30_000,
+        _ => 120_000,
+    }
+}
+
+fn task_timeout_ms(record: &TaskRecord) -> u64 {
+    record
+        .snapshot
+        .as_ref()
+        .map(|snapshot| u64::from(snapshot.task_timeout_min) * 60_000)
+        .unwrap_or(20 * 60_000)
+        .max(1_000)
 }
 
 fn poll_interval(record: &TaskRecord) -> u64 {
@@ -1188,6 +1959,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::fs;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::adapters::clock::FakeClock;
@@ -1231,18 +2003,31 @@ mod tests {
 
     struct FakeTransport {
         creates: Mutex<u32>,
+        uploading: AtomicUsize,
+        max_uploading: AtomicUsize,
+        panic_on_create: AtomicBool,
         upload_results: Mutex<VecDeque<Result<String, UpstreamError>>>,
         create_results: Mutex<VecDeque<Result<CreateTaskResult, UpstreamError>>>,
+        download_results: Mutex<VecDeque<Result<u64, UpstreamError>>>,
         queries: Mutex<VecDeque<Result<QueryTaskResult, UpstreamError>>>,
+        /// 模拟一次慢下载，用来验证关窗口不等下载。
+        download_delay_ms: AtomicU64,
+        downloading: AtomicBool,
     }
 
     impl FakeTransport {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 creates: Mutex::new(0),
+                uploading: AtomicUsize::new(0),
+                max_uploading: AtomicUsize::new(0),
+                panic_on_create: AtomicBool::new(false),
                 upload_results: Mutex::new(VecDeque::new()),
                 create_results: Mutex::new(VecDeque::new()),
+                download_results: Mutex::new(VecDeque::new()),
                 queries: Mutex::new(VecDeque::new()),
+                download_delay_ms: AtomicU64::new(0),
+                downloading: AtomicBool::new(false),
             })
         }
 
@@ -1254,6 +2039,10 @@ mod tests {
             self.queries.lock().unwrap().push_back(result);
         }
 
+        fn push_download(&self, result: Result<u64, UpstreamError>) {
+            self.download_results.lock().unwrap().push_back(result);
+        }
+
         fn push_create(&self, result: Result<CreateTaskResult, UpstreamError>) {
             self.create_results.lock().unwrap().push_back(result);
         }
@@ -1261,10 +2050,32 @@ mod tests {
         fn creates(&self) -> u32 {
             *self.creates.lock().unwrap()
         }
+
+        fn queries_len(&self) -> usize {
+            self.queries.lock().unwrap().len()
+        }
+
+        fn max_uploading(&self) -> usize {
+            self.max_uploading.load(Ordering::SeqCst)
+        }
+
+        fn set_download_delay(&self, ms: u64) {
+            self.download_delay_ms.store(ms, Ordering::SeqCst);
+        }
+
+        fn is_downloading(&self) -> bool {
+            self.downloading.load(Ordering::SeqCst)
+        }
     }
 
     impl LinkfoxTransport for FakeTransport {
         fn upload(&self, _file_name: &str, _bytes: &[u8]) -> Result<String, UpstreamError> {
+            let current = self.uploading.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_uploading.fetch_max(current, Ordering::SeqCst);
+            // 让并发窗口足够长，锁失效时才能被观察到。
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.uploading.fetch_sub(1, Ordering::SeqCst);
+
             if let Some(result) = self.upload_results.lock().unwrap().pop_front() {
                 return result;
             }
@@ -1275,6 +2086,9 @@ mod tests {
             &self,
             _request: &CreateTaskRequest,
         ) -> Result<CreateTaskResult, UpstreamError> {
+            if self.panic_on_create.load(Ordering::SeqCst) {
+                panic!("模拟 worker panic");
+            }
             *self.creates.lock().unwrap() += 1;
             if let Some(result) = self.create_results.lock().unwrap().pop_front() {
                 return result;
@@ -1294,11 +2108,82 @@ mod tests {
         }
 
         fn download(&self, _url: &str, part: &Path) -> Result<u64, UpstreamError> {
-            let bytes = [
-                0, 0, 0, 0x18, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            fs::write(part, bytes).unwrap();
-            Ok(bytes.len() as u64)
+            self.downloading.store(true, Ordering::SeqCst);
+            let delay = self.download_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            let result = if let Some(result) = self.download_results.lock().unwrap().pop_front() {
+                result
+            } else {
+                let bytes = [
+                    0, 0, 0, 0x18, b'f', b't', b'y', b'p', 0, 0, 0, 0, 0, 0, 0, 0,
+                ];
+                fs::write(part, bytes).unwrap();
+                Ok(bytes.len() as u64)
+            };
+            self.downloading.store(false, Ordering::SeqCst);
+            result
+        }
+    }
+
+    /// `0` = 读不到；正数 = 报告的 RSS。
+    struct FakeMemory(AtomicU64);
+
+    impl FakeMemory {
+        fn new(rss: u64) -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(rss)))
+        }
+
+        fn set(&self, rss: u64) {
+            self.0.store(rss, Ordering::SeqCst);
+        }
+    }
+
+    impl MemoryProbe for FakeMemory {
+        fn rss_bytes(&self) -> Option<u64> {
+            let rss = self.0.load(Ordering::SeqCst);
+            if rss == 0 { None } else { Some(rss) }
+        }
+    }
+
+    /// 测试通知通道：记录实际发出的正文，也能模拟「权限被拒绝」。
+    #[derive(Default)]
+    struct RecordingNotifier {
+        attempts: AtomicUsize,
+        calls: Mutex<Vec<(String, String)>>,
+        fail: AtomicBool,
+    }
+
+    impl RecordingNotifier {
+        fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn reject(&self) {
+            self.fail.store(true, Ordering::SeqCst);
+        }
+
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::SeqCst)
+        }
+
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl NotifySink for RecordingNotifier {
+        fn notify(&self, title: &str, body: &str) -> Result<(), String> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err("permission denied".into());
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((title.to_string(), body.to_string()));
+            Ok(())
         }
     }
 
@@ -1309,6 +2194,8 @@ mod tests {
         transport: Arc<FakeTransport>,
         catalog: Arc<CatalogStore>,
         clock: Arc<FakeClock>,
+        memory: Arc<FakeMemory>,
+        notify: Arc<RecordingNotifier>,
     }
 
     fn harness() -> Harness {
@@ -1355,12 +2242,16 @@ mod tests {
             .unwrap();
 
         let transport = FakeTransport::new();
+        let memory = FakeMemory::new(0);
+        let notify = RecordingNotifier::new();
         let runner = Runner::new(
             Arc::clone(&state),
             Arc::clone(&catalog),
             transport.clone(),
+            memory.clone(),
             dir.path().to_path_buf(),
         );
+        runner.set_notify_sink(notify.clone());
 
         Harness {
             _dir: dir,
@@ -1369,6 +2260,8 @@ mod tests {
             transport,
             catalog,
             clock,
+            memory,
+            notify,
         }
     }
 
@@ -1405,6 +2298,598 @@ mod tests {
             raw: String::new(),
             fault,
         }
+    }
+
+    fn rec(
+        id: &str,
+        status: TaskStatus,
+        seq: Option<u32>,
+        created_at: u64,
+        ready_at: u64,
+    ) -> Arc<TaskRecord> {
+        Arc::new(TaskRecord {
+            schema_version: crate::domain::record::CURRENT_SCHEMA_VERSION,
+            id: id.into(),
+            batch_id: None,
+            task_id: Some(TASK_ID.into()),
+            status,
+            seq,
+            prompt: "p".into(),
+            model: "SEED_MINI".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+            images: Vec::new(),
+            files: Vec::new(),
+            files_missing: false,
+            relocated_from: None,
+            lost: false,
+            error: None,
+            attempts: Vec::new(),
+            attempt_count: 0,
+            upload_attempts: 0,
+            download_attempts: 0,
+            timeout_count: 1,
+            busy_retries: 0,
+            gone_count: 0,
+            ready_at,
+            snapshot: Some(TaskSnapshot::from(
+                &crate::domain::config::Config::default(),
+                1,
+            )),
+            created_at,
+            submitted_at: None,
+            state_since_wall: created_at,
+            state_since_mono: None,
+            updated_at: created_at,
+        })
+    }
+
+    #[test]
+    fn select_due_orders_by_priority_then_seq() {
+        let records = vec![
+            rec("p1", TaskStatus::Pending, Some(0), 100, 0),
+            rec("r1", TaskStatus::Running, None, 100, 0),
+            rec("t1", TaskStatus::Timeout, None, 100, 0),
+            rec("u1", TaskStatus::Unresolved, None, 100, 0),
+            rec("d1", TaskStatus::DownloadFailed, None, 100, 0),
+            rec("p2", TaskStatus::Pending, Some(1), 100, 0),
+        ];
+
+        let ids: Vec<String> = select_due(&records, &HashSet::new(), 0)
+            .into_iter()
+            .map(|work| work.id)
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec!["t1", "r1", "p1", "p2", "u1", "d1"],
+            "priority 0/1/2/3/4；同档 pending 按 seq"
+        );
+    }
+
+    #[test]
+    fn select_due_skips_in_flight_and_not_ready() {
+        let records = vec![
+            rec("a", TaskStatus::Running, None, 100, 0),
+            rec("b", TaskStatus::Running, None, 100, 5_000),
+        ];
+        let mut in_flight = HashSet::new();
+        in_flight.insert("a".to_string());
+
+        assert!(
+            select_due(&records, &in_flight, 1_000).is_empty(),
+            "在飞的与没到期的都不派"
+        );
+
+        let due = select_due(&records, &HashSet::new(), 1_000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "a");
+    }
+
+    #[test]
+    fn concurrency_cap_limits_claims_per_round() {
+        let h = harness();
+
+        // 显式把上限压到 2，不依赖默认值：这条验的是「槽位闸门生效」。
+        let mut config = h.state.config.get().as_ref().clone();
+        config.concurrency = 2;
+        h.state.config.save(config).unwrap();
+
+        let image = h._dir.path().join("a.png");
+        for index in 0..2 {
+            h.state
+                .create_draft(DraftInput {
+                    prompt: format!("第 {index} 条"),
+                    model: "SEED_MINI".into(),
+                    resolution: "720P".into(),
+                    ratio: Some("9:16".into()),
+                    duration: 5,
+                    voice: false,
+                    images: vec![Spec {
+                        source: Source::Local(image.clone()),
+                        kind: MediaKind::Image,
+                        size_at_admit: Some(PNG.len() as u64),
+                    }],
+                    snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+                })
+                .unwrap();
+        }
+        let ids: Vec<String> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        h.runner.publish(ids).unwrap();
+
+        h.runner.run_due(1_000);
+
+        let records = h.state.snapshot.load();
+        let running = records
+            .iter()
+            .filter(|record| row(record.status).holds_slot)
+            .count();
+        let pending = records
+            .iter()
+            .filter(|record| record.status == TaskStatus::Pending)
+            .count();
+        assert_eq!(running, 2, "并发上限 2：一轮只能认领两条");
+        assert_eq!(pending, 1);
+    }
+
+    #[test]
+    fn running_past_timeout_becomes_timeout() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Running);
+
+        h.clock.advance_mono_ms(20 * 60_000);
+        h.runner.run_due(61_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Timeout);
+        assert_eq!(record.timeout_count, 1);
+    }
+
+    #[test]
+    fn timeout_returns_to_running_restarts_the_clock() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.clock.advance_mono_ms(20 * 60_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
+
+        // 查回 1/2：翻回 Running，计时归零。
+        h.transport.push_query(Ok(running_result()));
+        h.runner.run_due(71_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Running);
+
+        // 只再跑 10 分钟：不满一轮，不得再判超时。
+        h.clock.advance_mono_ms(10 * 60_000);
+        h.transport.push_query(Ok(running_result()));
+        h.runner.run_due(81_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(
+            record.status,
+            TaskStatus::Running,
+            "翻回 Running 后要重新计时"
+        );
+        assert_eq!(record.timeout_count, 1, "不得因为旧计时立刻再超时");
+    }
+
+    #[test]
+    fn timeout_at_limit_converts_without_waiting_for_a_new_round() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        // 模拟 `mark_timeout` 第二次写入失败：记录停在 Timeout 且次数已到上限。
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Timeout),
+                    expected_status: Some(TaskStatus::Running),
+                    timeout_count: Some(3),
+                    ready_at: Some(61_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+
+        h.runner.run_due(61_000);
+
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Unresolved,
+            "次数已达上限的 Timeout 必须立刻转 Unresolved，不能只依赖上一次写入"
+        );
+    }
+
+    #[test]
+    fn three_timeouts_become_unresolved_and_free_slot() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        let mut wall = 1_000;
+        for round in 1..=3 {
+            h.clock.advance_mono_ms(20 * 60_000);
+            wall += 100_000;
+            h.clock.set_wall_ms(wall);
+            h.runner.run_due(wall);
+
+            let record = h.state.load_one(&id).unwrap();
+            if round < 3 {
+                assert_eq!(record.status, TaskStatus::Timeout);
+                assert_eq!(record.timeout_count, round);
+
+                // 查回 1/2：Timeout → Running，超时从零再计。
+                h.transport.push_query(Ok(running_result()));
+                wall += 100_000;
+                h.clock.set_wall_ms(wall);
+                h.runner.run_due(wall);
+                assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Running);
+            } else {
+                assert_eq!(record.status, TaskStatus::Unresolved);
+                assert_eq!(record.timeout_count, 3);
+            }
+        }
+
+        let slots = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| row(record.status).holds_slot)
+            .count();
+        assert_eq!(slots, 0, "unresolved 必须释放槽位");
+    }
+
+    fn unresolved_harness() -> (Harness, String) {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Timeout),
+                    expected_status: Some(TaskStatus::Running),
+                    timeout_count: Some(3),
+                    ready_at: Some(u64::MAX),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Unresolved),
+                    expected_status: Some(TaskStatus::Timeout),
+                    ready_at: Some(u64::MAX),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+        (h, id)
+    }
+
+    #[test]
+    fn recheck_final_without_url_marks_no_artifact() {
+        let (h, id) = unresolved_harness();
+        h.transport.push_query(Ok(QueryTaskResult {
+            status: 3,
+            error_msg: None,
+            results: Vec::new(),
+            raw: "{\"status\":3}".into(),
+        }));
+
+        let records = h.state.snapshot.load();
+        h.runner.recover(records.as_slice(), 2_000);
+        h.runner.run_due(2_000);
+
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::NoArtifact
+        );
+    }
+
+    #[test]
+    fn recheck_final_downloads_when_url_present() {
+        let (h, id) = unresolved_harness();
+        h.transport.push_query(Ok(done_result()));
+
+        let records = h.state.snapshot.load();
+        h.runner.recover(records.as_slice(), 2_000);
+        h.runner.run_due(2_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Done);
+        assert_eq!(record.files.len(), 1);
+        let path = h._dir.path().join("output").join(&record.files[0].path);
+        assert!(path.exists(), "产物应落在 {}", path.display());
+    }
+
+    #[test]
+    fn recheck_final_failure_marks_failed() {
+        let (h, id) = unresolved_harness();
+        h.transport.push_query(Ok(QueryTaskResult {
+            status: 4,
+            error_msg: Some("内容审核未过".into()),
+            results: Vec::new(),
+            raw: "{\"status\":4}".into(),
+        }));
+
+        let records = h.state.snapshot.load();
+        h.runner.recover(records.as_slice(), 2_000);
+        h.runner.run_due(2_000);
+
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Failed);
+    }
+
+    #[test]
+    fn recheck_final_network_error_parks_until_next_boot() {
+        let (h, id) = unresolved_harness();
+        h.transport.push_query(Err(upstream(500, Fault::Status)));
+
+        let records = h.state.snapshot.load();
+        h.runner.recover(records.as_slice(), 2_000);
+        h.runner.run_due(2_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Unresolved);
+        assert_eq!(record.ready_at, u64::MAX, "查不出结果就停到下次启动");
+    }
+
+    #[test]
+    fn recheck_final_three_404_marks_expired() {
+        let (h, id) = unresolved_harness();
+
+        for round in 1..=GONE_LIMIT {
+            h.transport.push_query(Err(upstream(404, Fault::Status)));
+            let records = h.state.snapshot.load();
+            h.runner.recover(records.as_slice(), 2_000);
+            h.runner.run_due(2_000);
+
+            let record = h.state.load_one(&id).unwrap();
+            if round < GONE_LIMIT {
+                assert_eq!(record.status, TaskStatus::Unresolved);
+                assert_eq!(record.gone_count, round);
+                assert_eq!(record.ready_at, u64::MAX, "没满次数就停泊");
+            } else {
+                assert_eq!(record.status, TaskStatus::Expired);
+                assert_eq!(record.gone_count, GONE_LIMIT);
+            }
+        }
+    }
+
+    #[test]
+    fn upload_never_overlaps_across_workers() {
+        let h = harness();
+
+        // 把并发调到上限 10：验证 10 个 worker 同时抢锁。
+        let mut config = h.state.config.get().as_ref().clone();
+        config.concurrency = 10;
+        h.state.config.save(config).unwrap();
+
+        h.runner.start_workers();
+
+        let image = h._dir.path().join("a.png");
+        // harness 已有 1 条，再补 9 条，凑满并发上限。
+        for index in 0..9 {
+            h.state
+                .create_draft(DraftInput {
+                    prompt: format!("第 {index} 条"),
+                    model: "SEED_MINI".into(),
+                    resolution: "720P".into(),
+                    ratio: Some("9:16".into()),
+                    duration: 5,
+                    voice: false,
+                    images: vec![Spec {
+                        source: Source::Local(image.clone()),
+                        kind: MediaKind::Image,
+                        size_at_admit: Some(PNG.len() as u64),
+                    }],
+                    snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+                })
+                .unwrap();
+        }
+
+        let ids: Vec<String> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 10);
+        h.runner.publish(ids).unwrap();
+
+        h.runner.run_due(1_000);
+        h.runner.wait_idle();
+        h.runner.shutdown();
+
+        assert_eq!(
+            h.transport.max_uploading(),
+            1,
+            "并发 10 条时必须串行上传（TECH §5.3）"
+        );
+        let running = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| row(record.status).holds_slot)
+            .count();
+        assert_eq!(running, 10, "十条都要跑到已提交");
+    }
+
+    #[test]
+    fn shutdown_waits_for_submitting_then_gives_up() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+
+        let started = std::time::Instant::now();
+        h.runner.shutdown_with_grace(Duration::from_millis(50));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(50),
+            "必须等满 grace，实际 {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "不能无限等，实际 {elapsed:?}"
+        );
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Submitting,
+            "等不到就留在 submitting，下次启动恢复"
+        );
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_download() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.set_download_delay(300);
+        h.runner.start_workers();
+        h.runner.run_due(61_000);
+
+        while !h.transport.is_downloading() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let started = Instant::now();
+        h.runner.shutdown_with_grace(Duration::from_millis(20));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "关窗口不得等下载，实际 {elapsed:?}"
+        );
+
+        // 收尾：等 detached worker 跑完，别让它在 TempDir 删除后再写盘。
+        while h.transport.is_downloading() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.runner.wait_idle();
+    }
+
+    #[test]
+    fn shutdown_stops_new_dispatch() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+
+        h.runner.shutdown_with_grace(Duration::from_millis(10));
+        h.runner.run_due(1_000);
+
+        assert_eq!(h.transport.creates(), 0, "关窗口后不得再派发提交");
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Pending);
+    }
+
+    #[test]
+    fn worker_panic_returns_submitting_to_pending() {
+        let h = harness();
+        h.transport.panic_on_create.store(true, Ordering::SeqCst);
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+
+        h.runner.start_workers();
+        h.runner.run_due(1_000);
+        h.runner.wait_idle();
+        h.runner.shutdown();
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(
+            record.status,
+            TaskStatus::Pending,
+            "panic 后回 pending，不占死槽"
+        );
+        assert!(record.ready_at > 1_000, "回 pending 要带退避时间");
+    }
+
+    #[test]
+    fn submit_cas_miss_does_not_create_task() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+
+        // 模拟「另一个 worker 已经认领」：先手动推到 submitting。
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+
+        h.runner.submit(&id, 1_000);
+
+        assert_eq!(h.transport.creates(), 0, "CAS 落空不得建单");
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Submitting,
+            "落空不得改记录"
+        );
+    }
+
+    #[test]
+    fn publish_keeps_seq_and_claim_clears_it() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        let seq = h.state.load_one(&id).unwrap().seq;
+        assert!(seq.is_some(), "draft 必须有 seq");
+
+        h.runner.publish(vec![id.clone()]).unwrap();
+        let pending = h.state.load_one(&id).unwrap();
+        assert_eq!(pending.status, TaskStatus::Pending);
+        assert_eq!(pending.seq, seq, "发布不得清 seq：重启后要靠它恢复提交顺序");
+
+        h.runner.run_due(1_000);
+        let after = h.state.load_one(&id).unwrap();
+        assert_eq!(after.seq, None, "认领成 submitting 时必须清 seq");
+        assert_ne!(after.status, TaskStatus::Pending);
     }
 
     #[test]
@@ -1547,20 +3032,85 @@ mod tests {
     }
 
     #[test]
-    fn query_auth_failure_keeps_running_without_requeue() {
+    fn query_auth_failure_pauses_new_submit_but_keeps_polling() {
         let h = harness();
         let id = only_draft(&h.state);
         h.runner.publish(vec![id.clone()]).unwrap();
         h.runner.run_due(1_000);
 
+        // 再放一条 pending，用来观察「暂停是否拦住新提交」。
+        let image = h._dir.path().join("a.png");
+        let pending = h
+            .state
+            .create_draft(DraftInput {
+                prompt: "第二条".into(),
+                model: "SEED_MINI".into(),
+                resolution: "720P".into(),
+                ratio: Some("9:16".into()),
+                duration: 5,
+                voice: false,
+                images: vec![Spec {
+                    source: Source::Local(image),
+                    kind: MediaKind::Image,
+                    size_at_admit: Some(PNG.len() as u64),
+                }],
+                snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+            })
+            .unwrap()
+            .id;
+        h.runner.publish(vec![pending.clone()]).unwrap();
+
         h.transport.push_query(Err(upstream(403, Fault::Status)));
         h.clock.set_wall_ms(61_000);
         h.runner.run_due(61_000);
-        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Running);
 
-        // 没有预设查询结果；若被重投会 panic。
-        h.runner.run_due(100_000);
         assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Running);
+        assert!(h.runner.is_paused(), "403 应暂停新提交");
+
+        // 暂停期间：pending 不动，running 继续查。
+        h.transport.push_query(Ok(running_result()));
+        h.clock.set_wall_ms(71_000);
+        h.runner.run_due(71_000);
+
+        assert_eq!(
+            h.state.load_one(&pending).unwrap().status,
+            TaskStatus::Pending,
+            "暂停期间不得认领新提交"
+        );
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Running,
+            "已 running 的查询继续"
+        );
+        assert_eq!(h.transport.queries_len(), 0, "running 那条应被再次查询");
+
+        // resume 后 pending 继续排队。
+        h.runner.resume();
+        h.runner.run_due(72_000);
+        assert_ne!(
+            h.state.load_one(&pending).unwrap().status,
+            TaskStatus::Pending,
+            "resume 后应继续提交"
+        );
+    }
+
+    #[test]
+    fn submit_auth_failure_pauses_and_resume_continues() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.transport.push_create(Err(upstream(401, Fault::Status)));
+        h.runner.publish(vec![id.clone()]).unwrap();
+
+        h.runner.run_due(1_000);
+        assert!(h.runner.is_paused());
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Pending);
+
+        h.runner.run_due(1_000);
+        assert_eq!(h.transport.creates(), 1, "暂停期间不得重投");
+
+        h.runner.resume();
+        h.runner.run_due(2_000);
+        assert_eq!(h.transport.creates(), 2, "resume 后继续提交");
     }
 
     #[test]
@@ -1607,7 +3157,7 @@ mod tests {
     }
 
     #[test]
-    fn query_404_keeps_running_and_does_not_touch_gone_count() {
+    fn query_404_counts_but_keeps_running() {
         let h = harness();
         let id = only_draft(&h.state);
         h.runner.publish(vec![id.clone()]).unwrap();
@@ -1618,9 +3168,263 @@ mod tests {
         h.runner.run_due(61_000);
 
         let record = h.state.load_one(&id).unwrap();
-        assert_eq!(record.status, TaskStatus::Running);
-        assert_eq!(record.gone_count, 0);
+        assert_eq!(record.status, TaskStatus::Running, "一次 404 不判死");
+        assert_eq!(record.gone_count, 1);
         assert!(record.error.is_some());
+    }
+
+    #[test]
+    fn query_404_three_times_marks_expired() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        let mut wall = 1_000;
+        for round in 1..=GONE_LIMIT {
+            h.transport.push_query(Err(upstream(404, Fault::Status)));
+            wall += 100_000;
+            h.clock.set_wall_ms(wall);
+            h.runner.run_due(wall);
+
+            let record = h.state.load_one(&id).unwrap();
+            assert_eq!(record.gone_count, round);
+            if round < GONE_LIMIT {
+                assert_eq!(record.status, TaskStatus::Running);
+            } else {
+                assert_eq!(record.status, TaskStatus::Expired);
+            }
+        }
+    }
+
+    #[test]
+    fn memory_limit_blocks_new_submit_and_recovers() {
+        let h = harness();
+        h.memory.set(MEMORY_LIMIT_BYTES + 1);
+
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Pending,
+            "RSS 超阈值不得认领新提交"
+        );
+
+        h.memory.set(MEMORY_LIMIT_BYTES / 2);
+        h.runner.run_due(2_000);
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Running,
+            "回落到阈值以下应自动恢复"
+        );
+    }
+
+    #[test]
+    fn memory_probe_failure_does_not_block_submit() {
+        let h = harness();
+        // FakeMemory(0) = 读不到。
+        assert!(h.memory.rss_bytes().is_none());
+
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Running,
+            "读数失败不能把队列卡死"
+        );
+    }
+
+    #[test]
+    fn download_failure_counts_and_schedules_retry() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::DownloadFailed);
+        assert_eq!(record.download_attempts, 1, "失败也算一次尝试");
+        assert!(record.ready_at > 61_000, "没到上限要退避重投");
+    }
+
+    #[test]
+    fn redownload_success_marks_done_and_counts_attempts() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().download_attempts, 1);
+
+        // 退避到点：重查 URL → 重下成功。
+        h.transport.push_query(Ok(done_result()));
+        h.clock.set_wall_ms(66_000);
+        h.runner.run_due(66_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Done);
+        assert_eq!(record.download_attempts, 2, "成功也计一次");
+        assert_eq!(record.files.len(), 1);
+    }
+
+    #[test]
+    fn redownload_while_task_still_running_polls_without_counting() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().download_attempts, 1);
+
+        // 重下时查回 1/2：任务又活了，按轮询间隔再查，不消耗重试预算。
+        h.transport.push_query(Ok(running_result()));
+        h.clock.set_wall_ms(66_000);
+        h.runner.run_due(66_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::DownloadFailed);
+        assert_eq!(record.download_attempts, 1, "没下载就不算一次尝试");
+        assert!(
+            record.ready_at > 66_000 && record.ready_at < u64::MAX,
+            "要继续查"
+        );
+    }
+
+    #[test]
+    fn redownload_404_parks_without_expiring() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+
+        // 重下时上游说任务不存在：保持 DownloadFailed，不复用 Expired（白名单没有这条）。
+        h.transport.push_query(Err(upstream(404, Fault::Status)));
+        h.clock.set_wall_ms(66_000);
+        h.runner.run_due(66_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::DownloadFailed);
+        assert_eq!(record.ready_at, u64::MAX, "停泊等用户重试");
+        assert_eq!(record.download_attempts, 1, "没下载就不计尝试");
+    }
+
+    #[test]
+    fn redownload_stops_at_limit_and_parks() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        let mut wall = 61_000;
+        for _ in 0..3 {
+            h.transport.push_query(Ok(done_result()));
+            h.transport.push_download(Err(upstream(500, Fault::Status)));
+            h.clock.set_wall_ms(wall);
+            h.runner.run_due(wall);
+            wall += 200_000;
+        }
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::DownloadFailed);
+        assert_eq!(record.download_attempts, 3);
+        assert_eq!(record.ready_at, u64::MAX, "到上限停泊，不再自动重下");
+
+        h.clock.set_wall_ms(wall + 1_000_000);
+        h.runner.run_due(wall + 1_000_000);
+        assert_eq!(h.transport.queries_len(), 0, "停泊后不得再投");
+    }
+
+    #[test]
+    fn recheck_final_normal_status_resets_gone_count() {
+        let (h, id) = unresolved_harness();
+
+        // 先累积两次 404。
+        for _ in 0..2 {
+            h.transport.push_query(Err(upstream(404, Fault::Status)));
+            let records = h.state.snapshot.load();
+            h.runner.recover(records.as_slice(), 2_000);
+            h.runner.run_due(2_000);
+        }
+        assert_eq!(h.state.load_one(&id).unwrap().gone_count, 2);
+
+        // 查回 1/2：任务还在，计数必须归零，不能带着历史再吃一次 404 就判死。
+        h.transport.push_query(Ok(running_result()));
+        let records = h.state.snapshot.load();
+        h.runner.recover(records.as_slice(), 2_000);
+        h.runner.run_due(2_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Unresolved);
+        assert_eq!(record.gone_count, 0, "查回正常必须清零");
+    }
+
+    #[test]
+    fn timeout_status_also_counts_404_to_expired() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.clock.advance_mono_ms(20 * 60_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
+
+        let mut wall = 61_000;
+        for round in 1..=GONE_LIMIT {
+            h.transport.push_query(Err(upstream(404, Fault::Status)));
+            wall += 100_000;
+            h.clock.set_wall_ms(wall);
+            h.runner.run_due(wall);
+
+            let record = h.state.load_one(&id).unwrap();
+            assert_eq!(record.gone_count, round);
+            if round == GONE_LIMIT {
+                assert_eq!(record.status, TaskStatus::Expired, "Timeout 也要能判失效");
+            }
+        }
+    }
+
+    #[test]
+    fn query_404_counter_resets_on_normal_status() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Err(upstream(404, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().gone_count, 1);
+
+        // 查回正常：计数清零，不累积到失效。
+        h.transport.push_query(Ok(running_result()));
+        h.clock.set_wall_ms(71_000);
+        h.runner.run_due(71_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Running);
+        assert_eq!(record.gone_count, 0, "正常响应必须清零");
     }
 
     #[test]
@@ -1647,6 +3451,7 @@ mod tests {
             Arc::clone(&state),
             Arc::clone(&h.catalog),
             transport.clone(),
+            FakeMemory::new(0),
             h._dir.path().to_path_buf(),
         );
 
@@ -1656,5 +3461,375 @@ mod tests {
 
         assert_eq!(transport.creates(), 0, "有 task_id 的记录重启不得重提");
         assert_eq!(state.load_one(&id).unwrap().status, TaskStatus::Running);
+    }
+
+    /// 模拟重启：按磁盘重读记录，新建 `AppState` + `Runner`，并走一次 `recover`。
+    fn restart(
+        h: &Harness,
+        transport: Arc<FakeTransport>,
+        now: u64,
+    ) -> (Arc<AppState>, Arc<Runner>) {
+        let BootLoad { report, index } =
+            crate::app::records::load_boot(h._dir.path(), now).unwrap();
+        let state = Arc::new(AppState::new(
+            h._dir.path().to_path_buf(),
+            ConfigStore::load(h._dir.path()).unwrap(),
+            Events::noop(),
+            LogSink::disabled(),
+            h.clock.clone(),
+            report.records,
+            index,
+        ));
+        let runner = Runner::new(
+            Arc::clone(&state),
+            Arc::clone(&h.catalog),
+            transport,
+            FakeMemory::new(0),
+            h._dir.path().to_path_buf(),
+        );
+        let records = state.snapshot.load();
+        runner.recover(records.as_slice(), now);
+        (state, runner)
+    }
+
+    #[test]
+    fn restart_submitting_without_task_id_returns_to_pending_and_resubmits() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        // 认领后、建单前崩溃：磁盘停在 submitting，没有 task_id。
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+
+        let transport = FakeTransport::new();
+        let (state, runner) = restart(&h, transport.clone(), 2_000);
+
+        assert_eq!(
+            state.load_one(&id).unwrap().status,
+            TaskStatus::Pending,
+            "没有 task_id 只能回到排队"
+        );
+
+        runner.run_due(2_000);
+        assert_eq!(transport.creates(), 1, "必须重新提交");
+        assert_eq!(state.load_one(&id).unwrap().status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn restart_keeps_pending_queue_and_publish_order() {
+        let h = harness();
+        let image = h._dir.path().join("a.png");
+        for index in 0..2 {
+            h.state
+                .create_draft(DraftInput {
+                    prompt: format!("第 {index} 条"),
+                    model: "SEED_MINI".into(),
+                    resolution: "720P".into(),
+                    ratio: Some("9:16".into()),
+                    duration: 5,
+                    voice: false,
+                    images: vec![Spec {
+                        source: Source::Local(image.clone()),
+                        kind: MediaKind::Image,
+                        size_at_admit: Some(PNG.len() as u64),
+                    }],
+                    snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+                })
+                .unwrap();
+        }
+        let ids: Vec<String> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        h.runner.publish(ids).unwrap();
+
+        let transport = FakeTransport::new();
+        let (state, runner) = restart(&h, transport.clone(), 2_000);
+
+        let seqs: Vec<Option<u32>> = state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Pending)
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(seqs, vec![Some(0), Some(1), Some(2)], "重启后保留发布顺序");
+
+        runner.run_due(2_000);
+        assert_eq!(transport.creates(), 3, "pending 重启后继续排队提交");
+    }
+
+    #[test]
+    fn restart_unresolved_runs_one_final_recheck() {
+        let (h, id) = unresolved_harness();
+        let transport = FakeTransport::new();
+        transport.push_query(Ok(done_result()));
+
+        let (state, runner) = restart(&h, transport.clone(), 2_000);
+        runner.run_due(2_000);
+
+        let record = state.load_one(&id).unwrap();
+        assert_eq!(
+            record.status,
+            TaskStatus::Done,
+            "重启后 unresolved 只查一轮就落终态"
+        );
+        assert_eq!(transport.queries_len(), 0, "查完不再继续轮询");
+        assert_eq!(transport.creates(), 0, "有 task_id 绝不重提");
+    }
+
+    #[test]
+    fn restart_download_failed_retries_redownload() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+
+        let failed = h.state.load_one(&id).unwrap();
+        assert_eq!(failed.status, TaskStatus::DownloadFailed);
+        let retry_at = failed.ready_at;
+        assert!(retry_at > 61_000, "失败要退避");
+
+        let transport = FakeTransport::new();
+        transport.push_query(Ok(done_result()));
+        let (state, runner) = restart(&h, transport.clone(), retry_at);
+        runner.run_due(retry_at);
+
+        let record = state.load_one(&id).unwrap();
+        assert_eq!(
+            record.status,
+            TaskStatus::Done,
+            "download_failed 重启后要重查重下"
+        );
+        assert_eq!(record.download_attempts, 2, "重下成功也算一次尝试");
+    }
+
+    /// 跑完一条：发布 → 提交 → 查回成功 → 下载落地。
+    fn run_one_to_done(h: &Harness, id: &str) {
+        h.runner.publish(vec![id.to_string()]).unwrap();
+        h.runner.run_due(1_000);
+        h.transport.push_query(Ok(done_result()));
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(id).unwrap().status, TaskStatus::Done);
+    }
+
+    #[test]
+    fn finished_batch_notifies_once_and_records_batch() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        run_one_to_done(&h, &id);
+
+        let calls = h.notify.calls();
+        assert_eq!(calls.len(), 1, "队列从忙转闲必须发一条");
+        assert_eq!(calls[0].0, "link-video");
+        assert_eq!(calls[0].1, "1 条已完成 · 0 条失败");
+
+        let batch = h.state.load_one(&id).unwrap().batch_id.unwrap();
+        assert_eq!(
+            h.state.config.get().last_notified_batch.as_deref(),
+            Some(batch.as_str())
+        );
+
+        h.runner.run_due(62_000);
+        assert_eq!(h.notify.calls().len(), 1, "同一批不重复通知");
+    }
+
+    #[test]
+    fn batch_already_notified_is_not_repeated() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        let batch = h.state.load_one(&id).unwrap().batch_id.unwrap();
+
+        // 模拟「上一进程已经发过这一批」。
+        let mut config = (*h.state.config.get()).clone();
+        config.last_notified_batch = Some(batch);
+        h.state.config.save(config).unwrap();
+
+        h.runner.run_due(1_000);
+        h.transport.push_query(Ok(done_result()));
+        h.runner.run_due(61_000);
+
+        assert!(h.notify.calls().is_empty(), "同一批已通知过就不再发");
+    }
+
+    #[test]
+    fn notify_off_still_records_batch_to_avoid_backfill() {
+        let h = harness();
+        let mut config = (*h.state.config.get()).clone();
+        config.notify_on_finish = false;
+        h.state.config.save(config).unwrap();
+
+        let id = only_draft(&h.state);
+        run_one_to_done(&h, &id);
+
+        assert!(h.notify.attempts() == 0, "开关关闭不得发通知");
+        assert_eq!(
+            h.state.config.get().last_notified_batch.as_deref(),
+            h.state.load_one(&id).unwrap().batch_id.as_deref(),
+            "开关关闭也要记账，避免以后打开开关补发旧通知"
+        );
+    }
+
+    #[test]
+    fn notify_rejection_is_not_retried_and_still_records_batch() {
+        let h = harness();
+        h.notify.reject();
+
+        let id = only_draft(&h.state);
+        run_one_to_done(&h, &id);
+
+        assert_eq!(h.notify.attempts(), 1, "权限被拒绝只尝试一次");
+        assert_eq!(
+            h.state.config.get().last_notified_batch.as_deref(),
+            h.state.load_one(&id).unwrap().batch_id.as_deref(),
+            "发送失败也要记账，避免每次空闲都撞权限"
+        );
+
+        h.runner.run_due(62_000);
+        assert_eq!(h.notify.attempts(), 1, "不重试");
+    }
+
+    #[test]
+    fn idle_at_startup_does_not_notify_historical_batch() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        // 模拟「上一进程已跑完、本进程刚启动」：本进程没见过队列忙。
+        // 迁移逐条走白名单，不绕过状态机。
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Running),
+                    expected_status: Some(TaskStatus::Submitting),
+                    task_id: Some(TASK_ID.into()),
+                    submitted_at: Some(1_000),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+        h.state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Done),
+                    expected_status: Some(TaskStatus::Running),
+                    files: Some(vec![FileEntry {
+                        path: "2026-12-03/done.mp4".into(),
+                        name: "done.mp4".into(),
+                        bytes: 1,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("CAS 应命中");
+
+        h.runner.run_due(1_000);
+
+        assert!(h.notify.calls().is_empty(), "启动时就空闲不算跑完");
+        assert!(h.state.config.get().last_notified_batch.is_none());
+    }
+
+    #[test]
+    fn rate_limit_backoff_counts_toward_alert_total() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+
+        h.transport.push_create(Err(upstream(429, Fault::Status)));
+        h.runner.run_due(1_000);
+
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Pending);
+        let total = h
+            .runner
+            .core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rate_limit
+            .total_wait_ms();
+        assert_eq!(total, 60_000, "429 退避 60 秒必须计入累计等待");
+    }
+
+    #[test]
+    fn rate_limit_alert_fires_at_threshold_within_an_hour_once() {
+        let h = harness();
+        let mut config = (*h.state.config.get()).clone();
+        config.rate_limit_alert_hours = 1;
+        h.state.config.save(config).unwrap();
+
+        h.runner.note_rate_limit_wait(900_000, 10_000);
+        assert!(h.notify.calls().is_empty(), "未达阈值不发");
+
+        h.runner.note_rate_limit_wait(2_700_000, 10_000);
+        let calls = h.notify.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].1.contains("上游限流"), "{}", calls[0].1);
+
+        h.runner.note_rate_limit_wait(900_000, 10_000);
+        assert_eq!(h.notify.calls().len(), 1, "1 小时内不重复提醒");
+
+        h.runner.note_rate_limit_wait(900_000, 3_710_001);
+        assert_eq!(h.notify.calls().len(), 2, "超过 1 小时再提醒一次");
+    }
+
+    #[test]
+    fn done_clears_rate_limit_accumulation() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+
+        // 第一次提交 429：累计 60 秒，退避到 61 秒。
+        h.transport.push_create(Err(upstream(429, Fault::Status)));
+        h.runner.run_due(1_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Pending);
+
+        // 退避到点后提交成功，再查回成功并落地。
+        h.runner.run_due(61_000);
+        h.transport.push_query(Ok(done_result()));
+        h.runner.run_due(121_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Done);
+
+        let total = h
+            .runner
+            .core
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .rate_limit
+            .total_wait_ms();
+        assert_eq!(total, 0, "有任务 Done 后限流累计清零");
     }
 }

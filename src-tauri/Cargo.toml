@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+tauri-plugin-notification = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.9"
@@ -32,7 +33,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -40,5 +41,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# worker panic 要能被 `catch_unwind` 接住并回填状态（plan §5.8）；
+# `abort` 会让 panic 直接终止进程，`recover_panic` 变成死代码。
+panic = "unwind"
 strip = true

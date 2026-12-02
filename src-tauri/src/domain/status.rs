@@ -72,7 +72,9 @@ pub fn actions(record: &TaskRecord, files_present: bool, _now: u64) -> Actions {
 
     Actions {
         can_edit: draft,
-        can_delete: true,
+        // 与 `slots_in_use()` 同一个判据：占着并发位的记录不许删，否则本地立刻再取一条，
+        // 上游那条却还在跑、还在扣点。删除资格只看状态，不看文件在不在。
+        can_delete: !row(record.status).holds_slot,
         can_load_into_editor: has_file,
         can_play: has_file,
         can_open_folder: has_file,
@@ -379,5 +381,25 @@ mod tests {
         );
         assert!(!running.can_retry, "还在生成中不提供重试");
         assert!(!running.can_download, "还没到产物阶段不提供下载");
+    }
+
+    #[test]
+    fn delete_is_blocked_exactly_by_holds_slot() {
+        for status in ALL {
+            let allowed = actions(&record(status, None), false, 0).can_delete;
+            assert_eq!(
+                allowed,
+                !row(status).holds_slot,
+                "{} 的删除资格必须与 holds_slot 一致",
+                status.wire()
+            );
+        }
+
+        let blocked: Vec<&str> = ALL
+            .iter()
+            .filter(|status| row(**status).holds_slot)
+            .map(|status| status.wire())
+            .collect();
+        assert_eq!(blocked, vec!["submitting", "running", "timeout"]);
     }
 }

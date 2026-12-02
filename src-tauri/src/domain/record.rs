@@ -155,9 +155,7 @@ pub fn check_invariants(record: &TaskRecord, now: u64) -> Result<(), Problem> {
             if record.task_id.is_some() {
                 return err("pending 不该有 task_id");
             }
-            if record.seq.is_some() {
-                return err("pending 不该有 seq");
-            }
+            // `seq` 放行：PRD §7 要求「发布顺序 = 提交顺序」，重启后靠它重建（plan §0.5.1）。
         }
         TaskStatus::Submitting => {
             if record.task_id.is_some() {
@@ -193,6 +191,12 @@ pub fn check_invariants(record: &TaskRecord, now: u64) -> Result<(), Problem> {
             }
         }
         TaskStatus::Failed => {}
+    }
+
+    // `seq` 只活在还没开始跑的两档：`draft`（待发顺序）与 `pending`（队内顺序）。
+    // 认领成 `submitting` 时必须清掉，否则看板顺序与调度顺序会分叉。
+    if record.seq.is_some() && !matches!(record.status, TaskStatus::Draft | TaskStatus::Pending) {
+        return err("submitting 及之后不该有 seq");
     }
 
     // 记录自洽：调度按 `attempt_count` 判上限，账本按 `attempts` 求和，两边必须是同一件事。
@@ -323,8 +327,11 @@ mod tests {
         pending.task_id = Some("2127604932748652544".into());
         assert!(check_invariants(&pending, now).is_err());
         pending.task_id = None;
+        // pending 放行 seq（plan §0.5.1）：新发布带 seq，存量可无。
         pending.seq = Some(1);
-        assert!(check_invariants(&pending, now).is_err());
+        assert!(check_invariants(&pending, now).is_ok());
+        pending.seq = None;
+        assert!(check_invariants(&pending, now).is_ok());
 
         let mut submitting = non_draft(TaskStatus::Submitting);
         submitting.task_id = None;
@@ -377,6 +384,56 @@ mod tests {
         assert!(check_invariants(&no_artifact, now).is_err());
 
         assert!(check_invariants(&non_draft(TaskStatus::Failed), now).is_ok());
+    }
+
+    #[test]
+    fn seq_belongs_to_unstarted_statuses_only() {
+        let now = 42;
+
+        // pending：有 seq 合法，无 seq 也合法（P2 存量）。
+        let mut pending = non_draft(TaskStatus::Pending);
+        pending.task_id = None;
+        pending.seq = Some(3);
+        assert!(check_invariants(&pending, now).is_ok());
+
+        // 已开始跑的状态一律不许带 seq：认领时没清掉就是写入口漏了。
+        for status in [
+            TaskStatus::Submitting,
+            TaskStatus::Running,
+            TaskStatus::Timeout,
+            TaskStatus::Unresolved,
+            TaskStatus::DownloadFailed,
+            TaskStatus::NoArtifact,
+            TaskStatus::Failed,
+            TaskStatus::Expired,
+        ] {
+            let mut record = non_draft(status);
+            if status == TaskStatus::Submitting {
+                // submitting 不该有 task_id，non_draft 会给它补一个。
+                record.task_id = None;
+            }
+            if status == TaskStatus::Timeout {
+                record.timeout_count = 1;
+            }
+            assert!(
+                check_invariants(&record, now).is_ok(),
+                "{status:?} 基线应合法"
+            );
+            record.seq = Some(5);
+            let problem = check_invariants(&record, now).unwrap_err();
+            assert!(
+                problem.message.contains("seq"),
+                "{status:?} 带 seq 应被拒，实际: {}",
+                problem.message
+            );
+        }
+
+        // done 需要产物或 lost 才合法，单独构造。
+        let mut done = non_draft(TaskStatus::Done);
+        done.lost = true;
+        assert!(check_invariants(&done, now).is_ok());
+        done.seq = Some(5);
+        assert!(check_invariants(&done, now).is_err());
     }
 
     fn attempt(at: u64) -> Attempt {

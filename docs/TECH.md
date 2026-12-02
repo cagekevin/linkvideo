@@ -423,7 +423,7 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
 
 **动作不进状态表。** `actions(record, files_present, now)` 从事实算：本地文件在不在、有没有 `task_id`、是不是终态。状态表只回答「这条记录现在是什么」，不回答「用户能点什么」。
 
-**单条删除对所有状态可用。** PRD §12 的「批量删除跳过提交中 / 生成中 / 超时」是批量动作规则，不是把单条能力写成 `false`。
+**单条删除按 `holds_slot` 拦。** `submitting / running / timeout` 占着并发位：删掉记录会让 `slots_in_use` 立刻少一格，而上游那条还在跑、还在扣点，实际并发超过设定值。所以 `can_delete = !holds_slot`，单删与 P5 批量用同一个判据。`running` 不是唯一要拦的——`submitting` 阶段 `task_id` 还没落盘，删了连凭据都不剩；`timeout` 上游仍在跑且 `job = Recheck` 在跟进。
 
 `match` 穷尽 —— 加状态编译器直接报错。
 
@@ -2228,7 +2228,7 @@ fn verify_before_upload(spec: &Spec) -> Result<(), Problem> {
 
 **`status = 3` 不等于有产物** —— 必须同时看结果级 `status` 和 `url`。
 
-#### P2 子集：查询失败落点
+#### P2 子集：查询失败落点（历史；P3 口径见下）
 
 | 上游表现 | P2 落点 |
 |---|---|
@@ -2357,19 +2357,32 @@ if resolutions.is_empty() {
 | 内容审核拒绝 | 结果确定，重试无用 |
 | 本地磁盘写失败 | 不是上游问题，但本地跑不下去了 |
 
-**注意 401/403 不在「判失败」之列** —— 任意一次 401/403 就触发**暂停队列**（§5.3.1），记录留 `Pending`，换 key 后继续。判失败会让换 key 之后这些任务全成死记录。
+**注意 401/403 不在「判失败」之列** —— 任意一次 401/403 就触发**暂停队列**（§5.3.1），**不重投**：提交阶段留 `pending`，查询阶段保持 `running`，换 key 后继续。判失败会让换 key 之后这些任务全成死记录。
 
 **其余一律不判死** —— 保持当前状态，继续轮询，或者转 `Unresolved` 等人处理。
 
 #### 超时与 `unresolved`
 
 ```rust
-fn on_poll_timeout(record: &TaskRecord) -> (TaskStatus, u32) {
+/// 超时先落 `Timeout`，次数到上限再落 `Unresolved`：两次写入分开，
+/// 第一次写失败只会晚一轮，不会把记录卡在 `Running` 里反复重算。
+fn on_poll_timeout(record: &TaskRecord, now: u64) {
     let n = record.timeout_count + 1;
-    if n >= record.snapshot.max_timeouts {
-        (TaskStatus::Unresolved, n)   // 释放槽位，下次启动再查
-    } else {
-        (TaskStatus::Timeout, n)      // 仍占槽，继续查
+    write(Change::Patch(RecordPatch {                  // Running → Timeout：仍占槽、继续查
+        status: Some(TaskStatus::Timeout),
+        expected_status: Some(TaskStatus::Running),
+        timeout_count: Some(n),
+        ready_at: Some(now + poll_interval),
+        ..Default::default()
+    }));
+
+    if n >= record.snapshot.max_timeouts {             // 次数到上限：同一轮再写一次
+        write(Change::Patch(RecordPatch {
+            status: Some(TaskStatus::Unresolved),      // 释放槽位，下次启动再查
+            expected_status: Some(TaskStatus::Timeout),
+            ready_at: Some(UNRESOLVED_PARKED),
+            ..Default::default()
+        }));
     }
 }
 ```
@@ -2377,7 +2390,7 @@ fn on_poll_timeout(record: &TaskRecord) -> (TaskStatus, u32) {
 | 累计超时 | 状态 | 占槽 |
 |---|---|---|
 | 1 ~ `max_timeouts - 1` | `Timeout` | **是** |
-| `>= max_timeouts` | `Unresolved` | 否 |
+| `>= max_timeouts` | 同一轮先 `Timeout` 再 `Unresolved` | 否 |
 
 **为什么要释放：** 服务端卡住的任务会永久占住本地槽位，并发被拖垮。`Unresolved` 不占槽，下次启动 `recover()` 会给它一次 `RecheckFinal`。
 
@@ -2394,20 +2407,20 @@ fn is_explicitly_gone(http_status: u16) -> bool {
 
 **只认 HTTP 404，不认任何业务码。**
 
-**业务码的语义没有确认，不参与「任务不存在」判断。** 不认识的业务码保持当前状态；连续 3 个互不相同的未知状态才转 `Unresolved`（见下）。「少判」比「误判死」好 —— 少判是任务多转一会儿，误判死是产物永久丢失。
+**业务码的语义没有确认，不参与「任务不存在」判断。** 不认识的业务码保持当前状态，只记 WARN。**P3 不做**「连续 3 个互不相同的未知业务码 → `Unresolved`」：上游码值没确认前累计没有依据，记债 `TD-03-13`。「少判」比「误判死」好 —— 少判是任务多转一会儿，误判死是产物永久丢失。
 
 #### 账号 / 权限问题怎么走
 
 `classify()`（§5.3.1）只看 HTTP 状态：401/403 归到 `AuthFailed`，业务码不参与认证判断。
 
-`AuthFailed` ⇒ **暂停队列，记录留 `Pending`**，换回 key 后继续查。
+`AuthFailed` ⇒ **暂停队列，不重投**：提交阶段留 `pending`，查询阶段保持 `running`，换回 key 后继续。
 
 **这条和 `expired` 是两条完全不同的路：**
 
 | 信号 | 归类 | 记录 | 恢复 |
 |---|---|---|---|
 | HTTP 404 | `expired` | `Expired`（终态） | 换账号也没用 |
-| HTTP 401/403 | `AuthFailed` | 留 `Pending` | 换 key 后继续 |
+| HTTP 401/403 | `AuthFailed` | 提交阶段 `Pending` / 查询阶段 `Running`，都不重投 | 换 key 后继续 |
 
 **上游真实码值没确认前，只认 HTTP 状态码。** 业务码不猜语义。
 
@@ -2602,7 +2615,7 @@ fn rename_to_available(from: &Path, desired: &Path) -> io::Result<PathBuf> {
 
 #### `.part` 清理
 
-启动时扫**两个目录**：`resolve_output(root, &config.output_dir)`，以及 `config.previous_output_dir` 有值时再扫 `resolve_output(root, prev)`。删掉 **mtime 超过 1 小时**的 `.part`。留 1 小时是因为正在下载的任务可能还在跑。
+启动时扫**两个目录**：`resolve_output(root, &config.output_dir)`，以及 `config.previous_output_dir` 有值时再扫 `resolve_output(root, prev)`。删掉其中的 `.part`（当前目录 + 一层日期子目录），**不按 mtime 留窗口**：启动时单实例锁已持有、本进程还没开始下载，不存在并发写者；崩溃后立刻重启也能清掉。只扫一层，避免输出目录被指到更大的树时误删别人的 `.part`。
 
 **不写死 `output/`** —— 输出目录能改到 `E:/videos`，写死会漏清真正的下载目录、误清无关目录。
 
@@ -2670,10 +2683,10 @@ pub enum Action {
 
 ### 5.7 删除
 
-**单删不禁止占槽状态；批量删除（P5）跳过占槽。**
+**单删与 P5 批量用同一个判据：`holds_slot` 为真的状态拒绝删除。**
 
 ```rust
-// 单删唯一入口；不另起 free fn
+// 唯一入口；Service::delete 先查 can_delete，再交给它真删
 state.delete(id)
 ```
 
@@ -2681,17 +2694,17 @@ state.delete(id)
 |---|---|
 | `draft` / `pending` / `unresolved` | 真删 |
 | `done` / `failed` / `no_artifact` / `download_failed` / `expired` | 真删 |
-| **`submitting` / `running` / `timeout`** | **真删**（单删允许） |
+| **`submitting` / `running` / `timeout`** | **拒绝**，返回 `Problem`，一个字节都不写 |
 
-**P5 批量删除才跳过 `holds_slot` 的状态。**
+**为什么单删不开例外：**
 
-| 方案 | 问题 |
+| 删掉的状态 | 后果 |
 |---|---|
-| 留幽灵记录占槽 | 等于把刚删掉的墓碑概念换个名字加回来 |
-| 接受短时超并发 | 「2 在跑」长期不准，用户无法理解；撞 402 后整批退避变慢 |
-| **批量跳过占槽条目** | 单删照删；批量动作不把占槽的算进批量，避免一次删太多导致并发位瞬间空出 |
+| `submitting` | 素材已传、建单可能已扣点，`task_id` 却写不进去（`patch` 走 `load_one` 返回 `Err`），只进 `run.log`；钱花了，凭据没了 |
+| `running` | `task_id` 随记录一起删，上游跑完无法对账、无法补下载 |
+| `timeout` | 上游还在跑且 `job = Recheck` 在跟进，删了并发位立刻空出，设 2 实跑 3 |
 
-**`holds_slot` 是 P5 批量跳过判据，不是单删判据。**
+`can_delete = !row(status).holds_slot` 与 `slots_in_use()` 读的是同一个字段——不是新增一条规则，是同一条事实的第二个用法。单删开例外会让「能删的记录仍占着槽」同时成立，两个计数长期对不上。
 
 **没有「取消」接口** —— 上游不提供，所以「想立刻停」这件事本期做不到。
 
@@ -3731,7 +3744,7 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 | `401` | token 缺失或不对 |
 | `404` | 没有这个端点 |
 | `413` | 请求体超过 8 MB |
-| `500` | 内部错误 |
+| `500` | 内部错误；有一类可重试：目录缓存未就绪时 `detail = "catalog_missing"`、`retryable = true` |
 | `503` | 启动扫描未完成 |
 
 ---
@@ -3933,27 +3946,41 @@ PRD 里有、TECH 里没写实现的动作，全在这里。
 ### 13.5.2 API Key 失效怎么暂停、怎么继续
 
 ```rust
+enum RunState {
+    Running,
+    Paused(PauseReason),   // AuthFailed / StorageFailure / UserRequested
+}
+
 impl Scheduler {
     fn pause(&self, reason: PauseReason) {
-        *PAUSE.write().unwrap() = Some(reason.clone());
+        let mut core = self.core.lock().unwrap();
+        if !matches!(core.run_state, RunState::Running) {
+            return;                        // 重复暂停不重复发事件
+        }
+        core.run_state = RunState::Paused(reason.clone());
+        drop(core);
         EVENTS.emit(Event::Paused(reason));
     }
 
     fn resume(&self) {
-        *PAUSE.write().unwrap() = None;
+        let mut core = self.core.lock().unwrap();
+        if matches!(core.run_state, RunState::Running) {
+            return;
+        }
+        core.run_state = RunState::Running;
+        drop(core);
         EVENTS.emit(Event::Resumed);
     }
 }
-
-static PAUSE: RwLock<Option<PauseReason>> = RwLock::new(None);
 ```
 
-调度循环每轮开头：
+`RunState` 活在 `Scheduler` 内存里，不落盘；重启默认 `Running`，key 仍无效会再次暂停。
+
+调度循环每轮对每条待跑任务现查：
 
 ```rust
-if let Some(reason) = PAUSE.read().unwrap().as_ref() {
-    // 暂停期间：不取新任务，但在跑的继续轮询/下载
-    wait_for_event();
+// 暂停只拦 Submit；Recheck / Redownload 照常跑（已扣过钱，停掉等于白花）
+if work.job == Job::Submit && self.is_paused() {
     continue;
 }
 ```

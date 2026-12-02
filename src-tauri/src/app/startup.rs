@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::adapters::clock::{Clock, RealClock};
-use crate::adapters::fs::{cleanup_orphan_tmp, long_path};
+use crate::adapters::fs::{cleanup_orphan_tmp, cleanup_part_files, long_path};
 use crate::adapters::http::{CatalogTransport, Http, LinkfoxTransport};
 use crate::adapters::local_http::{HandlerSlot, LocalHttp};
 use crate::adapters::lock::FileLock;
 use crate::adapters::log::{Level, LogSink};
-use crate::adapters::root::choose_root;
+use crate::adapters::memory::OsMemory;
+use crate::adapters::root::{choose_root, resolve_output};
 use crate::app::catalog::CatalogStore;
 use crate::app::config::ConfigStore;
 use crate::app::events::Events;
@@ -43,8 +44,7 @@ pub struct Boot {
     pub(crate) catalog_codes: Vec<String>,
     /// 启动时被跳过的记录。诊断的唯一载体，不再由别的模块二次扫描推导。
     pub skipped: Vec<SkippedRecord>,
-    /// 后台执行者；线程自己持有 `Arc`，这个字段保证 `Boot` 生命周期内可被诊断/关闭。
-    #[allow(dead_code)]
+    /// 后台执行者；线程自己持有 `Arc`。`lib.rs` 在窗口 `setup` 后用它安装通知通道。
     pub(crate) runner: Arc<Runner>,
     _http: Option<LocalHttp>,
     _lock: FileLock,
@@ -249,6 +249,9 @@ fn finish(
     let config =
         ConfigStore::load(&root).map_err(|problem| BootFailure::new("config", problem, 7))?;
 
+    // 锁已持有、本进程还没开始下载：删掉上次崩溃或强退留下的半成品。
+    cleanup_outputs(&root, &config, &log);
+
     let models = config.get();
     let whitelist = effective_models(&models.models, env_models, now).map_err(|problems| {
         let detail = problems
@@ -287,6 +290,7 @@ fn finish(
         Arc::clone(&state),
         Arc::clone(&catalog),
         linkfox,
+        Arc::new(OsMemory),
         root.clone(),
     );
     let service = Service::new(
@@ -321,6 +325,32 @@ fn finish(
         _http: http,
         _lock,
     })
+}
+
+/// 当前输出目录与 `previousOutputDir` 各扫一遍；删除失败只记 WARN，不阻断启动。
+fn cleanup_outputs(root: &Path, config: &ConfigStore, log: &LogSink) {
+    let config = config.get();
+    let mut outputs = vec![resolve_output(root, &config.output_dir)];
+    if let Some(previous) = config.previous_output_dir.as_deref() {
+        let dir = resolve_output(root, previous);
+        if !outputs.contains(&dir) {
+            outputs.push(dir);
+        }
+    }
+
+    for dir in outputs {
+        for (path, error) in cleanup_part_files(&dir) {
+            log.line(
+                Level::Warn,
+                "",
+                "cleanup",
+                &[(
+                    "detail",
+                    &format!("删除残留 .part 失败 {}: {error}", path.display()),
+                )],
+            );
+        }
+    }
 }
 
 fn load_or_create_token(root: &Path) -> Result<String, String> {
@@ -565,6 +595,38 @@ mod tests {
         assert!(!dir.path().join("data/orphan.tmp").exists());
         assert!(dir.path().join("logs/a3f9c1e2.json").exists());
         assert_eq!(boot.state.snapshot.load().len(), 1);
+    }
+
+    #[test]
+    fn startup_cleans_orphan_part_files_in_both_output_dirs() {
+        let dir = TempDir::new("boot-clean-part");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(
+            dir.path().join("data/config.json"),
+            br#"{"outputDir":"output","previousOutputDir":"old"}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("output/2026-12-02")).unwrap();
+        fs::write(
+            dir.path().join("output/2026-12-02/a3f9c1e2.mp4.part"),
+            b"x",
+        )
+        .unwrap();
+        fs::write(dir.path().join("output/2026-12-02/a3f9c1e2.mp4"), b"x").unwrap();
+        fs::write(dir.path().join("output/b7d21f04.mp4.part"), b"x").unwrap();
+        fs::create_dir_all(dir.path().join("old/2026-12-01")).unwrap();
+        fs::write(dir.path().join("old/2026-12-01/c3c3c3c3.mp4.part"), b"x").unwrap();
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(!dir.path().join("output/2026-12-02/a3f9c1e2.mp4.part").exists());
+        assert!(!dir.path().join("output/b7d21f04.mp4.part").exists());
+        assert!(!dir.path().join("old/2026-12-01/c3c3c3c3.mp4.part").exists());
+        assert!(
+            dir.path().join("output/2026-12-02/a3f9c1e2.mp4").exists(),
+            "只删 .part，不碰正式产物"
+        );
+        assert!(boot.state.snapshot.load().is_empty());
     }
 
     #[test]

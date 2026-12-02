@@ -101,7 +101,7 @@ mod tests {
         let (dir, store) = store();
         let config = store.get();
 
-        assert_eq!(config.concurrency, 2);
+        assert_eq!(config.concurrency, 10);
         assert_eq!(config.submit_interval_ms, 0);
         assert_eq!(config.task_timeout_min, 20);
         assert_eq!(config.max_timeouts, 3);
@@ -139,7 +139,7 @@ mod tests {
         let config = ConfigStore::load(dir.path()).unwrap().get();
 
         assert_eq!(config.models, vec!["SEED_MINI"]);
-        assert_eq!(config.concurrency, 2);
+        assert_eq!(config.concurrency, 10);
         assert_eq!(config.defaults.resolution, "720P");
         assert_eq!(config.sound_on_finish, SoundOnFinish::Off);
     }
@@ -226,7 +226,7 @@ mod tests {
         let (dir, store) = store();
         write_config(&dir, r#"{"concurrency":7}"#);
 
-        assert_eq!(store.get().concurrency, 2);
+        assert_eq!(store.get().concurrency, 10);
         let reloaded = store.reload().unwrap();
         assert_eq!(reloaded.concurrency, 7);
         assert_eq!(store.get().concurrency, 7);
@@ -253,7 +253,7 @@ mod tests {
         })
         .join();
 
-        assert_eq!(shared.get().concurrency, 2);
+        assert_eq!(shared.get().concurrency, 10);
         let mut next = (*shared.get()).clone();
         next.concurrency = 3;
         shared.save(next).unwrap();

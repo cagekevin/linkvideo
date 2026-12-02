@@ -6,6 +6,7 @@ pub mod http;
 pub mod local_http;
 pub mod lock;
 pub mod log;
+pub mod memory;
 pub mod root;
 
 #[cfg(test)]

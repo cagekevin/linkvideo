@@ -141,6 +141,47 @@ pub fn cleanup_orphan_tmp(root: &Path) -> Vec<(PathBuf, io::Error)> {
     failures
 }
 
+/// 删除输出目录下残留的 `*.part`（当前目录 + 一层日期子目录）。
+///
+/// 启动时锁已持有、本进程还没开始下载，因此不按 mtime 留窗口（TECH §`.part` 清理的 1 小时
+/// 前提是「可能有并发下载」，单实例锁下不成立）；崩溃后立刻重启也能清掉。
+/// 只扫一层，避免用户把输出目录设到更大的树时递归删掉别人的 `.part`。
+pub fn cleanup_part_files(dir: &Path) -> Vec<(PathBuf, io::Error)> {
+    let mut failures = Vec::new();
+    remove_parts_in(dir, &mut failures);
+
+    let dir = long_path(dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return failures;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if is_dir {
+            remove_parts_in(&entry.path(), &mut failures);
+        }
+    }
+    failures
+}
+
+fn remove_parts_in(dir: &Path, failures: &mut Vec<(PathBuf, io::Error)>) {
+    let dir = long_path(dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = long_path(&entry.path());
+        if path.extension().and_then(|value| value.to_str()) != Some("part") {
+            continue;
+        }
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            failures.push((path, error));
+        }
+    }
+}
+
 fn sibling_tmp(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(
@@ -299,6 +340,38 @@ mod tests {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!has_tmp, "rename 前失败应删掉 tmp");
+    }
+
+    #[test]
+    fn cleanup_part_files_removes_only_parts_one_level_deep() {
+        let dir = TempDir::new("cleanup-part");
+        fs::create_dir_all(dir.path().join("2026-12-02")).unwrap();
+        fs::create_dir_all(dir.path().join("2026-12-02/nested")).unwrap();
+        fs::write(dir.path().join("2026-12-02/a3f9c1e2.mp4.part"), b"x").unwrap();
+        fs::write(dir.path().join("2026-12-02/a3f9c1e2.mp4"), b"x").unwrap();
+        fs::write(dir.path().join("b7d21f04.mp4.part"), b"x").unwrap();
+        // 第二层不动：输出目录只会有一层日期子目录。
+        fs::write(dir.path().join("2026-12-02/nested/deep.mp4.part"), b"x").unwrap();
+
+        let failures = cleanup_part_files(dir.path());
+
+        assert!(failures.is_empty());
+        assert!(!dir.path().join("2026-12-02/a3f9c1e2.mp4.part").exists());
+        assert!(!dir.path().join("b7d21f04.mp4.part").exists());
+        assert!(
+            dir.path().join("2026-12-02/a3f9c1e2.mp4").exists(),
+            "只删 .part，不碰正式产物"
+        );
+        assert!(
+            dir.path().join("2026-12-02/nested/deep.mp4.part").exists(),
+            "只扫一层日期子目录"
+        );
+    }
+
+    #[test]
+    fn cleanup_part_files_ignores_missing_dir() {
+        let dir = TempDir::new("cleanup-part-missing");
+        assert!(cleanup_part_files(&dir.path().join("nope")).is_empty());
     }
 
     #[cfg(windows)]
