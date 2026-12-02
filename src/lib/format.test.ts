@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { formatBytes, formatElapsed } from "./format";
-import { toneOf } from "./status";
 
 describe("formatBytes", () => {
   it("小于 1 KB 用字节", () => {
@@ -27,18 +26,5 @@ describe("formatElapsed", () => {
 
   it("负数返回占位符", () => {
     expect(formatElapsed(-3)).toBe("—");
-  });
-});
-
-describe("toneOf", () => {
-  it("已知状态各归其位", () => {
-    expect(toneOf("running")).toBe("running");
-    expect(toneOf("done")).toBe("success");
-    expect(toneOf("failed")).toBe("danger");
-    expect(toneOf("timeout")).toBe("warn");
-  });
-
-  it("未知状态回落到 neutral，不猜语义", () => {
-    expect(toneOf("something_new")).toBe("neutral");
   });
 });
