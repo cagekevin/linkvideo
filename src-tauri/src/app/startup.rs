@@ -19,7 +19,7 @@ use crate::adapters::memory::OsMemory;
 use crate::adapters::root::{choose_root, resolve_output};
 use crate::app::catalog::CatalogStore;
 use crate::app::config::ConfigStore;
-use crate::app::events::{Event, Events};
+use crate::app::events::{Event, EventSink, Events, NoopSink};
 use crate::app::records::{self, AppState, BootLoad, SkippedRecord};
 use crate::app::runner::Runner;
 use crate::app::service::Service;
@@ -95,7 +95,13 @@ impl BootFailure {
     }
 }
 
+/// 生产入口：事件走 `NoopSink`（测试与早期启动用）；GUI 走 `boot_with_events`。
 pub fn boot() -> Result<Boot, BootFailure> {
+    boot_with_events(Arc::new(NoopSink))
+}
+
+/// 与 `boot` 相同，只是把事件 sink 从 `lib.rs` 注入进来（plan §0.14）。
+pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
     let candidates = root_candidates();
     let root = resolve_root(&candidates)?;
     let env_models = std::env::var("LINK_VIDEO_MODELS").ok();
@@ -124,7 +130,7 @@ pub fn boot() -> Result<Boot, BootFailure> {
         Err(_) => None,
     };
 
-    finish(prepared, slot, env_models.as_deref(), http, true)
+    finish(prepared, slot, env_models.as_deref(), http, true, sink)
 }
 
 /// 生产与测试共用 root 探测；失败列出全部候选路径，退出码 2。
@@ -153,10 +159,20 @@ pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
     boot_at_with_env(root, None)
 }
 
+/// 测试入口：与 `boot_at` 相同，只多一个可观测的 sink。
+pub fn boot_at_with_events(
+    root: &Path,
+    sink: Arc<dyn EventSink>,
+) -> Result<Boot, BootFailure> {
+    let prepared = prepare(root)?;
+    let slot: HandlerSlot = Arc::new(OnceLock::new());
+    finish(prepared, slot, None, None, false, sink)
+}
+
 fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootFailure> {
     let prepared = prepare(root)?;
     let slot: HandlerSlot = Arc::new(OnceLock::new());
-    finish(prepared, slot, env_models, None, false)
+    finish(prepared, slot, env_models, None, false, Arc::new(NoopSink))
 }
 
 /// 前半段：只做不会失败的启动骨架；token 失败不阻断 GUI。
@@ -245,6 +261,7 @@ fn finish(
     env_models: Option<&str>,
     http: Option<LocalHttp>,
     start_runner: bool,
+    sink: Arc<dyn EventSink>,
 ) -> Result<Boot, BootFailure> {
     let Prepared {
         root,
@@ -283,7 +300,7 @@ fn finish(
     let catalog_codes = whitelist.codes.clone();
 
     // 先建发射器与网络状态，再让任何请求开跑：listener 只在启动时装一次（plan §0.7）。
-    let events = Events::noop();
+    let events = Events::new(sink);
     let http_client = Arc::new(Http::new(&root));
     let net = http_client.net_status();
     net.set_listener(Arc::new(OnlineEvents(events.clone())));
@@ -462,10 +479,37 @@ fn platform_data_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::adapters::test_support::TempDir;
     use crate::app::records::{DraftInput, SkipReason};
+
+    struct RecordingSink(Arc<Mutex<Vec<Event>>>);
+
+    impl EventSink for RecordingSink {
+        fn send(&self, event: Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    #[test]
+    fn boot_at_with_events_wires_sink_into_state() {
+        let dir = TempDir::new("startup-sink");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let boot =
+            boot_at_with_events(dir.path(), Arc::new(RecordingSink(Arc::clone(&seen)))).unwrap();
+
+        boot.state.create_draft(input()).unwrap();
+
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, Event::Changed { .. })),
+            "sink 必须从 boot 起就接在 AppState 上"
+        );
+    }
     use crate::domain::record::TaskRecord;
     use crate::domain::status::TaskStatus;
 
