@@ -1,5 +1,6 @@
 //! 应用服务层。P0 落配置持有者、记录写入与内存快照。
 
+pub mod admit;
 pub mod config;
 pub mod events;
 pub mod records;

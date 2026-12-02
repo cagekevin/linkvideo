@@ -1,0 +1,171 @@
+//! 入队参数：`Wish` 是原始输入，`Plan` 是校验后的确定值；两者都不带价格。
+//! 本模块是纯逻辑，不碰 fs / env / HTTP / Tauri。
+
+use crate::domain::catalog::{Catalog, Model};
+use crate::domain::pricing::{
+    FIELD_DURATION, FIELD_PROMPT, FIELD_RATIO, FIELD_RESOLUTION, FIELD_VOICE,
+};
+use crate::domain::problem::Problem;
+use crate::domain::spec::{MediaKind, Spec};
+
+/// 比例：未选 vs 明确值。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ratio {
+    NotChosen,
+    Value(String),
+}
+
+/// 用户填进编辑区的原始输入；任何字段都可能缺。
+#[derive(Debug, Clone)]
+pub struct Wish {
+    pub images: Vec<Spec>,
+    pub model: Option<String>,
+    pub resolution: Option<String>,
+    pub ratio: Ratio,
+    pub duration: Option<u32>,
+    pub prompt: Option<String>,
+    pub voice: Option<bool>,
+}
+
+/// 校验通过后的确定参数；价格不在其中。
+#[derive(Debug, Clone)]
+pub struct Plan {
+    pub model: Model,
+    pub resolution: String,
+    pub ratio: String,
+    pub duration: u32,
+    pub prompt: String,
+    pub images: Vec<Spec>,
+    pub voice: bool,
+}
+
+/// 顺序固定：prompt -> resolution -> ratio -> duration -> voice；全部收集完再返回。
+pub fn collect(model: &Model, wish: &Wish, _catalog: &Catalog, now: u64) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    filter_prompt(wish, now, &mut problems);
+    filter_resolution(model, wish, now, &mut problems);
+    filter_ratio(model, wish, now, &mut problems);
+    filter_duration(model, wish, now, &mut problems);
+    filter_voice(model, wish, now, &mut problems);
+    problems
+}
+
+fn filter_prompt(wish: &Wish, now: u64, problems: &mut Vec<Problem>) {
+    let ok = wish
+        .prompt
+        .as_deref()
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false);
+    if !ok {
+        problems.push(Problem::missing_at(now, FIELD_PROMPT, "提示词必填"));
+    }
+}
+
+fn filter_resolution(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Problem>) {
+    match &wish.resolution {
+        None => problems.push(Problem::missing_at(now, FIELD_RESOLUTION, "没选分辨率")),
+        Some(value) => {
+            if !model.resolutions.iter().any(|item| item == value) {
+                problems.push(Problem::invalid_field_at(
+                    now,
+                    FIELD_RESOLUTION,
+                    format!("{} 不支持分辨率 {value}", model.name),
+                    model.resolutions.clone(),
+                ));
+            }
+        }
+    }
+}
+
+fn filter_ratio(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Problem>) {
+    if let Ratio::Value(value) = &wish.ratio {
+        if !model.ratios.iter().any(|item| item == value) {
+            problems.push(Problem::invalid_field_at(
+                now,
+                FIELD_RATIO,
+                format!("{} 不支持比例 {value}", model.name),
+                model.ratios.clone(),
+            ));
+        }
+    }
+}
+
+fn filter_duration(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Problem>) {
+    match wish.duration {
+        None => problems.push(Problem::missing_at(now, FIELD_DURATION, "没选时长")),
+        Some(value) => {
+            if !model.durations.contains(&value) {
+                let allowed = model
+                    .durations
+                    .iter()
+                    .map(|seconds| format!("{seconds}s"))
+                    .collect();
+                problems.push(Problem::invalid_field_at(
+                    now,
+                    FIELD_DURATION,
+                    format!("{} 不支持时长 {value}s", model.name),
+                    allowed,
+                ));
+            }
+        }
+    }
+}
+
+fn filter_voice(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Problem>) {
+    if wish.voice == Some(true) && !model.has_voice {
+        problems.push(Problem::invalid_field_at(
+            now,
+            FIELD_VOICE,
+            format!("{} 不支持语音", model.name),
+            Vec::new(),
+        ));
+    }
+}
+
+/// 校验并组装确定参数；素材准入由调用方先跑 `admit`，这里只管业务字段。
+pub fn plan(model: &Model, wish: &Wish, catalog: &Catalog, now: u64) -> Result<Plan, Vec<Problem>> {
+    let problems = collect(model, wish, catalog, now);
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let resolution = wish
+        .resolution
+        .clone()
+        .expect("collect 已保证分辨率非空");
+    let ratio = match &wish.ratio {
+        Ratio::NotChosen => {
+            if model.ratios.iter().any(|item| item == "9:16") {
+                "9:16".to_string()
+            } else {
+                model.ratios.first().cloned().unwrap_or_default()
+            }
+        }
+        Ratio::Value(value) => value.clone(),
+    };
+    let duration = wish.duration.expect("collect 已保证时长非空");
+    let prompt = wish.prompt.clone().unwrap_or_default();
+    let voice = wish.voice == Some(true) && model.has_voice;
+
+    Ok(Plan {
+        model: model.clone(),
+        resolution,
+        ratio,
+        duration,
+        prompt,
+        images: wish.images.clone(),
+        voice,
+    })
+}
+
+/// 扩展名 + 魔数一起判；两边都对才算图片。
+pub fn image_kind(extension: &str, head: &[u8]) -> Option<MediaKind> {
+    let extension = extension.to_ascii_lowercase();
+    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        return None;
+    }
+    let jpeg = head.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let png = head.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+    let webp = head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP";
+    (jpeg || png || webp).then_some(MediaKind::Image)
+}

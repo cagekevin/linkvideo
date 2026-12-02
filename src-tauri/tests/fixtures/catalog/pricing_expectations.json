@@ -1,0 +1,15 @@
+{
+  "flat": [
+    { "resolution": "720P", "duration": 5, "voice": false, "price": 100 },
+    { "resolution": "1080P", "duration": 10, "voice": true, "price": 200 }
+  ],
+  "byVoice": [
+    { "resolution": "720P", "duration": 5, "voice": true, "price": 200 },
+    { "resolution": "720P", "duration": 5, "voice": false, "price": 150 },
+    { "resolution": "720P", "duration": 10, "voice": false, "price": 300 }
+  ],
+  "byDuration": [
+    { "resolution": "720P", "duration": 5, "voice": false, "price": 70 },
+    { "resolution": "1080P", "duration": 10, "voice": true, "price": 340 }
+  ]
+}

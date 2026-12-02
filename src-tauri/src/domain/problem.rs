@@ -38,6 +38,26 @@ impl Problem {
         Self::new_at(ProblemKind::NotFound, now, message)
     }
 
+    /// 缺字段；`field` 只负责高亮。
+    pub fn missing_at(now: u64, field: &str, message: impl Into<String>) -> Self {
+        let mut problem = Self::new_at(ProblemKind::Missing, now, message);
+        problem.field = Some(field.to_string());
+        problem
+    }
+
+    /// 字段值不合法；`allowed` 是该字段的可选值。
+    pub fn invalid_field_at(
+        now: u64,
+        field: &str,
+        message: impl Into<String>,
+        allowed: Vec<String>,
+    ) -> Self {
+        let mut problem = Self::new_at(ProblemKind::Invalid, now, message);
+        problem.field = Some(field.to_string());
+        problem.allowed = allowed;
+        problem
+    }
+
     fn new_at(kind: ProblemKind, now: u64, message: impl Into<String>) -> Self {
         Self {
             kind,

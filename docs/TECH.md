@@ -462,7 +462,7 @@ pub struct TaskRecord {
     pub prompt: String,
     pub model: String,                   // code，不是 api_code
     pub resolution: String,
-    pub ratio: Option<String>,           // None = 模型不接受比例
+    pub ratio: Option<String>,           // 新记录恒 Some；None 仅兼容旧记录
     pub duration: u32,
     pub voice: bool,
     pub images: Vec<Spec>,
@@ -661,7 +661,7 @@ pub struct ConfigStore {
 pub struct Defaults {
     pub model: String,              // 模型 code，如 "GEMINI_OMNI_FLASH_1_1"
     pub resolution: String,         // 如 "720P"
-    pub ratio: Option<String>,      // None = 该模型不接受比例
+    pub ratio: String,              // 始终有值，默认 9:16
     pub duration: u32,              // 秒
 }
 
@@ -717,8 +717,8 @@ pub struct Wish {
     pub voice: Option<bool>,        // None = 用户没动过
 }
 
-/// 三态：没选 / 模型不支持 / 具体值
-pub enum Ratio { NotChosen, Unsupported, Value(String) }
+/// 两态：没选 / 具体值；所有模型都支持比例，没选按 9:16
+pub enum Ratio { NotChosen, Value(String) }
 
 pub struct Plan {
     pub model: Model,
@@ -726,13 +726,13 @@ pub struct Plan {
     pub duration: u32,
     pub prompt: String,
     pub images: Vec<Spec>,
-    pub ratio: Option<String>,      // None = 模型不接受比例
+    pub ratio: String,              // 始终有值，默认 9:16
     pub voice: bool,
     pub unit_cost: Option<u32>,     // plan() 给 None，preflight 填 Some
 }
 ```
 
-**`Wish.ratio` 三态，`Plan.ratio` 两态。** `plan()` 把 `NotChosen` 变成 `Problem`，`Unsupported` 变成 `None`。
+**`Wish.ratio` 两态，`Plan.ratio` 始终是具体字符串。** 所有模型都支持比例：`NotChosen` 取 `9:16`，不在列表就取第一个支持值；`Value` 不在列表才是 `Problem::invalid`。
 
 **`Wish.voice: Option<bool>`，`Plan.voice: bool`。** 不变量：`model.has_voice == false` 时 `plan.voice` 必须 `false`。
 
@@ -751,7 +751,7 @@ pub struct Problem {
     pub retryable: bool,
     pub field: Option<String>,      // 哪个字段
     pub allowed: Vec<String>,       // 可选值
-    pub alternatives: Vec<String>,  // 替代方案
+    pub alternatives: Vec<String>,  // 兼容字段：当前无生产者，恒为空；界面不读不展示
     pub subject: Option<Subject>,   // 这条错误是「谁」的
     pub at: u64,                    // 毫秒
 }
@@ -773,13 +773,14 @@ pub enum Subject {
 }
 ```
 
-**`allowed` 和 `alternatives` 不是装饰** —— 界面要渲染成：
+**`allowed` 不是装饰** —— 界面要渲染成：
 
 ```
 Seedance 2.0 mini 不支持分辨率 4K
   可选：480P / 720P / 1080P
-  或者换：Seedance 2.5、Seedance 2.0
 ```
+
+`alternatives` 只作为 P0 持久形状的兼容字段保留：P1/P2 不产生，界面不读、不渲染，脚本也不得依赖。对应债务 `TD-01-1`。
 
 **`subject` 解决「index 相对谁」** —— 之前一个 `usize` 在三个边界有三种含义。
 
@@ -804,7 +805,7 @@ pub struct Model {
     pub api_code: String,          // doubao-seedance-2-0-mini
     pub name: String,              // Seedance 2.0 mini
     pub resolutions: Vec<String>,
-    pub ratios: Vec<String>,       // 空 = 不接受比例参数
+    pub ratios: Vec<String>,       // 必填、非空
     pub durations: Vec<u32>,
     pub max_images: u32,           // 0 = 不支持参考图
     pub has_voice: bool,
@@ -1599,7 +1600,10 @@ pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<String
             prompt: wish.prompt.unwrap_or_default(),
             model: model.code.clone(),
             resolution: wish.resolution.unwrap_or_default(),
-            ratio: match wish.ratio { Ratio::Value(v) => Some(v), _ => None },
+            ratio: Some(match wish.ratio {
+                Ratio::Value(v) => v,
+                Ratio::NotChosen => "9:16".to_string(),
+            }),
             duration: wish.duration.unwrap_or(0),
             voice: wish.voice.unwrap_or(false),
             images,   // 用 admit 归一化后的，带 size_at_admit
@@ -2638,7 +2642,9 @@ pub enum Action {
 
 **5000 个文件在机械盘 + 杀软下可能 10–30 秒** —— 所以界面先出，扫描后台跑，`/state` 在 `READY` 前返回 503。
 
-**硬边界：上游没有任务列表接口。** `logs/<id>.json` 是唯一的任务清单；记录被删或文件损坏，无法向上游反查，程序也不重建。恢复只按已有记录走（`recover()`），不猜、不生成记录。建议用户备份 `logs/` 与 `output/`。日志不预埋 `schema_version`，丢了就是丢了。
+**目录刷新（P1）**：启动先用 `data/cache/catalog.json` 出目录，窗口起来后后台 `refresh(force = true)` 一次；P1 不加事件。P4 契约必须写死为：挂载时读 `snapshot()`、窗口重新聚焦时重读、手动刷新按钮调 `refresh(force = true)` 后重读。窗口一直不聚焦时，后台刷新完成不会自动改界面，这是无事件方案的已知代价，手动刷新必须保留。
+
+**硬边界：上游没有任务列表接口。** `logs/<id>.json` 是唯一的任务清单；记录被删或文件损坏，无法向上游反查，程序也不重建。恢复只按已有记录走（`recover()`），不猜、不生成记录。建议用户备份 `logs/` 与 `output/`。记录带 `schemaVersion`，持久形状按严格解析读取；版本或字段对不上就按坏记录跳过，不向上游或缓存反推。丢了就是丢了。
 
 ### 5.7 删除
 
@@ -2766,14 +2772,14 @@ User-Agent: <浏览器 UA>（原型用 Mozilla/5.0）
 | `resolution` | 恒带 | `plan.resolution` |
 | `imageUrl` | **恰好 1 张图** | 上传返回的 `data.viewUrl`（不是 base64） |
 | `imageList` | **2 张及以上** | 同上，数组 |
-| `aspectRatio` | **仅当 `plan.ratio` 非 None** | `plan.ratio` |
+| `aspectRatio` | **恒带** | `plan.ratio` |
 | `voice` | 仅 `true` 时 | `plan.voice` |
 
 **请求体固定不带 `outputNum`、`video`、`audio`。**
 
 **`imageUrl` 和 `imageList` 互斥**，不是两个都带。
 
-**模型不接受比例时绝对不带 `aspectRatio`** —— 带了会被拒，或者按默认比例生成（后者更糟，用户不知道）。
+**所有模型都支持比例，`aspectRatio` 恒带 `plan.ratio`** —— 默认 `9:16`；换模型不支持时取第一个支持值并提示用户。
 
 **`videoType` 必须是 `api_code`** —— 13 个模型的 `code` 和 `api_code` 全部不同，传错的那个接口不报错，会按另一个模型生成。
 

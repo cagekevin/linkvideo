@@ -100,6 +100,22 @@ pub struct TaskSnapshot {
     pub taken_at: u64,
 }
 
+impl TaskSnapshot {
+    /// 入队那一刻把设置固化进这条记录；之后改设置不影响它。
+    pub fn from(config: &crate::domain::config::Config, now: u64) -> Self {
+        Self {
+            task_timeout_min: config.task_timeout_min,
+            max_timeouts: config.max_timeouts,
+            poll_interval_sec: config.poll_interval_sec,
+            max_attempts: config.max_attempts,
+            max_busy_retries: config.max_busy_retries,
+            download_retries: config.download_retries,
+            concurrency: config.concurrency,
+            taken_at: now,
+        }
+    }
+}
+
 /// 一条记录在当前状态里已经持续多久（毫秒）。
 ///
 /// 单调钟只在同一次进程启动内有意义：有 `state_since_mono` 就用它做差，重启后为 `None`
@@ -117,12 +133,8 @@ pub fn elapsed_since_state(record: &TaskRecord, now_wall: u64, now_mono: u64) ->
 pub fn check_invariants(record: &TaskRecord, now: u64) -> Result<(), Problem> {
     let err = |message: &str| Err(Problem::internal_at(now, message));
 
-    if record.status == TaskStatus::Draft {
-        if record.snapshot.is_some() {
-            return err("draft 不该有 snapshot");
-        }
-    } else if record.snapshot.is_none() {
-        return err("非 draft 必须有 snapshot");
+    if record.snapshot.is_none() {
+        return err("记录必须有 snapshot");
     }
 
     match record.status {
@@ -231,7 +243,7 @@ mod tests {
             busy_retries: 0,
             gone_count: 0,
             ready_at: 0,
-            snapshot: None,
+            snapshot: Some(snapshot()),
             created_at: 1,
             submitted_at: None,
             state_since_wall: 1,
@@ -263,6 +275,31 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_from_copies_config_fields() {
+        let config = crate::domain::config::Config {
+            task_timeout_min: 7,
+            max_timeouts: 2,
+            poll_interval_sec: 30,
+            max_attempts: 5,
+            max_busy_retries: 9,
+            download_retries: 4,
+            concurrency: 3,
+            ..Default::default()
+        };
+
+        let snapshot = TaskSnapshot::from(&config, 123);
+
+        assert_eq!(snapshot.task_timeout_min, 7);
+        assert_eq!(snapshot.max_timeouts, 2);
+        assert_eq!(snapshot.poll_interval_sec, 30);
+        assert_eq!(snapshot.max_attempts, 5);
+        assert_eq!(snapshot.max_busy_retries, 9);
+        assert_eq!(snapshot.download_retries, 4);
+        assert_eq!(snapshot.concurrency, 3);
+        assert_eq!(snapshot.taken_at, 123);
+    }
+
+    #[test]
     fn invariants_per_status() {
         let now = 42;
 
@@ -274,9 +311,9 @@ mod tests {
         assert_eq!(problem.at, now);
         assert!(problem.message.contains("seq"));
 
-        let mut draft_with_snapshot = draft();
-        draft_with_snapshot.snapshot = Some(snapshot());
-        assert!(check_invariants(&draft_with_snapshot, now).is_err());
+        let mut draft_without_snapshot = draft();
+        draft_without_snapshot.snapshot = None;
+        assert!(check_invariants(&draft_without_snapshot, now).is_err());
 
         let mut pending = non_draft(TaskStatus::Pending);
         pending.task_id = None;
@@ -432,13 +469,13 @@ mod tests {
         assert_eq!(value["status"], "draft");
         assert_eq!(value["stateSinceWall"], 1);
         assert_eq!(value["filesMissing"], false);
-        assert_eq!(value["snapshot"], Value::Null);
+        assert!(value["snapshot"].is_object());
         assert!(value.get("stateSinceMono").is_none());
     }
 
     #[test]
-    fn record_snapshot_is_null_for_draft() {
+    fn record_snapshot_is_present_for_draft() {
         let value = serde_json::to_value(draft()).unwrap();
-        assert_eq!(value["snapshot"], Value::Null);
+        assert!(value["snapshot"].is_object());
     }
 }

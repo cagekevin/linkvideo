@@ -217,6 +217,10 @@ mod tests {
             duration: 5,
             voice: false,
             images: vec![],
+            snapshot: crate::domain::record::TaskSnapshot::from(
+                &crate::domain::config::Config::default(),
+                1,
+            ),
         }
     }
 
@@ -248,7 +252,10 @@ mod tests {
             busy_retries: 0,
             gone_count: 0,
             ready_at: 0,
-            snapshot: None,
+            snapshot: Some(crate::domain::record::TaskSnapshot::from(
+                &crate::domain::config::Config::default(),
+                10,
+            )),
             created_at: 10,
             submitted_at: None,
             state_since_wall: 10,

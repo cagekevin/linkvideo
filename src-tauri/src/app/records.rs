@@ -29,6 +29,7 @@ pub struct DraftInput {
     pub duration: u32,
     pub voice: bool,
     pub images: Vec<Spec>,
+    pub snapshot: crate::domain::record::TaskSnapshot,
 }
 
 /// 内部变更形状；不导出，调用方只能用 `create_draft` / `create_drafts` / `patch`。
@@ -403,7 +404,7 @@ impl AppState {
             busy_retries: 0,
             gone_count: 0,
             ready_at: 0,
-            snapshot: None,
+            snapshot: Some(input.snapshot),
             created_at: now,
             submitted_at: None,
             state_since_wall: now,
@@ -967,7 +968,7 @@ mod tests {
             busy_retries: 0,
             gone_count: 0,
             ready_at: 0,
-            snapshot: None,
+            snapshot: Some(snapshot()),
             created_at: 10,
             submitted_at: None,
             state_since_wall: 10,
@@ -999,6 +1000,7 @@ mod tests {
             duration: 5,
             voice: false,
             images: vec![],
+            snapshot: snapshot(),
         }
     }
 
@@ -1072,7 +1074,7 @@ mod tests {
                 .any(|event| matches!(event, Event::Changed { .. })),
             "创建成功后应发一次 Changed"
         );
-        assert!(loaded.snapshot.is_none());
+        assert!(loaded.snapshot.is_some());
         assert!(loaded.state_since_mono.is_none());
         assert!(record_path(&h.state.root, &record.id).exists());
     }
@@ -1714,18 +1716,17 @@ mod tests {
     }
 
     #[test]
-    fn non_draft_requires_snapshot() {
+    fn record_without_snapshot_is_rejected() {
         let h = harness();
-        let record = h.state.create_draft(input()).unwrap();
-        let result = h.state.patch(
-            &record.id,
-            RecordPatch {
-                status: Some(TaskStatus::Pending),
-                clear: vec![Clear::Seq],
-                ..Default::default()
-            },
-        );
-        assert!(result.is_err());
+        let mut invalid = draft("a3f9c1e2");
+        invalid.snapshot = None;
+        fs::write(
+            record_path(&h.state.root, "a3f9c1e2"),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+
+        assert!(h.state.load_one("a3f9c1e2").is_err());
     }
 
     #[test]
@@ -2008,10 +2009,10 @@ mod tests {
     }
 
     #[test]
-    fn draft_snapshot_is_none() {
+    fn draft_snapshot_is_some() {
         let h = harness();
         let record = h.state.create_draft(input()).unwrap();
-        assert!(record.snapshot.is_none());
+        assert!(record.snapshot.is_some());
     }
 
     #[test]

@@ -238,9 +238,97 @@ impl<'de> Deserialize<'de> for SoundOnFinish {
     }
 }
 
+/// 换模型时收敛默认参数；比例优先 9:16、分辨率优先 720P、时长优先 5，不支持时取第一个（时长取最短）。
+/// 每次替换生成一条提示；纯函数，不写 `config.json`。
+pub fn converge_defaults(
+    current: &Defaults,
+    model: &crate::domain::catalog::Model,
+) -> (Defaults, Vec<String>) {
+    let mut next = current.clone();
+    let mut hints = Vec::new();
+
+    next.model = model.code.clone();
+
+    if !model.resolutions.iter().any(|item| item == &next.resolution) {
+        let fallback = if model.resolutions.iter().any(|item| item == "720P") {
+            "720P"
+        } else {
+            model.resolutions.first().map(String::as_str).unwrap_or_default()
+        };
+        hints.push(format!(
+            "你选的模型不支持 {}，已换成 {fallback}",
+            next.resolution
+        ));
+        next.resolution = fallback.to_string();
+    }
+
+    if let Some(ratio) = next.ratio.clone() {
+        if !model.ratios.iter().any(|item| item == &ratio) {
+            let fallback = if model.ratios.iter().any(|item| item == "9:16") {
+                "9:16"
+            } else {
+                model.ratios.first().map(String::as_str).unwrap_or_default()
+            };
+            hints.push(format!("你选的模型不支持 {ratio}，已换成 {fallback}"));
+            next.ratio = Some(fallback.to_string());
+        }
+    }
+
+    if !model.durations.contains(&next.duration) {
+        let fallback = if model.durations.contains(&5) {
+            5
+        } else {
+            *model.durations.iter().min().unwrap_or(&0)
+        };
+        hints.push(format!(
+            "你选的模型不支持 {}s，已换成 {fallback}s",
+            next.duration
+        ));
+        next.duration = fallback;
+    }
+
+    (next, hints)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converge_defaults_reports_each_replacement() {
+        use crate::domain::catalog::Model;
+        use crate::domain::pricing::Pricing;
+
+        let model = Model {
+            code: "SEED_V25".into(),
+            api_code: "api".into(),
+            name: "Seedance 2.5".into(),
+            resolutions: vec!["480P".into(), "720P".into(), "1080P".into()],
+            ratios: vec!["9:16".into(), "16:9".into()],
+            durations: vec![5, 10, 15],
+            max_images: 30,
+            has_voice: true,
+            pricing: Pricing::from_json(&serde_json::json!({ "720P": { "5": 595 } })).unwrap(),
+        };
+
+        let current = Defaults {
+            model: "OLD".into(),
+            resolution: "4K".into(),
+            ratio: Some("4:3".into()),
+            duration: 30,
+        };
+
+        let (next, hints) = converge_defaults(&current, &model);
+
+        assert_eq!(next.model, "SEED_V25");
+        assert_eq!(next.resolution, "720P");
+        assert_eq!(next.ratio.as_deref(), Some("9:16"));
+        assert_eq!(next.duration, 5);
+        assert_eq!(hints.len(), 3);
+        assert!(hints.iter().any(|hint| hint.contains("4K")));
+        assert!(hints.iter().any(|hint| hint.contains("4:3")));
+        assert!(hints.iter().any(|hint| hint.contains("30s")));
+    }
 
     #[test]
     fn config_sound_three_state() {
