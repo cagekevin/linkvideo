@@ -14,7 +14,7 @@ use crate::adapters::fs::long_path;
 use crate::domain::catalog::{Catalog, ModelEntry};
 use crate::domain::problem::Problem;
 use crate::domain::record::TaskRecord;
-use crate::domain::status::row;
+use crate::domain::status::{TaskStatus, row};
 
 pub const VIEW_VERSION: u32 = 1;
 
@@ -105,9 +105,15 @@ pub fn state(
         .iter()
         .filter(|record| record.status.wire() == "pending")
         .count();
+    // 「已结束」= 不在跑也不在排队：含失败、未解决、下载失败。
+    // 默认（不含待发）下 total = running + queued + finished，顶栏四个数必然加得齐。
     let finished = all
         .iter()
-        .filter(|record| row(record.status).terminal)
+        .filter(|record| {
+            record.status != TaskStatus::Draft
+                && record.status != TaskStatus::Pending
+                && !row(record.status).holds_slot
+        })
         .count();
     let spent_total: u64 = all
         .iter()
@@ -337,6 +343,41 @@ mod tests {
     }
 
     #[test]
+    fn counts_add_up_with_unresolved_and_download_failed() {
+        let dir = TempDir::new("view-counts-sum");
+        let pending = {
+            let mut record = record(TaskStatus::Pending, vec![]);
+            record.task_id = None;
+            record
+        };
+        let records = vec![
+            Arc::new(record(TaskStatus::Running, vec![])),
+            Arc::new(pending),
+            Arc::new(record(TaskStatus::Done, vec![])),
+            Arc::new(record(TaskStatus::Unresolved, vec![])),
+            Arc::new(record(TaskStatus::DownloadFailed, vec![])),
+            Arc::new(record(TaskStatus::Failed, vec![])),
+        ];
+
+        let value = state(&records, &catalog(), dir.path(), false, true).unwrap();
+        let count = |key: &str| value["counts"][key].as_u64().unwrap();
+
+        assert_eq!(count("total"), 6);
+        assert_eq!(count("running"), 1);
+        assert_eq!(count("queued"), 1);
+        assert_eq!(
+            count("finished"),
+            4,
+            "done / unresolved / download_failed / failed 都算已结束"
+        );
+        assert_eq!(
+            count("total"),
+            count("running") + count("queued") + count("finished"),
+            "顶栏四个数必须加得齐"
+        );
+    }
+
+    #[test]
     fn state_counts_and_tasks_share_filtered_snapshot() {
         let dir = TempDir::new("view-state");
         let done = Arc::new(record(TaskStatus::Done, vec![]));
@@ -357,10 +398,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(without["counts"]["total"], 1);
+        assert_eq!(without["counts"]["finished"], 1);
         assert_eq!(without["tasks"].as_array().unwrap().len(), 1);
 
         let with = state(&[done, draft], &catalog(), dir.path(), true, true).unwrap();
         assert_eq!(with["counts"]["total"], 2);
+        assert_eq!(with["counts"]["finished"], 1, "draft 不算已结束");
         assert_eq!(with["tasks"].as_array().unwrap().len(), 2);
         assert_eq!(with["counts"]["ready"], true);
     }

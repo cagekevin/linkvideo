@@ -749,8 +749,10 @@ impl Runner {
                 // 保留 `seq`：PRD §7 要求发布顺序 = 提交顺序，重启后 `recover` 靠它重建（plan §0.5.1）。
                 ..Default::default()
             };
-            match self.state.patch(&id, patch) {
-                Ok(Some(_)) => {
+            // 走 `self.patch`：落盘失败时它已经记日志并 `pause(StorageFailure)`；
+            // 这里只补一条 `StorageFailed` 事件，让界面知道「已受理」之后真的停了（plan §5.9）。
+            match self.patch(&id, patch) {
+                Some(_) => {
                     // 不投内存队列：`run_due` 每轮从快照按 `ready_at` 算 due。
                     self.state.events.emit(Event::PublishProgress {
                         batch_id: batch_id.clone(),
@@ -758,9 +760,22 @@ impl Runner {
                         total,
                     });
                 }
-                Ok(None) => {}
-                Err(problem) => {
-                    self.log_problem(&id, &problem);
+                None => {
+                    // `None` 有两种来源：CAS 落空（已被别人迁走）与写盘失败（`patch` 已暂停）。
+                    // 只有后者要上报失败；用「当前状态是否仍是 draft」区分。
+                    let still_draft = self
+                        .load(&id)
+                        .is_some_and(|record| record.status == TaskStatus::Draft);
+                    if !still_draft {
+                        continue;
+                    }
+                    self.state.events.emit(Event::StorageFailed {
+                        problem: Problem::storage_at(
+                            self.state.clock.wall_ms(),
+                            "发布时写入任务失败，这条及之后仍是待发",
+                            None,
+                        ),
+                    });
                     break;
                 }
             }
@@ -1136,7 +1151,9 @@ impl Runner {
                     };
                     let patch = RecordPatch {
                         status: Some(TaskStatus::Failed),
-                        expected_status: Some(TaskStatus::Running),
+                        // `recheck` 也服务 `Timeout`：写死 `Running` 会让 CAS 落空，记录永远停在 `Timeout`
+                        // 并被每轮重新选中（status.rs 白名单里 `Timeout → Failed` 本就有）。
+                        expected_status: Some(record.status),
                         error: Some(problem),
                         ..Default::default()
                     };
@@ -1164,7 +1181,7 @@ impl Runner {
                             };
                             let patch = RecordPatch {
                                 status: Some(TaskStatus::NoArtifact),
-                                expected_status: Some(TaskStatus::Running),
+                                expected_status: Some(record.status),
                                 error: Some(problem),
                                 ..Default::default()
                             };
@@ -1374,8 +1391,9 @@ impl Runner {
         match class {
             Class::AuthFailed => {
                 // 已 running 的查询继续（plan §5.2）：按正常轮询间隔重摆，不在查询侧卡住。
+                // `expected_status` 一律取当前状态：`recheck` 也跑 `Timeout`，写死 `Running` 会让 CAS 落空。
                 let patch = RecordPatch {
-                    expected_status: Some(TaskStatus::Running),
+                    expected_status: Some(record.status),
                     ready_at: Some(now + poll_interval(record)),
                     error: Some(problem.clone()),
                     ..Default::default()
@@ -1386,7 +1404,7 @@ impl Runner {
             Class::Concurrency => {
                 let wait = concurrency_backoff(record.busy_retries);
                 let patch = RecordPatch {
-                    expected_status: Some(TaskStatus::Running),
+                    expected_status: Some(record.status),
                     ready_at: Some(now + wait),
                     busy_retries: Some(record.busy_retries.saturating_add(1)),
                     error: Some(problem),
@@ -1397,7 +1415,7 @@ impl Runner {
             Class::RateLimit => {
                 let wait = rate_limit_backoff(record.busy_retries);
                 let patch = RecordPatch {
-                    expected_status: Some(TaskStatus::Running),
+                    expected_status: Some(record.status),
                     ready_at: Some(now + wait),
                     busy_retries: Some(record.busy_retries.saturating_add(1)),
                     error: Some(problem),
@@ -1414,7 +1432,7 @@ impl Runner {
                 let patch = if n >= max {
                     RecordPatch {
                         status: Some(TaskStatus::Failed),
-                        expected_status: Some(TaskStatus::Running),
+                        expected_status: Some(record.status),
                         attempt_count: Some(n),
                         error: Some(problem.clone()),
                         attempt: Some(failed_attempt(now, problem)),
@@ -1422,7 +1440,7 @@ impl Runner {
                     }
                 } else {
                     RecordPatch {
-                        expected_status: Some(TaskStatus::Running),
+                        expected_status: Some(record.status),
                         attempt_count: Some(n),
                         ready_at: Some(now + wait),
                         error: Some(problem.clone()),
@@ -1435,7 +1453,7 @@ impl Runner {
             Class::Hard => {
                 let patch = RecordPatch {
                     status: Some(TaskStatus::Failed),
-                    expected_status: Some(TaskStatus::Running),
+                    expected_status: Some(record.status),
                     error: Some(problem.clone()),
                     attempt: Some(failed_attempt(now, problem)),
                     ..Default::default()
@@ -2187,6 +2205,15 @@ mod tests {
         }
     }
 
+    /// 只记录事件的 sink：验证 `StorageFailed` / `PublishDone` 确实发出。
+    struct VecSink(Arc<Mutex<Vec<Event>>>);
+
+    impl crate::app::events::EventSink for VecSink {
+        fn send(&self, event: Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
     struct Harness {
         _dir: TempDir,
         state: Arc<AppState>,
@@ -2196,6 +2223,7 @@ mod tests {
         clock: Arc<FakeClock>,
         memory: Arc<FakeMemory>,
         notify: Arc<RecordingNotifier>,
+        events: Arc<Mutex<Vec<Event>>>,
     }
 
     fn harness() -> Harness {
@@ -2215,10 +2243,11 @@ mod tests {
         ));
         catalog.refresh(&["SEED_MINI".into()], true, &log).unwrap();
 
+        let events = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(AppState::new(
             dir.path().to_path_buf(),
             ConfigStore::load(dir.path()).unwrap(),
-            Events::noop(),
+            Events::new(Arc::new(VecSink(Arc::clone(&events)))),
             log,
             clock.clone(),
             Vec::new(),
@@ -2262,6 +2291,7 @@ mod tests {
             clock,
             memory,
             notify,
+            events,
         }
     }
 
@@ -3377,6 +3407,236 @@ mod tests {
         let record = h.state.load_one(&id).unwrap();
         assert_eq!(record.status, TaskStatus::Unresolved);
         assert_eq!(record.gone_count, 0, "查回正常必须清零");
+    }
+
+    #[test]
+    /// 进过 `Timeout` 的记录也必须能被查询结果推走：
+    /// 写死 `expected_status = Running` 时 CAS 全落空，记录会停在 `Timeout` 被每轮重选。
+    fn timeout_record_with_failed_status_becomes_failed() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.clock.advance_mono_ms(20 * 60_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
+
+        h.transport.push_query(Ok(QueryTaskResult {
+            status: 4,
+            error_msg: Some("上游明确失败".into()),
+            results: Vec::new(),
+            raw: "{\"status\":4}".into(),
+        }));
+        h.runner.run_due(71_000);
+
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::Failed,
+            "Timeout 下 status=4 必须到 Failed"
+        );
+    }
+
+    #[test]
+    fn timeout_record_without_url_becomes_no_artifact() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.clock.advance_mono_ms(20 * 60_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
+
+        h.transport.push_query(Ok(QueryTaskResult {
+            status: 3,
+            error_msg: None,
+            results: Vec::new(),
+            raw: "{\"status\":3}".into(),
+        }));
+        h.runner.run_due(71_000);
+
+        assert_eq!(
+            h.state.load_one(&id).unwrap().status,
+            TaskStatus::NoArtifact,
+            "Timeout 下「成功但无 url」必须到 NoArtifact"
+        );
+    }
+
+    #[test]
+    fn timeout_record_with_5xx_rearms_ready_at() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+
+        h.clock.advance_mono_ms(20 * 60_000);
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+        assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
+        assert_eq!(h.state.load_one(&id).unwrap().ready_at, 71_000);
+
+        // 到点再查一次：CAS 命中，`ready_at` 必须推到下一次轮询，
+        // 不能停在 71_000 让 `select_due` 每 100 ms 重新选中它。
+        // `run_due` 的 `now` 参数与写盘用的 clock 必须同一个值，否则记录里会记成别的时刻。
+        h.clock.set_wall_ms(71_000);
+        h.transport.push_query(Err(upstream(500, Fault::Status)));
+        h.runner.run_due(71_000);
+
+        let record = h.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Timeout, "5xx 不改状态");
+        assert_eq!(record.attempt_count, 1, "5xx 要计入 attempt_count");
+        // 5xx 走 `transient_backoff(1)` = 1 秒，不是 `poll_interval`；
+        // 关键是必须严格晚于 now —— 停在 71_000 才会被每 100 ms 重选。
+        assert_eq!(
+            record.ready_at, 72_000,
+            "再次失败必须把 ready_at 往后推"
+        );
+    }
+
+    #[test]
+    fn submit_never_exceeds_concurrency_across_rounds() {
+        let h = harness();
+        let mut config = (*h.state.config.get()).clone();
+        config.concurrency = 2;
+        h.state.config.save(config).unwrap();
+
+        let image = h._dir.path().join("a.png");
+        for index in 0..5 {
+            h.state
+                .create_draft(DraftInput {
+                    prompt: format!("第 {index} 条"),
+                    model: "SEED_MINI".into(),
+                    resolution: "720P".into(),
+                    ratio: Some("9:16".into()),
+                    duration: 5,
+                    voice: false,
+                    images: vec![Spec {
+                        source: Source::Local(image.clone()),
+                        kind: MediaKind::Image,
+                        size_at_admit: Some(PNG.len() as u64),
+                    }],
+                    snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+                })
+                .unwrap();
+        }
+        let ids: Vec<String> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 6);
+        h.runner.publish(ids).unwrap();
+
+        let mut wall = 1_000u64;
+        for _ in 0..6 {
+            h.clock.set_wall_ms(wall);
+            h.runner.run_due(wall);
+            let active = h
+                .state
+                .snapshot
+                .load()
+                .iter()
+                .filter(|record| row(record.status).holds_slot)
+                .count();
+            assert!(active <= 2, "任一时刻不得超过并发上限，实际 {active}");
+
+            // 让当前 Running 全部完成，释放槽位；下一轮才允许认领新的 pending。
+            let running: Vec<String> = h
+                .state
+                .snapshot
+                .load()
+                .iter()
+                .filter(|record| record.status == TaskStatus::Running)
+                .map(|record| record.id.clone())
+                .collect();
+            for _ in &running {
+                h.transport.push_query(Ok(done_result()));
+            }
+            wall += 61_000;
+            h.clock.set_wall_ms(wall);
+            h.runner.run_due(wall);
+            let active = h
+                .state
+                .snapshot
+                .load()
+                .iter()
+                .filter(|record| row(record.status).holds_slot)
+                .count();
+            assert!(active <= 2, "完成一轮后也不得超并发，实际 {active}");
+        }
+
+        assert_eq!(h.transport.creates(), 6, "6 条都要提交，且每条只提交一次");
+        assert!(
+            h.state
+                .snapshot
+                .load()
+                .iter()
+                .all(|record| record.status == TaskStatus::Done),
+            "6 条最终都应完成"
+        );
+    }
+
+    #[test]
+    fn publish_write_failure_emits_storage_failed_and_stops() {
+        let h = harness();
+        let image = h._dir.path().join("a.png");
+        for index in 0..2 {
+            h.state
+                .create_draft(DraftInput {
+                    prompt: format!("第 {index} 条"),
+                    model: "SEED_MINI".into(),
+                    resolution: "720P".into(),
+                    ratio: Some("9:16".into()),
+                    duration: 5,
+                    voice: false,
+                    images: vec![Spec {
+                        source: Source::Local(image.clone()),
+                        kind: MediaKind::Image,
+                        size_at_admit: Some(PNG.len() as u64),
+                    }],
+                    snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+                })
+                .unwrap();
+        }
+        let ids: Vec<String> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 3);
+
+        crate::adapters::fs::set_fail_mode(crate::adapters::fs::FailMode::BeforeRename);
+        let result = h.runner.publish(ids.clone());
+        crate::adapters::fs::clear_fail_mode();
+
+        assert!(result.is_ok(), "已受理发布仍回 batchId");
+        let records = h.state.snapshot.load();
+        let still_draft = records
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .count();
+        assert_eq!(still_draft, 3, "首条写失败即停，后面几条不许动");
+
+        let events = h.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::StorageFailed { .. }))
+                .count(),
+            1,
+            "写失败必须发一条 StorageFailed"
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, Event::PublishDone { .. })),
+            "失败后仍要发 PublishDone 收尾"
+        );
     }
 
     #[test]

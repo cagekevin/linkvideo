@@ -1514,7 +1514,7 @@ Authorization: Bearer <token>
 | `counts.total` | 全部已发布记录数（不含待发，除非 `includeDrafts=1`） |
 | `counts.running` | 正在占并发的（提交中 + 生成中 + 超时） |
 | `counts.queued` | 排队中 |
-| `counts.finished` | 已结束（含失败） |
+| `counts.finished` | 已结束（不含在跑 / 排队；含失败、未解决、下载失败） |
 | `counts.spentTotal` | 所有尝试的点数之和（估算） |
 | `counts.ready` | 启动扫描完成没 |
 | `tasks[].status` | 机器名：`draft` / `pending` / `submitting` / `running` / `timeout` / `unresolved` / `download_failed` / `done` / `no_artifact` / `failed` / `expired` |
@@ -1523,7 +1523,9 @@ Authorization: Bearer <token>
 | `tasks[].unitCost` | 最后一次尝试的单价 |
 | `tasks[].spent` | 这条累计花了多少（重试会累加） |
 
-**`counts` 和 `tasks` 来自同一份快照，数量对得上。** 脚本判断「跑完没」看 `counts.finished == counts.total`。
+**`counts` 和 `tasks` 来自同一份快照，数量对得上。** 默认（不含待发）时 `total = running + queued + finished`。`includeDrafts=1` 时 `total` 还包含待发，`finished` 仍不含待发，两者不应相等。
+
+**脚本要判断「跑完没」，按 `counts.running == 0 && counts.queued == 0`**，不要用 `finished == total`：`finished` 含 `unresolved` / `download_failed`（它们不在跑、也不在排队，但并不是完成），这两类会让 `finished == total` 提前成立。
 
 #### 通用错误码
 

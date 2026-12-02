@@ -621,7 +621,7 @@ pub struct Config {
     pub max_timeouts: u32,           // 1–10
     pub poll_interval_sec: u32,      // 10–120
     pub max_attempts: u32,           // 0–10
-    pub max_busy_retries: u32,       // 默认 1000
+    pub max_busy_retries: u32,       // 默认 1000；P3 未消费，见 TD-03-14
     pub download_retries: u32,       // 默认 3
 
     pub rate_limit_alert_hours: u32, // 默认 6
@@ -888,7 +888,7 @@ pub struct QueueSnapshot {
     pub total: u32,        // 不含 draft
     pub running: u32,      // holds_slot
     pub queued: u32,       // pending
-    pub finished: u32,     // terminal
+    pub finished: u32,     // 非在跑非排队（含失败 / 未解决 / 下载失败）
     pub spent_total: u32,  // 所有 attempts[].points 求和
     pub ready: bool,       // 启动扫描完成没
 }
@@ -1196,6 +1196,7 @@ pub fn view(
   "attemptCount": 0,
   "downloadAttempts": 0,
   "createdAt": 1796096891000,
+  "submittedAt": 1796096891000,
   "stateSinceWall": 1796096942000
 }
 ```
@@ -1554,7 +1555,10 @@ fn counts_of(records: &[TaskRecord], include_drafts: bool) -> Value {
         "total": live.len(),
         "running": live.iter().filter(|r| row(r.status).holds_slot).count(),
         "queued": live.iter().filter(|r| r.status == Pending).count(),
-        "finished": live.iter().filter(|r| row(r.status).terminal).count(),
+        // 已结束 = 不在跑也不在排队；draft 永远不算结束（includeDrafts=1 时 total 会多出待发）
+        "finished": live.iter().filter(|r| {
+            r.status != Draft && r.status != Pending && !row(r.status).holds_slot
+        }).count(),
         "spentTotal": live.iter().map(|r| r.attempts.iter()
             .filter_map(|a| a.points).sum::<u32>()).sum::<u32>(),
         "ready": READY.load(Ordering::SeqCst),
@@ -1562,7 +1566,9 @@ fn counts_of(records: &[TaskRecord], include_drafts: bool) -> Value {
 }
 ```
 
-**`include_drafts` 同时影响 `counts` 和 `tasks`** —— PRD 说「`counts.total` 含待发」，两个都要跟着走，不能只改一个。
+**`include_drafts` 同时影响 `counts.total` 和 `tasks`** —— PRD 说「`counts.total` 含待发」，两个都要跟着走。**`finished` 永远不含 `draft`**：默认（不含待发）时 `total = running + queued + finished`；`includeDrafts=1` 时 `total` 还包含待发，四个数不再相加等于 total。
+
+**外部脚本判「跑完没」看 `running == 0 && queued == 0`，不看 `finished == total`** —— `finished` 含 `unresolved` / `download_failed`，它们不占槽但也不算完成，`finished == total` 会提前成立。`/state` 的 `counts` 语义以此为准，PRD 同条。
 
 
 **锁内只取数据，锁外才 `view()`** —— 否则 5000 条时写线程会被一条 HTTP 请求堵住。
@@ -1942,6 +1948,8 @@ fn record_failure(
 **上传换来的 URL 只用于这一次提交** —— 它 8 小时过期，不落盘。下次重试要重新上传（除非素材本来就是公网 URL）。
 
 **关窗口那 5 秒只等提交，不等上传** —— 上传不花钱，中断了下次重传即可。
+
+**`shutdown()` 不 join 任何线程**：返回后进程退出，调度 / 发布 / worker 线程可能还在写。靠两条兜底：记录只做原子写（磁盘上只有旧文件或新文件，不会半截）；残留的 `.tmp` / `.part` 由下次启动清理（§7.1 与「`.part` 清理」）。正在提交的那条等满 5 秒仍未落盘，就留 `submitting` 交给下次启动恢复。
 
 #### 上传串行
 
@@ -3161,42 +3169,45 @@ Format::Unknown => {
 
 ---
 
-## 6.6 离线探活
+## 6.6 离线（看上一次请求的成败，不探活）
 
-PRD 说「每 60 秒探一次」，TECH 要给出实现。
+PRD §离线：判断依据是**上一次请求的成败**，不主动探活；点发布 / 下载 / 重试失败时提示变成「当前离线」，下一次操作成功自动消失。旧稿的「每 60 秒拉一次目录」已废弃（PRD 明确否掉）。
 
-**探什么：** 拉一次模型目录（免费、无鉴权、响应小）。
+**观测点**：`adapters::http::Http` 是唯一出网点（`post_json` / `download` / `fetch_catalog`），三个入口在返回前把结果交给 `NetStatus::observe`；判定是同文件的纯函数 `reachability(...) -> Option<bool>`（`None` = 无观测）。
+
+| 结果 | `reachability` |
+|---|---|
+| 2xx 且业务码 200 / `Fault::Business` / `Fault::Protocol` / 4xx | `Some(true)`（有响应就说明网络通） |
+| `Fault::Timeout` / `Fault::Connect` / 5xx / `HttpError::Body` | `Some(false)` |
+| `Fault::MissingKey`（请求没发出去） | `None`（不变） |
+
+**真源与接线**：`NetStatus { online: AtomicBool, listener: OnceLock<Arc<dyn OnlineListener>> }` 在 `adapters/http.rs`，唯一写者是 `Http`，唯一读者是 `Service::ui_state`（输出 `online`）。`adapters` 不许 `use crate::app`，所以适配器只定义端口、不构造事件：
 
 ```rust
-const PROBE_INTERVAL_SEC: u64 = 60;
-
-fn spawn_probe(root: PathBuf) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_secs(PROBE_INTERVAL_SEC));
-
-        let online = catalog::fetch_raw().is_ok();
-        let prev = ONLINE.swap(online, Ordering::SeqCst);
-
-        if prev != online {
-            EVENTS.emit(Event::OnlineChanged { online });
-        }
-    });
+pub(crate) trait OnlineListener: Send + Sync {
+    fn online_changed(&self, online: bool);
 }
 ```
 
-**为什么用目录接口探活：**
+`app` 侧实现放 `startup.rs`（装配，不是新原语），把回调转成事件：
 
-| 备选 | 问题 |
-|---|---|
-| ping / TCP 连接 | 通不代表 API 能用（DNS 通了但 key 失效） |
-| 查一个任务 | 需要 task_id，没有任务时探不了 |
-| **拉目录** | 免费、无鉴权、响应 20 KB、任何时刻都能调 |
+```rust
+struct OnlineEvents(Events);
 
-**只在状态变化时发事件** —— 每分钟都发一次会让界面每秒重渲染。
+impl OnlineListener for OnlineEvents {
+    fn online_changed(&self, online: bool) {
+        self.0.emit(Event::OnlineChanged { online });
+    }
+}
+```
 
-**探活失败不清缓存** —— 目录缓存还在，只是标记「离线」。
+装配在 `startup::finish`：`Events` → `Http::new(root)` → `let net = http.net_status()` → `net.set_listener(Arc::new(OnlineEvents(events.clone())))` → `Service::new(…, net)`。`Http::new(root)` 签名不变，`net_status()` 只给 app 一个读句柄。
 
-**`ONLINE` 是 `AtomicBool`，初始值 `true`** —— 启动时不探，第一次操作失败才知道离线。
+**只在翻转时发事件** —— `observe` 只处理 `Some`，先 `swap`，前后相等不回调；连续失败只有第一条事件。界面收到 `net:online_changed` 只重拉 `get_state`。
+
+**离线不清目录缓存** —— 缓存还在，只是标「离线」；目录加载问题（`problems`）不算离线。
+
+**初始值 `true`** —— 启动不探，第一次请求失败才知道离线。
 
 ---
 
@@ -3859,52 +3870,39 @@ npm run build
 
 ## 12. worker 监督
 
-**这是最危险的一处。**
+**panic 不能杀进程，也不能让记录卡在半路。**
 
-`submitting` / `running` / `timeout` 都占并发，槽位从状态派生。某个 worker 在提交中途 panic：
+实现是**固定 10 个 worker**（`runner.rs` 的 `MAX_WORKERS`），启动时一次建好、共用 `work_rx`；不为任务新建线程，也没有 `processing` 表 —— `Scheduler.in_flight` 只防重复派发，不记录「谁认领了哪条」。
 
-```
-worker panic → 线程没了 → 记录停在 submitting → 没人复查 → 槽位永不释放
-```
-
-并发 2 的配置下，两次 panic 就整批停摆。
+每个作业在 `Runner::execute` 里包一层 `catch_unwind`：
 
 ```rust
-loop {
-    let handle = thread::spawn(move || worker_loop(ctx.clone(), worker_id));
-
-    match handle.join() {
-        Ok(()) => break,
-        Err(panic) => {
-            // ① 找出这个 worker 认领的任务
-            for id in ctx.processing.take(worker_id) {
-                // ② 按状态决定回退到哪
-                if let Ok(record) = load_one(&ctx.root, &id) {
-                    if record.status == Submitting && record.task_id.is_none() {
-                        let _ = write(&ctx.root, &id, Change::Patch(RecordPatch {
-                            status: Some(Pending),
-                            ..Default::default()
-                        }));
-                    }
-                    // Running / Timeout 不用动：有 task_id，别的 worker 会复查
-                }
-            }
-            // ③ 记录 panic
-            log::line(Level::Error, "--------", "panic", &[("worker", &worker_id.to_string())]);
-            // ④ 补一个新 worker
-            continue;
-        }
-    }
+let result = catch_unwind(AssertUnwindSafe(|| match job {
+    Job::Submit => self.submit(&id, now),
+    Job::Recheck => self.recheck(&id, now),
+    Job::RecheckFinal => self.recheck_final(&id, now),
+    Job::Redownload => self.redownload(&id, now),
+}));
+if let Err(panic) = result {
+    self.recover_panic(&work, now, &panic);
 }
+self.clear_in_flight(&work.id);   // 成功、失败、panic 都要清，否则同一条永不再派
 ```
 
-三条必须做到：
+`recover_panic` 只看记录当前状态，不看「哪个 worker 认领了它」：
 
-| # | 要求 |
+| 状态 | 回填 |
 |---|---|
-| ① | `processing` 记录「哪个 worker 认领了哪条」，panic 时能找回孤儿 |
-| ② | `Submitting` 的孤儿回退 `pending`；`Running` 的不用动 |
-| ③ | **补一个新 worker**，不能少一个就少一个 |
+| `Submitting` 无 `task_id` | `Pending` + `ready_at = now + 1s` |
+| `Submitting` 有 `task_id` | `Running`（磁盘不可达，纯内存防御） |
+| `Running` / `Timeout` / `DownloadFailed` | 不改状态，`ready_at = now + poll_interval` |
+| 其他 | 不动 |
+
+日志 `category = "panic"`，带 `worker`（作业名）与 `msg`。
+
+**release 必须 `panic = "unwind"`**（`Cargo.toml` 的 `[profile.release]`）：`panic = "abort"` 会让 `catch_unwind` 失效，worker panic 直接终止进程。dev/test 默认就是 unwind，所以单测看不出这个差别。
+
+**不补 worker**：池子固定 10；panic 被 `catch_unwind` 吸收，线程本身只在 `recv_timeout` / `execute` 上循环，不会因为单条任务死掉。少一个 worker 只降并发，不影响正确性；不需要「补一个新 worker」的循环。
 
 ---
 
