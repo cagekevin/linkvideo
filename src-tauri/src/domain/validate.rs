@@ -1,7 +1,7 @@
 //! 入队参数：`Wish` 是原始输入，`Plan` 是校验后的确定值；两者都不带价格。
 //! 本模块是纯逻辑，不碰 fs / env / HTTP / Tauri。
 
-use crate::domain::catalog::{Catalog, Model};
+use crate::domain::catalog::Model;
 use crate::domain::pricing::{
     FIELD_DURATION, FIELD_PROMPT, FIELD_RATIO, FIELD_RESOLUTION, FIELD_VOICE,
 };
@@ -27,7 +27,10 @@ pub struct Wish {
     pub voice: Option<bool>,
 }
 
-/// 校验通过后的确定参数；价格不在其中。
+/// 校验通过后的确定参数；价格与素材不在其中。
+///
+/// 素材由 `app::admit` 产出（带 `size_at_admit`），入队直接写 `DraftInput.images`；
+/// `Plan` 再带一份 `wish.images` 会形成第二种形状，P2 拿到没有大小的副本。
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub model: Model,
@@ -35,12 +38,11 @@ pub struct Plan {
     pub ratio: String,
     pub duration: u32,
     pub prompt: String,
-    pub images: Vec<Spec>,
     pub voice: bool,
 }
 
 /// 顺序固定：prompt -> resolution -> ratio -> duration -> voice；全部收集完再返回。
-pub fn collect(model: &Model, wish: &Wish, _catalog: &Catalog, now: u64) -> Vec<Problem> {
+pub fn collect(model: &Model, wish: &Wish, now: u64) -> Vec<Problem> {
     let mut problems = Vec::new();
     filter_prompt(wish, now, &mut problems);
     filter_resolution(model, wish, now, &mut problems);
@@ -123,8 +125,8 @@ fn filter_voice(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Problem
 }
 
 /// 校验并组装确定参数；素材准入由调用方先跑 `admit`，这里只管业务字段。
-pub fn plan(model: &Model, wish: &Wish, catalog: &Catalog, now: u64) -> Result<Plan, Vec<Problem>> {
-    let problems = collect(model, wish, catalog, now);
+pub fn plan(model: &Model, wish: &Wish, now: u64) -> Result<Plan, Vec<Problem>> {
+    let problems = collect(model, wish, now);
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -153,19 +155,20 @@ pub fn plan(model: &Model, wish: &Wish, catalog: &Catalog, now: u64) -> Result<P
         ratio,
         duration,
         prompt,
-        images: wish.images.clone(),
         voice,
     })
 }
 
-/// 扩展名 + 魔数一起判；两边都对才算图片。
+const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// 扩展名和魔数必须指向同一种格式；只有一边对（`.jpg` 装 PNG、`.png` 装 JPEG）不算图片。
 pub fn image_kind(extension: &str, head: &[u8]) -> Option<MediaKind> {
     let extension = extension.to_ascii_lowercase();
-    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
-        return None;
-    }
-    let jpeg = head.starts_with(&[0xFF, 0xD8, 0xFF]);
-    let png = head.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
-    let webp = head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP";
-    (jpeg || png || webp).then_some(MediaKind::Image)
+    let matches_extension = match extension.as_str() {
+        "jpg" | "jpeg" => head.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "png" => head.starts_with(&PNG_SIGNATURE),
+        "webp" => head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP",
+        _ => false,
+    };
+    matches_extension.then_some(MediaKind::Image)
 }

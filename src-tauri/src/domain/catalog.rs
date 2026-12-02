@@ -189,6 +189,8 @@ fn parse_entry(row: &Value, code: &str) -> ModelEntry {
         _ => return unavailable("字段不完整：缺少时长"),
     };
 
+    // 2026-12-02 的真实响应里 `refImageCount` 是 JSON number、`supportVoice` 是 JSON boolean；
+    // 这里只接受这两种类型，数字字符串 / 0/1 不宽松转换，由测试钉住。
     let max_images = match row.get("refImageCount") {
         None => 0,
         Some(value) => match value.as_u64() {

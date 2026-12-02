@@ -259,6 +259,22 @@ mod tests {
     }
 
     #[test]
+    fn extension_and_magic_must_agree() {
+        let dir = TempDir::new("admit-mismatch");
+        let png_as_jpg = dir.path().join("a.jpg");
+        let jpeg_as_png = dir.path().join("b.png");
+        fs::write(&png_as_jpg, PNG).unwrap();
+        fs::write(&jpeg_as_png, [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+
+        let problems = admit(&[local(png_as_jpg), local(jpeg_as_png)], &model(), 1).unwrap_err();
+
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().all(|problem| problem.kind == ProblemKind::Invalid));
+        assert_eq!(problems[0].subject, Some(Subject::SpecIndex(0)));
+        assert_eq!(problems[1].subject, Some(Subject::SpecIndex(1)));
+    }
+
+    #[test]
     fn empty_file_is_rejected() {
         let dir = TempDir::new("admit-empty");
         let path = dir.path().join("a.png");

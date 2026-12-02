@@ -54,24 +54,21 @@
 
 ### 1.3 分层
 
-```
-gui（Tauri 命令）   http（本机端口）      ← 两个入口，同一套 service
-        ↓
-service（编排：发布、快照、设置）
-        ↓
-queue（调度器 · 状态机 · 槽位）
-        ↓
-task（提交 · 轮询）   deliver（下载）
-        ↓
-transport（HTTP，永不抛异常）
+当前真实目录是 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`；`commands/` 目前是空骨架。入口有三类：React 视图、P2 的本机 HTTP、P4 才注册的 Tauri 命令；三类入口共用 `app/` 的编排与同一个 `AppState`。
 
-catalog ──┐
-validate ─┴──▶ 独立，不依赖任何兄弟模块
+```
+src/ React       127.0.0.1:17863（P2）      Tauri 命令（P4）
+      └───────────────┬──────────────────────┘
+                      ↓
+              app/  编排 · 状态机 · 唯一写入口
+                 ↓              ↓
+             domain/         adapters/
+            纯规则        fs/log/clock/http/本机 HTTP server
 ```
 
-**依赖方向是结构强制的**：`crates/link-core/Cargo.toml` 里没有 tauri。在里面写 `use tauri::…` 是编译错误 E0432，不需要 grep 检查。
+依赖方向：`domain ← app → adapters`。`domain/` 不碰 Tauri / HTTP / fs；`adapters/` 不反向依赖 `app/` / `domain/`。这不是靠 `crates/link-core` 的 Cargo 边界强制，当前靠目录约定、单测与事实检查（`grep` 只输出事实，不进门禁）维护。暂不拆 crate，等真有第二个消费者再拆。
 
-`src-tauri/` 只留入口与适配。
+`queue` / `task` / `deliver` 是 P2/P3 在 `app/` 内串起来的能力，不建同名顶层目录；组合动作只复用已有原语，不新增顶层层。
 
 ---
 
@@ -330,16 +327,22 @@ pub struct StatusRow {
     pub terminal: bool,
     pub job: Option<Job>,
     pub priority: u32,
-    // 能力布尔，不是中文按钮名
+}
+
+/// 动作是派生真相，不进状态表：条件是本地文件在不在、有没有 task_id、是不是终态、是不是待发。
+pub struct Actions {
     pub can_edit: bool,
     pub can_delete: bool,
-    pub can_retry: bool,
-    pub can_redownload: bool,
     pub can_load_into_editor: bool,
     pub can_play: bool,
-    pub can_relocate: bool,
+    pub can_open_folder: bool,
+    pub can_save_to_library: bool,
+    pub can_download: bool,
+    pub can_retry: bool,
     pub can_mark_lost: bool,
 }
+
+pub fn actions(record: &TaskRecord, files_present: bool, now: u64) -> Actions { ... }
 
 pub enum Job { Submit, Recheck, RecheckFinal, Redownload }
 
@@ -393,29 +396,34 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
 }
 ```
 
+- `can_edit` = 待发；`can_delete` = 所有状态单条可删。
+- 有片（`Done` 且 `files_present`）：播放 / 打开文件夹 / 载入编辑区 / 存素材库。
+- 没片（`Done` / `DownloadFailed` / `NoArtifact` / `Failed` / `Expired` 且本地文件不在）：下载 / 重试 / 标记为丢失；`can_download` 还要有 `task_id`，重试不需要。
+- 运行中（`Running` / `Timeout` / `Unresolved` / `Submitting` / `Pending`）不提供下载和重试，避免重复提交。
+
 **`can_transition` 是白名单** —— 不在表里的迁移一律拒绝。`write()` 落盘前查一次，非法迁移返回 `Problem::internal`。
 
 `Done` 是终态，除了删除没有出边。
 
 **注意 `(Submitting, Pending)` 出现两次**（可重试失败 + worker panic 回退），语义不同但目标状态相同 —— 白名单只关心「能不能到」，不关心为什么。
 
-| wire | label | 占槽 | 终态 | job | 优先 | edit | del | retry | redl | load | play | reloc | lost |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `draft` | 待发 | 否 | 否 | — | — | ✓ | ✓ | | | | | | |
-| `pending` | 排队中 | 否 | 否 | `Submit` | 2 | | ✓ | | | | | | |
-| `submitting` | 提交中 | **是** | 否 | — | 99 | | ✓ | | | | | | |
-| `running` | 生成中 | **是** | 否 | `Recheck` | 1 | | ✓ | | | | | | |
-| `timeout` | 超时 | **是** | 否 | `Recheck` | 0 | | ✓ | | | | | | |
-| `unresolved` | 未解决 | 否 | 否 | `RecheckFinal` | 3 | | ✓ | | | | | | |
-| `download_failed` | 下载失败 | 否 | 否 | `Redownload` | 4 | | ✓ | | ✓ | | | | |
-| `done` | 已完成 | 否 | **是** | — | 99 | | ✓ | | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `no_artifact` | 无产物 | 否 | **是** | — | 99 | | ✓ | | | ✓ | | | |
-| `failed` | 失败 | 否 | **是** | — | 99 | | ✓ | ✓ | | ✓ | | | |
-| `expired` | 已失效 | 否 | **是** | — | 99 | | ✓ | | | ✓ | | | |
+| wire | label | 占槽 | 终态 | job | 优先 |
+|---|---|---|---|---|---|
+| `draft` | 待发 | 否 | 否 | — | — |
+| `pending` | 排队中 | 否 | 否 | `Submit` | 2 |
+| `submitting` | 提交中 | **是** | 否 | — | 99 |
+| `running` | 生成中 | **是** | 否 | `Recheck` | 1 |
+| `timeout` | 超时 | **是** | 否 | `Recheck` | 0 |
+| `unresolved` | 未解决 | 否 | 否 | `RecheckFinal` | 3 |
+| `download_failed` | 下载失败 | 否 | 否 | `Redownload` | 4 |
+| `done` | 已完成 | 否 | **是** | — | 99 |
+| `no_artifact` | 无产物 | 否 | **是** | — | 99 |
+| `failed` | 失败 | 否 | **是** | — | 99 |
+| `expired` | 已失效 | 否 | **是** | — | 99 |
 
-**`can_*` 是布尔，不是 `"播放、打开文件夹"` 这种字符串** —— 前端要 `disabled={!can_retry}`，加 i18n 不用拆中文。
+**动作不进状态表。** `actions(record, files_present, now)` 从事实算：本地文件在不在、有没有 `task_id`、是不是终态。状态表只回答「这条记录现在是什么」，不回答「用户能点什么」。
 
-**`can_delete` 是单条能力。** 提交中 / 生成中 / 超时都可单条删除（与 PRD §10 一致）；PRD §12 的「批量删除跳过这三类」是 P5 的批量动作规则，不是 `can_delete` 为 false。
+**单条删除对所有状态可用。** PRD §12 的「批量删除跳过提交中 / 生成中 / 超时」是批量动作规则，不是把单条能力写成 `false`。
 
 `match` 穷尽 —— 加状态编译器直接报错。
 
@@ -536,15 +544,13 @@ pub enum AttemptStatus { Submitting, Accepted, Failed }
 | `failed` | 无 |
 | `expired` | `task_id.is_some()` |
 
-`snapshot` 是额外不变量：`draft` 必须 `None`，其余状态必须 `Some`。
+`snapshot` 是额外不变量：**所有状态都必须有 `snapshot`**（P1 起；v1 语义收紧，旧 `snapshot: None` 的 draft 按 `invariant` 跳过，不迁移）。
 
 ```rust
 fn check_invariants(r: &TaskRecord, now: u64) -> Result<(), Problem> {
     let err = |m: &str| Err(Problem::internal_at(now, m));
-    if r.status == Draft {
-        if r.snapshot.is_some() { return err("draft 不该有 snapshot"); }
-    } else if r.snapshot.is_none() {
-        return err("非 draft 必须有 snapshot");
+    if r.snapshot.is_none() {
+        return err("记录必须有 snapshot");
     }
     match r.status {
         Draft => {
@@ -725,10 +731,8 @@ pub struct Plan {
     pub resolution: String,
     pub duration: u32,
     pub prompt: String,
-    pub images: Vec<Spec>,
     pub ratio: String,              // 始终有值，默认 9:16
     pub voice: bool,
-    pub unit_cost: Option<u32>,     // plan() 给 None，preflight 填 Some
 }
 ```
 
@@ -736,7 +740,7 @@ pub struct Plan {
 
 **`Wish.voice: Option<bool>`，`Plan.voice: bool`。** 不变量：`model.has_voice == false` 时 `plan.voice` 必须 `false`。
 
-**`Plan.unit_cost: Option<u32>`** —— 不拆 `PricedPlan`，因为两个类型意味着所有吃 `Plan` 的函数都要写两份，字段还完全一样。
+**`Plan` 不带价格、不带素材。** 价格只在 `price(plan, catalog, now)` 算；素材由 `admit` 产出，`enqueue` 直接写 `DraftInput.images`，P2 `preflight` 读 `TaskRecord.images`。同一批图片只有一个形状，不再让 `Plan.images` 持有 admit 之前的副本。
 
 
 ### 2.10 错误
@@ -812,21 +816,18 @@ pub struct Model {
     pub pricing: Pricing,
 }
 
-pub struct Catalog {
-    pub models: BTreeMap<String, Model>,
-    pub fetched_at: u64,
-    pub source: CatalogSource,      // Live | Cache
-    pub skipped: Vec<SkippedModel>, // 数据不完整被跳过的
+pub enum ModelEntry {
+    Available(Model),
+    Unavailable { code: String, reason: String }, // reason 可直接显示
 }
 
-impl Catalog {
-    pub fn price(&self, code: &str, res: &str, dur: u32, voice: bool) -> Option<u32> {
-        self.models.get(code)?.pricing.price(res, dur, voice)
-    }
+pub struct Catalog {
+    pub entries: Vec<ModelEntry>,  // 按白名单顺序，一个 code 一条
+    pub fetched_at: u64,
 }
 ```
 
-**`skipped` 必须暴露** —— 否则用户看到「这个模型不在列表里」，不知道为什么。
+**不维护 `skipped` / `missing` / `maintenance` 三份清单**：一个 code 一条 `ModelEntry`，不可用时 `reason` 直接说明「维护中 / 上游未提供 / 字段不完整 / 价格结构无法识别」。P4 只显示，不再映射。
 
 **白名单固定 4 个模型**（`config.models`），目录仍会拉 13 个，但只加载这 4 个：
 
@@ -845,25 +846,20 @@ impl Catalog {
 
 ```rust
 pub enum Pricing {
-    ByDuration(HashMap<String, HashMap<u32, u32>>),   // ① 分辨率 → 时长
-    Flat(HashMap<String, u32>),                       // ② 分辨率 → 单价
-    ByVoice {                                         // ③ 语音 → 分辨率 → 时长
-        voice: HashMap<String, HashMap<u32, u32>>,
-        no_voice: HashMap<String, HashMap<u32, u32>>,
+    Flat(BTreeMap<String, u32>),                       // ② 分辨率 → 单价
+    ByVoice {                                          // ③ 语音 → 分辨率 → 时长
+        voice: BTreeMap<String, BTreeMap<u32, u32>>,
+        no_voice: BTreeMap<String, BTreeMap<u32, u32>>,
     },
+    ByDuration(BTreeMap<String, BTreeMap<u32, u32>>),  // ① 分辨率 → 时长
 }
 
 impl Pricing {
-    pub fn price(&self, res: &str, dur: u32, voice: bool) -> Option<u32> {
-        match self {
-            Pricing::ByDuration(m) => m.get(res)?.get(&dur).copied(),
-            Pricing::Flat(m) => m.get(res).copied(),
-            Pricing::ByVoice { voice: v, no_voice: nv } => {
-                (if voice { v } else { nv }).get(res)?.get(&dur).copied()
-            }
-        }
-    }
+    /// 只做形状解析；查价只在 `price(plan, catalog, now)` 一处。
+    pub fn from_json(value: &Value) -> Option<Self>;
 }
+
+pub fn price(plan: &Plan, catalog: &Catalog, now: u64) -> Result<u32, Vec<Problem>>;
 ```
 
 **不猜形状。** 旧写法「先查分辨率、查不到再查 voice」会让形状 ② 缺某个分辨率时被误判成形状 ③，`None` 同时表示「没这个价」和「看不懂结构」。
@@ -1103,23 +1099,25 @@ pub fn load_config(root: &Path) -> Result<Config, Problem>;
 
 **输出目录不进 `paths`** —— 它有配置覆盖，必须走 `resolve_output(root, &config.output_dir)`。`publish` / `view` / `download` / `.part` 清理 / 旧目录查找都只走这一个函数，不许各自 `paths::output(root).join(...)`。
 
+**当前不建 `paths` 模块**：配置文件路径是 `app/config.rs` 的私有 `config_path`，目录缓存路径是 `app/catalog.rs` 的私有 `catalog_cache`。等出现第二个消费者再抽，避免为两个调用点开一个公共面。
+
 **别处不许 `format!("logs/{id}.json")`** —— 路径拼错编译器不管。
 
 ### 2.15 校验
 
 ```rust
 /// 素材准入。查：存在、扩展名 + 魔数、单文件大小、参考图上限、合计 ≤ 150 MB。
-/// 扩展名白名单：图 jpg/jpeg/png/webp。
-/// 返回值是归一化后的 Spec（补上 size_at_admit），调用方必须接住。
-pub fn admit(images: &[Spec], model: &Model) -> Result<Vec<Spec>, Vec<Problem>>;
+/// 扩展名白名单：图 jpg/jpeg/png/webp；扩展名与魔数必须指向同一格式。
+/// 唯一读文件系统的校验入口，在 `app/admit.rs`；`domain` 不碰 fs。
+pub fn admit(images: &[Spec], model: &Model, now: u64) -> Result<Vec<Spec>, Vec<Problem>>;
 
 /// 参数校验。不算价。collect 收集全部问题，从不提前返回。
-pub fn collect(model: &Model, wish: &Wish, models: &Catalog) -> Vec<Problem>;
-/// `Invalid` 带 `Vec<Problem>`；缺三个参数就报三条。
-pub fn plan(model: &Model, wish: &Wish, models: &Catalog) -> Result<Plan, Invalid>;
+pub fn collect(model: &Model, wish: &Wish, now: u64) -> Vec<Problem>;
+/// 只在 collect 为空时返回 Plan；失败带全部 Problem，不用第二套错误类型。
+pub fn plan(model: &Model, wish: &Wish, now: u64) -> Result<Plan, Vec<Problem>>;
 
-/// 算价。唯一一处。
-pub fn price(plan: &Plan, catalog: &Catalog) -> Result<u32, Problem>;
+/// 算价。唯一一处；用当前目录，不用 Plan 里的模型快照。
+pub fn price(plan: &Plan, catalog: &Catalog, now: u64) -> Result<u32, Vec<Problem>>;
 
 /// 花钱前的唯一闸门。GUI 的「发布」和 /tasks 都调它。
 pub fn preflight(
@@ -1142,11 +1140,11 @@ pub fn preflight(
 
 `collect` **收集全部问题，不是第一条就停**。它把分辨率 / 比例 / 时长错误一起返回。
 
-`plan` 只在 `collect` 为空时返回 `Plan`，否则抛 `Invalid(Vec<Problem>)` —— 一次把全部问题交给调用方。
+`plan` 只在 `collect` 为空时返回 `Plan`，否则返回 `Err(Vec<Problem>)` —— 一次把全部问题交给调用方，不新增 `Invalid` 包装。
 
-`preflight` 的五步也要跑完再汇总：某条素材文件不存在，不应让同一条的分辨率错误被吞掉。
+`preflight` 的五步也要跑完再汇总：某条素材文件不存在，不应让同一条的分辨率错误被吞掉。素材检查读 `TaskRecord.images`（`admit` 已补 `size_at_admit`），不从 `Plan` 取；`Plan` 只放提交参数。
 
-**`admit` 没有 `clock` 参数** —— 素材校验跟时间无关。
+**`admit` 收 `now`** —— 它产出带 `Problem.at` 的错误；但读盘仍只在 `app` 层，`domain` 不碰 fs。
 
 **`collect` 不算价** —— 之前 `collect(check_price)` 和 `plan()` 各算一次，同一件事算两遍。
 
@@ -1584,32 +1582,46 @@ fn counts_of(records: &[TaskRecord], include_drafts: bool) -> Value {
 ### 5.1 入队
 
 ```rust
-pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<String, Vec<Problem>> {
-    // ① 参数校验（不查价）
-    let model = catalog.models.get(wish.model.as_deref().unwrap_or_default())
-        .ok_or_else(|| vec![Problem::invalid("model", "模型不存在")])?;
-    let problems = collect(model, &wish, catalog);
+pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<TaskRecord, Vec<Problem>> {
+    let now = state.clock.wall_ms();
+    let config = state.config.get();
+    let code = wish.model.as_deref()
+        .unwrap_or(&config.defaults.model)
+        .to_uppercase();
+    let model = match catalog.entries.iter().find(|entry| entry.code() == code) {
+        Some(ModelEntry::Available(model)) => model,
+        Some(ModelEntry::Unavailable { reason, .. }) =>
+            return Err(vec![Problem::invalid_at(now, format!("模型 {code} 不可用：{reason}"))]),
+        None => return Err(vec![Problem::invalid_at(now, format!("模型 {code} 不在目录里"))]),
+    };
+
+    // ① 素材准入 + 参数校验：两边的问题合并，全部收集完再返回
+    let mut problems = Vec::new();
+    let images = match admit(&wish.images, model, now) {
+        Ok(images) => Some(images),
+        Err(mut found) => { problems.append(&mut found); None }
+    };
+    let planned = match plan(model, &wish, now) {
+        Ok(planned) => Some(planned),
+        Err(mut found) => { problems.append(&mut found); None }
+    };
     if !problems.is_empty() { return Err(problems); }
+    let images = images.expect("没有问题时 images 必在");
+    let planned = planned.expect("没有问题时 planned 必在");
 
-    // ② 素材准入 —— 只收图片，150 MB 按图合计
-    let images = admit(&wish.images, model)?;
-
-    // ③ 建 draft：id / seq / 时间戳由 AppState 在写锁内补齐，调用方不自造身份
-    let record = state
+    // ② 建 draft：id / seq / 时间戳由 AppState 在写锁内补齐，调用方不自造身份
+    state
         .create_draft(DraftInput {
-            prompt: wish.prompt.unwrap_or_default(),
-            model: model.code.clone(),
-            resolution: wish.resolution.unwrap_or_default(),
-            ratio: Some(match wish.ratio {
-                Ratio::Value(v) => v,
-                Ratio::NotChosen => "9:16".to_string(),
-            }),
-            duration: wish.duration.unwrap_or(0),
-            voice: wish.voice.unwrap_or(false),
+            prompt: planned.prompt,
+            model: planned.model.code,
+            resolution: planned.resolution,
+            ratio: Some(planned.ratio),
+            duration: planned.duration,
+            voice: planned.voice,
             images,   // 用 admit 归一化后的，带 size_at_admit
+            snapshot: TaskSnapshot::from(&config, now),
         })
-        .map_err(|p| vec![p])?;
-    Ok(record.id)
+        .map_err(|p| vec![p])
 }
 ```
 
@@ -1940,7 +1952,7 @@ fn record_failure(
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 ```
 
-`uploadByBase64` 的内存峰值是文件大小的 4 倍（读 → base64 → 拼 JSON → 序列化）。单条合计上限 150 MB ⇒ 峰值约 600 MB，可控。
+`uploadByBase64` 的内存峰值是文件大小的 4 倍（读 → base64 → 拼 JSON → 序列化）。上传逐张进行，不做上传前可用内存预检；OOM 由系统兜底并记录诊断。
 
 ### 5.3.1 错误分类
 
@@ -2010,27 +2022,17 @@ fn classify(http_status: u16, payload: &Value) -> ErrorClass {
 |---|---|---|
 | 单文件 | 图 20 MB | `admit()` |
 | 单条合计 | 150 MB | `admit()` |
-| 上传前可用内存 | 需 ≥ 峰值 × 2 | `upload_all()` 入口 |
+| 上传 | 逐张上传，不按合计估算内存峰值 | `upload_all()` |
 
 ```rust
 fn upload_all(specs: &[Spec]) -> Result<Vec<String>, Problem> {
     let _guard = UPLOAD_LOCK.lock();          // 串行
-
-    let total: u64 = specs.iter().filter_map(|s| s.local_size()).sum();
-    let peak = total * 4;
-    let avail = available_memory();
-
-    if peak > avail / 2 {
-        return Err(Problem::too_large(format!(
-            "这条素材合计 {} MB，编码后约需 {} MB，当前可用 {} MB，不够",
-            total / 1024 / 1024, peak / 1024 / 1024, avail / 1024 / 1024
-        )));
-    }
-    // 逐个上传
+    // 逐张上传；不做上传前可用内存预检。
+    // ...
 }
 ```
 
-**留一半余量** —— 上传过程中界面还要渲染、WebView 还要占内存。
+**不做上传前可用内存预检**：上传逐张进行，峰值按最大单张算，不是合计 150 MB × 4；平台读数不可靠，真 OOM 由系统兜底并记录诊断。
 
 ##### 二、重试策略
 
@@ -2291,23 +2293,19 @@ let results = data.get("resultList")
 目录加载时：
 
 ```rust
-let resolutions = tuple_of_str(row.get("supportedResolutions"))
-    .or_else(|| tuple_of_str(row.get("resolutions")))   // 兜底旧/新名字
-    .unwrap_or_default();
+let resolutions = tuple_of_str(row.get("supportedResolutions")).unwrap_or_default();
 
 if resolutions.is_empty() {
-    warn!("模型 {code} 缺 supportedResolutions，已跳过");
-    skipped.push(SkippedModel { code, reason: "缺分辨率字段" });
+    // 该 code 在 Catalog.entries 里是 Unavailable；
+    // 不猜旧字段名，也不静默收敛成空列表。
     return None;
 }
 ```
 
 | 情况 | 处理 |
 |---|---|
-| 旧字段名 | 认 |
-| 新字段名（已知） | 认 |
-| 都不认识 | **跳过这个模型**，进 `Catalog.skipped` |
-| `skipped` 非空 | 界面「设置 → 模型列表」显示「有 2 个模型数据不完整，已跳过」 |
+| 上游改名 / 都不认识 | 该模型 `Unavailable`，reason 指明「缺少分辨率」 |
+| `entries` 里有 `Unavailable` | P4 直接显示 reason；不再有 `skipped` 清单 |
 
 **不静默收敛成空列表** —— 那会让用户看到「这个模型什么都不能选」，却不知道为什么。
 
@@ -2577,7 +2575,7 @@ fn rename_to_available(from: &Path, desired: &Path) -> io::Result<PathBuf> {
 
 #### 那 `create_target()` 还要吗
 
-**要，但只用在「一次性写完整个文件」的场景**（比如导出报告、写缩略图缓存）。下载是流式，走 `.part` + rename。
+**要，但只用在「一次性写完整个文件」的场景**（比如导出 JSONL、写缩略图缓存）。下载是流式，走 `.part` + rename。
 
 #### `.part` 清理
 
@@ -2642,7 +2640,7 @@ pub enum Action {
 
 **5000 个文件在机械盘 + 杀软下可能 10–30 秒** —— 所以界面先出，扫描后台跑，`/state` 在 `READY` 前返回 503。
 
-**目录刷新（P1）**：启动先用 `data/cache/catalog.json` 出目录，窗口起来后后台 `refresh(force = true)` 一次；P1 不加事件。P4 契约必须写死为：挂载时读 `snapshot()`、窗口重新聚焦时重读、手动刷新按钮调 `refresh(force = true)` 后重读。窗口一直不聚焦时，后台刷新完成不会自动改界面，这是无事件方案的已知代价，手动刷新必须保留。
+**目录刷新（P1）**：启动先用 `data/cache/catalog.json` 出目录，窗口起来后后台 `refresh(force = true)` 一次；成功替换并清 `problems`，失败保留旧目录并记 `problems`，零可用仍是有效目录（`entries` 全是 `Unavailable`），不自动重试。P1 不加事件。P4 契约必须写死为：挂载时读 `snapshot()`、窗口重新聚焦时重读、手动刷新按钮调 `refresh(force = true)` 后重读。窗口一直不聚焦时，后台刷新完成不会自动改界面，这是无事件方案的已知代价，手动刷新必须保留。
 
 **硬边界：上游没有任务列表接口。** `logs/<id>.json` 是唯一的任务清单；记录被删或文件损坏，无法向上游反查，程序也不重建。恢复只按已有记录走（`recover()`），不猜、不生成记录。建议用户备份 `logs/` 与 `output/`。记录带 `schemaVersion`，持久形状按严格解析读取；版本或字段对不上就按坏记录跳过，不向上游或缓存反推。丢了就是丢了。
 
@@ -2749,7 +2747,7 @@ User-Agent: <浏览器 UA>（原型用 Mozilla/5.0）
 
 不带 `Authorization`。上传 / 建任务 / 查询才带 `Authorization: Bearer <LINKFOX_API_KEY>`。
 
-**目录加载顺序：** 拉 13 个 → 跳过 `isMaintenance == true` → 只保留 `config.models` 白名单里的 4 个。维护中的模型直接丢弃，不进 `Catalog.skipped`（那是「字段不完整」的桶）。
+**目录加载顺序：** 拉 13 个 → 只按 `config.models` 白名单保留 4 个；维护中的模型保留为 `ModelEntry::Unavailable`（reason「维护中」），不解析能力、不丢出列表。
 
 ### 6.2 创建任务的请求体
 
@@ -2884,7 +2882,7 @@ if code.is_empty() || api_code.is_empty()
     || resolutions.is_empty() || durations.is_empty()
 {
     warn!("模型数据不完整，已跳过：code={code:?}");
-    return None;   // 进 Catalog.skipped
+    return None;   // 该模型在 Catalog.entries 里是 Unavailable
 }
 ```
 
@@ -2894,7 +2892,7 @@ if code.is_empty() || api_code.is_empty()
 |---|---|
 | 有缓存 | 用缓存，提示「目录为缓存」 |
 | 无缓存 | **不能发布** |
-| 缓存超 24 小时 | 提示「目录可能已过期」 |
+| 缓存超 24 小时 | P1 不判定；P4 需要时由 `CatalogSnapshot` 给明确字段，消费者不自算 |
 
 ---
 
@@ -2909,20 +2907,16 @@ HTTP 接口有 8 MB 上限（`MAX_BODY`），**本地导入没有** —— 用�
 ```rust
 const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;   // 16 MB
 const MAX_IMPORT_LINES: usize = 5000;             // 条数上限
-const MAX_LINE_BYTES: usize = 1024 * 1024;        // 单行 1 MB
 ```
 
 | 检查 | 不通过 |
 |---|---|
 | 条数 ≤ 5000 | 「这个文件有 8000 条，超过 5000 条导入上限」 |
 | 文件 ≤ 16 MB | 「这个文件 48 MB，超过 16 MB 导入上限」 |
-| 单行 ≤ 1 MB | 「第 12 行有 2.3 MB，单行不能超过 1 MB」 |
 
-**为什么本地也要限：** 导入是**一次性全读进内存**的（逐行解析前要先判断格式）。500 MB 文件直接吃满内存。
+**为什么本地也要限：** 导入是一次性读入的；500 MB 文件直接吃满内存。16 MB 远大于 5000 条约 300 字节的体量，条数上限按 5000 执行。
 
-**16 MB 够多大：** 一行 `queue.jsonl` 约 300 字节，16 MB 远大于 5000 条，条数上限按 5000 执行。
-
-**为什么单行也要限：** 一个 100 MB 的单行（比如把整张图 base64 塞进去）会让 `split('\n')` 之后那一个字符串就是 100 MB。
+**不再按单行限大小**：一行就是一个 JSON 对象，总字节已经受限；素材是否过大由入队时的 `admit` 判断。
 
 **流式读，不 `read_to_string`：**
 
@@ -3036,19 +3030,21 @@ fn resolve_spec(raw: &str, base: &Path) -> Spec {
 
 **导入后记录的 `images` 存绝对路径** —— 相对路径只在解析那一刻有用，存进记录必须是绝对的，否则换个工作区就找不到。
 
-### 6.5.3 两种格式混在一起
+### 6.5.3 一个文件只能一种格式
 
-按字段自动判断，但一个文件里可能混着两种。
+两种格式都保留，因为「只写提示词批量跑」和「每行参数独立」是两种真实用法；拒绝的是**混用**。
+
+首行决定整份文件的格式，后续行必须同一种：
 
 ```rust
-fn detect_format(obj: &Value) -> Format {
-    let has_model = obj.get("model").is_some();
-    let has_res = obj.get("resolution").is_some();
-    let has_dur = obj.get("duration").is_some();
+fn detect_format(first: &Value) -> Format {
+    let has_model = first.get("model").is_some();
+    let has_res = first.get("resolution").is_some();
+    let has_dur = first.get("duration").is_some();
 
     if has_model || has_res || has_dur {
         Format::Queue       // 完整任务
-    } else if obj.get("prompt").is_some() {
+    } else if first.get("prompt").is_some() {
         Format::Prompts     // 只有提示词
     } else {
         Format::Unknown
@@ -3056,26 +3052,16 @@ fn detect_format(obj: &Value) -> Format {
 }
 ```
 
-**逐行判断，不整文件判断。** 一行是 `queue` 格式，下一行是 `prompts` 格式，都能导入。
-
 | 情况 | 处理 |
 |---|---|
 | 全部 `prompts` | 参数用编辑区当前值 |
 | 全部 `queue` | 参数用文件里的 |
-| **混着** | 每行按自己的格式解析 |
-| 某行两种都不像 | **整份拒绝**，报「第 7 行：既不像 prompts 也不像 queue」 |
+| **首行之后出现另一种格式** | **整份拒绝**，报行号 |
+| 某行两种都不像 | **整份拒绝**，报行号 |
 
-**为什么混着也允许：** 用户可能从两个来源拼了一个文件。逐行判断的成本是零，禁止反而要额外写拒绝逻辑。
+导入完成只报条数和格式，不再出现「同一批参数来源不一致」的提示。
 
-**但参数来源会不一致** —— `prompts` 行用编辑区当前值，`queue` 行用文件里的。导入完成的提示里要说清：
-
-```
-导入完成：8 条
-  5 条来自完整任务（参数用文件里的）
-  3 条只有提示词（参数用编辑区当前值：Omni Flash 1.2 · 720P · 9:16 · 5s）
-```
-
-**为什么不统一用编辑区的值：** `queue` 行本来就带参数，用编辑区的等于丢弃文件里的信息。
+**为什么不让混用：** 逐行判形状会让测试矩阵翻倍，而且同一批任务的参数来源不一致；禁止只需要一个首行判断加一行行号检查。
 
 ### 6.5.4 格式识别失败
 
@@ -3468,51 +3454,13 @@ fn evict_thumbs(dir: &Path) -> io::Result<()> {
 | 措施 | 峰值 |
 |---|---|
 | 上传串行 | 同时只有 1 条在上传 |
-| 单条合计 ≤ 150 MB | 峰值约 600 MB（4 倍） |
+| 单条合计 ≤ 150 MB | 逐张上传，峰值按最大单张，不按合计预算 |
 
-**再加一条：上传前检查可用内存。**
-
-```rust
-fn upload_all(specs: &[Spec]) -> Result<Vec<String>, Problem> {
-    let total: u64 = specs.iter().filter_map(|s| s.local_size()).sum();
-    let need = total * 4;                     // base64 + JSON + 序列化
-    let avail = available_memory();
-
-    if need > avail / 2 {
-        return Err(Problem::too_large(format!(
-            "这条素材合计 {} MB，编码后约需 {} MB 内存，当前可用 {} MB，不够",
-            total / 1024 / 1024, need / 1024 / 1024, avail / 1024 / 1024
-        )));
-    }
-    // ...
-}
-```
-
-**留一半余量** —— 上传过程中界面还要渲染、WebView 还要占内存。
+**不做上传前可用内存预检**：上传逐张进行，峰值按最大单张算，不是合计 150 MB × 4；平台读数不可靠。OOM 由系统兜底并记录诊断。
 
 #### 四、全局内存水位
 
-**判的是「本进程 RSS」，不是「系统可用内存」。**
-
-```rust
-const RSS_WARN_MB: u64 = 1500;    // 黄条
-const RSS_STOP_MB: u64 = 2500;    // 红条 + 暂停提交
-```
-
-| 本进程 RSS | 行为 |
-|---|---|
-| < 1500 MB | 正常 |
-| ≥ 1500 MB | 顶栏黄条「程序占用 1.6 GB，建议清理缓存」，**不暂停** |
-| ≥ 2500 MB | 顶栏红条「程序占用 2.6 GB，已暂停提交」，**暂停新任务**，在跑的继续 |
-
-**为什么不能用「系统可用内存」：**
-
-| 用 available | 问题 |
-|---|---|
-| 机器 8 GB，本程序只占 300 MB | available 还有 6 GB ⇒ **永远不告警** |
-| 别的程序吃满内存 | 本程序被**误暂停** —— 明明自己很干净 |
-
-**「本程序占了多少」才是要判的东西。**
+内部只保留一个硬阈值：进程 RSS 达到阈值时暂停新任务提交，正在跑的继续。阈值不向用户展示、不可调，不做黄/红两档；PRD 不写具体数字。
 
 进程 RSS 平台实现：
 
@@ -3521,11 +3469,7 @@ const RSS_STOP_MB: u64 = 2500;    // 红条 + 暂停提交
 | Windows | `GetProcessMemoryInfo` 的 `WorkingSetSize` |
 | macOS | `task_info(mach_task_self(), MACH_TASK_BASIC_INFO)` 的 `resident_size` |
 
-**`available_memory()` 仍然需要**，但只用在**上传前检查**（§5.3）—— 那里要判的是「系统还有没有空间让我分配 600 MB」，不是「本程序占了多少」。
-
 **为什么不自动重启或自动清理：** 用户可能正在看某个东西。自动动作会让「刚才还在的」突然消失。
-
-**为什么 2500 MB 才停：** 上传峰值 600 MB + WebView 约 300 MB + 记录快照（5000 条约 10 MB）+ 余量。2500 MB 是「明显不对劲」的线。
 
 #### 五、OOM 崩溃后的恢复
 
@@ -3682,7 +3626,6 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 | `/state` | GET | 否 |
 | `/tasks` | POST | **是** |
 | `/drafts` | POST | 否 |
-| `/internal/activate` | POST | 否 |
 
 #### `POST /tasks`
 
@@ -3727,18 +3670,6 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 **`POST /tasks` 的 `accepted` 表示「已受理发布」，不是「已逐条 durable 落盘」。** 预检通过、批次号分配后即返回，逐条迁移在后台发布线程（§5.2）；进度用 `/state` 的 `counts` 看。
 
 **`READY` 为 false 时返回 503** —— 扫描完成前脚本会把半份数据当全部。
-
-#### `POST /internal/activate`
-
-第二个进程（被通知唤起）把 `batchId` 交给已开窗口。**不新造通道** —— 已经有端口、token、JSON 契约。
-
-```json
-{ "batchId": "b7d21f04" }
-```
-
-成功 `204`。只做「激活窗口 + 可选筛选」，不改数据、不花钱。
-
-备选（命名管道 / LocalSocket）都要两套平台实现加自定义协议，零收益。
 
 ### 9.2 错误码
 
@@ -3837,28 +3768,27 @@ fn 写失败后暂停队列() {
 
 ```bash
 node scripts/probe.mjs \
-  --file crates/link-core/src/queue/state.rs \
-  --find '<正确实现>' --replace '<写坏>' \
-  --run 'cargo test --workspace' \
+  --file src-tauri/src/domain/status.rs \
+  --find 'can_delete: true,' --replace 'can_delete: false,' \
+  --run 'cd src-tauri && cargo test --lib domain::status' \
   --expect-exit 101 \
-  --expect-out '某个该红的用例名'
+  --expect-out 'test result: FAILED'
 ```
 
 注入 → 跑 → 精确断言 → **无条件还原**。四条保命机制：journal 兜底、注入点唯一、还原自校验、并发编辑守卫。
 
 `cargo test` 失败退出码是 **101**，不是 1。
 
-### 11.7 提交门禁
+### 11.7 提交前自检
 
-push 前必须跑：
+push 前人工跑：
 
 ```bash
-cargo test --workspace
-node --check ui/app.js
-node --test ui/tests
+cd src-tauri && cargo test
+npm run build
 ```
 
-`.githooks/pre-push` + `git config core.hooksPath .githooks`。不引 husky。
+仓库不设置 pre-push hook：ADR-0009 禁会绕路的阻断闸；事实检查只输出事实、不进门禁。
 
 ---
 
@@ -3917,22 +3847,18 @@ loop {
 
 | 平台 | 命令 | 产出 |
 |---|---|---|
-| Windows | `make win` | `link-video.exe` |
-| macOS | `make app` | `link-video.app` |
+| Windows | `npm run tauri build` | 按 `tauri.conf.json` 的 bundle 配置产出 |
+| macOS | `npm run tauri build` | 按 `tauri.conf.json` 的 bundle 配置产出 |
 
-### 13.1 不用 tauri-cli
+### 13.1 用 Tauri CLI
 
-`cargo tauri build` 要额外装 CLI（一棵不轻的依赖树），而本工具只需要一个 `.app` 外壳 —— 前端资源编译期已嵌入。
+`@tauri-apps/cli` 已在 `devDependencies`，`npm run tauri build` 是唯一打包入口；不另建 Makefile。前端资源编译期已嵌入。P6 若要固定产物名 / 签名，只改 `tauri.conf.json` 或增加 `package.json` script。
 
-### 13.2 Windows 必须 pwsh 7
+### 13.2 改过 `src/` 必须重新构建 / 打包
 
-脚本是 UTF-8 **无 BOM**，`powershell` 5.1 按 GBK 解码 ⇒ 中文乱码、括号错位。
+前端是**编译期**嵌入的；`npm run build` 或 `npm run tauri build` 会重建 `dist/`。
 
-### 13.3 改过 ui/ 必须重新打包
-
-前端是**编译期**嵌入的。
-
-### 13.4 供应链
+### 13.3 供应链
 
 | 项 | 决定 |
 |---|---|
@@ -4287,11 +4213,9 @@ pub fn recover(r: &TaskRecord) -> Action {
 ## 16. 验证命令
 
 ```bash
-cargo test --workspace      # 失败退出码 101
-node --check ui/app.js
-node --test ui/tests
-make win                    # Windows 打包，需 pwsh 7
-make app                    # macOS 打包
+cd src-tauri && cargo test   # 失败退出码 101
+npm run build                # tsc + vite build
+npm run tauri build          # 打包，P6 交付时使用
 ```
 
 **编译不是测试。** 全绿只证明「和上次一样」。

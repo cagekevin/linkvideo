@@ -2,6 +2,7 @@
 
 pub mod clock;
 pub mod fs;
+pub mod http;
 pub mod lock;
 pub mod log;
 pub mod root;

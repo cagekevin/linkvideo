@@ -66,6 +66,8 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 
 测试边界：Rust 纯逻辑写单测；React 只测组件行为和纯函数；跨层调用不在前端 mock 里断言，必须走真实 Tauri 窗口。
 
+Rust 测试的临时目录固定在 `src-tauri/target/test-tmp`（`adapters::test_support::TempDir`），不读系统 `%TEMP%` / `$TMPDIR`。测试不得依赖目录 ACL 或完整性级别；Windows 上也不要为跑测试去改机器设置。
+
 - Cover a change with the broadest test that reaches it. 纯逻辑（命名、价格、状态机、解析）在 Rust 侧写成单元测试（与源码同文件 `#[cfg(test)]` 或 `tests/`）；跨前端与 Rust 的调用做端到端验证。
 - Test behavior at the boundary that owns it: the exported Tauri command, the Rust module, the React component. A test that breaks under a behavior-preserving refactor is pinned to the implementation; move it to that boundary.
 - Before adding a test, name the regression that makes it fail, and confirm no type, schema, lint rule, or existing test already catches it. Each contract has one owning test; extend its table of cases rather than adding a near-copy.

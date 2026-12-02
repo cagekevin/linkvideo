@@ -6,16 +6,23 @@ use std::sync::Arc;
 
 use crate::adapters::clock::{Clock, RealClock};
 use crate::adapters::fs::{cleanup_orphan_tmp, long_path};
+use crate::adapters::http::Http;
 use crate::adapters::lock::FileLock;
 use crate::adapters::log::{Level, LogSink};
 use crate::adapters::root::choose_root;
+use crate::app::catalog::CatalogStore;
 use crate::app::config::ConfigStore;
 use crate::app::events::Events;
 use crate::app::records::{self, AppState, BootLoad, SkippedRecord};
+use crate::domain::catalog::effective_models;
 use crate::domain::problem::Problem;
 
 pub struct Boot {
     pub state: AppState,
+    /// 目录的持有者；后台刷新与 P4 都只经它读写。
+    pub(crate) catalog: Arc<CatalogStore>,
+    /// 当前白名单；改白名单后必须用新 codes 调 `refresh(force = true)`。
+    pub(crate) catalog_codes: Vec<String>,
     /// 启动时被跳过的记录。诊断的唯一载体，不再由别的模块二次扫描推导。
     pub skipped: Vec<SkippedRecord>,
     _lock: FileLock,
@@ -55,7 +62,8 @@ impl BootFailure {
 pub fn boot() -> Result<Boot, BootFailure> {
     let candidates = root_candidates();
     let root = resolve_root(&candidates)?;
-    boot_at(&root)
+    let env_models = std::env::var("LINK_VIDEO_MODELS").ok();
+    boot_at_with_env(&root, env_models.as_deref())
 }
 
 /// 生产与测试共用 root 探测；失败列出全部候选路径，退出码 2。
@@ -79,8 +87,12 @@ pub fn resolve_root(candidates: &[PathBuf]) -> Result<PathBuf, BootFailure> {
     })
 }
 
-/// 测试入口：不探测 root，直接按写死顺序启动。
+/// 测试入口：不探测 root、不读 env，直接按写死顺序启动。
 pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
+    boot_at_with_env(root, None)
+}
+
+fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootFailure> {
     let now = RealClock.wall_ms();
     let data_dir = root.join("data");
     let logs_dir = root.join("logs");
@@ -144,6 +156,28 @@ pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
     let config =
         ConfigStore::load(root).map_err(|problem| BootFailure::new("config", problem, 7))?;
 
+    let models = config.get();
+    let whitelist = effective_models(&models.models, env_models, now).map_err(|problems| {
+        let detail = problems
+            .iter()
+            .map(|problem| problem.message.as_str())
+            .collect::<Vec<_>>()
+            .join("；");
+        let message = if detail.is_empty() {
+            "没有任何有效模型".to_string()
+        } else {
+            format!("没有任何有效模型：{detail}")
+        };
+        BootFailure::new("models", Problem::invalid_at(now, message), 5)
+    })?;
+    let catalog_codes = whitelist.codes.clone();
+    let catalog = Arc::new(CatalogStore::new(
+        root,
+        Arc::new(Http::new()),
+        Arc::new(RealClock),
+        &catalog_codes,
+    ));
+
     let state = AppState::new(
         root.to_path_buf(),
         config,
@@ -156,6 +190,8 @@ pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
 
     Ok(Boot {
         state,
+        catalog,
+        catalog_codes,
         skipped: report.skipped,
         _lock: lock,
     })
@@ -289,6 +325,25 @@ mod tests {
                 .all(|record| record.state_since_mono.is_none())
         );
         assert_eq!(second.state.snapshot.load().len(), 2);
+    }
+
+    #[test]
+    fn empty_effective_models_blocks_boot() {
+        let dir = TempDir::new("boot-models-empty");
+
+        let failure = boot_at_with_env(dir.path(), Some(" , ")).err().unwrap();
+
+        assert_eq!((failure.step, failure.exit_code), ("models", 5));
+        assert!(failure.report().contains("没有任何有效模型"));
+    }
+
+    #[test]
+    fn env_models_replace_config_whitelist() {
+        let dir = TempDir::new("boot-models-env");
+
+        let boot = boot_at_with_env(dir.path(), Some("seed, SEED_V25")).unwrap();
+
+        assert_eq!(boot.catalog_codes, vec!["SEED", "SEED_V25"]);
     }
 
     #[test]

@@ -63,9 +63,11 @@ fn live_get_matches_saved_shape() {
         .text()
         .expect("读取响应失败");
 
-    let payload: Value = serde_json::from_str(&body).expect("上游不是 JSON");
-    assert_eq!(payload["code"], 200);
-    let rows = payload["data"].as_array().expect("data 不是数组");
+    let live: Value = serde_json::from_str(&body).expect("上游不是 JSON");
+    let saved: Value = serde_json::from_str(LIVE).expect("fixture 不是 JSON");
+    assert_eq!(without_trace(live.clone()), without_trace(saved), "上游结构变了：重抓 fixture；traceId 不参与比较");
+    assert_eq!(live["code"], 200);
+    let rows = live["data"].as_array().expect("data 不是数组");
     assert_eq!(rows.len(), 13);
     let codes: Vec<&str> = rows
         .iter()
@@ -74,4 +76,12 @@ fn live_get_matches_saved_shape() {
     for expected in ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"] {
         assert!(codes.contains(&expected), "缺 {expected}");
     }
+}
+
+/// 上游每次都换 `traceId`，它不是目录内容；比较前删掉。
+fn without_trace(mut payload: Value) -> Value {
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("traceId");
+    }
+    payload
 }

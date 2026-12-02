@@ -1,6 +1,8 @@
-//! 任务状态与 11 行状态表。wire、能力布尔、槽位都只从 TABLE 取。
+//! 任务状态与 11 行状态表。wire、槽位、终态、job 只从 TABLE 取；动作由 `actions()` 从事实算。
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::domain::record::TaskRecord;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskStatus {
@@ -34,14 +36,51 @@ pub struct StatusRow {
     pub terminal: bool,
     pub job: Option<Job>,
     pub priority: u32,
+}
+
+/// 用户能点什么。它是派生真相，不进状态表。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Actions {
     pub can_edit: bool,
     pub can_delete: bool,
-    pub can_retry: bool,
-    pub can_redownload: bool,
     pub can_load_into_editor: bool,
     pub can_play: bool,
-    pub can_relocate: bool,
+    pub can_open_folder: bool,
+    pub can_save_to_library: bool,
+    pub can_download: bool,
+    pub can_retry: bool,
     pub can_mark_lost: bool,
+}
+
+fn expects_video(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Done
+            | TaskStatus::DownloadFailed
+            | TaskStatus::NoArtifact
+            | TaskStatus::Failed
+            | TaskStatus::Expired
+    )
+}
+
+/// 动作只由事实决定：本地文件在不在、有没有 `task_id`、是不是终态、是不是待发。
+/// `files_present` 由调用方一次算好传进来，`domain` 不碰文件系统。
+pub fn actions(record: &TaskRecord, files_present: bool, _now: u64) -> Actions {
+    let draft = record.status == TaskStatus::Draft;
+    let missing_video = expects_video(record.status) && !files_present;
+    let has_file = files_present && record.status == TaskStatus::Done;
+
+    Actions {
+        can_edit: draft,
+        can_delete: true,
+        can_load_into_editor: has_file,
+        can_play: has_file,
+        can_open_folder: has_file,
+        can_save_to_library: has_file,
+        can_download: missing_video && record.task_id.is_some(),
+        can_retry: missing_video,
+        can_mark_lost: missing_video,
+    }
 }
 
 /// 11 个状态的唯一属性表。加载顺序、界面、接口、日志都从这里取。
@@ -54,14 +93,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: None,
         priority: 0,
-        can_edit: true,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Pending,
@@ -71,14 +102,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: Some(Job::Submit),
         priority: 2,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Submitting,
@@ -88,14 +111,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: None,
         priority: 99,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Running,
@@ -105,14 +120,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: Some(Job::Recheck),
         priority: 1,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Timeout,
@@ -122,14 +129,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: Some(Job::Recheck),
         priority: 0,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Unresolved,
@@ -139,14 +138,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: Some(Job::RecheckFinal),
         priority: 3,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::DownloadFailed,
@@ -156,14 +147,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: false,
         job: Some(Job::Redownload),
         priority: 4,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: true,
-        can_load_into_editor: false,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Done,
@@ -173,14 +156,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: true,
         job: None,
         priority: 99,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: true,
-        can_load_into_editor: true,
-        can_play: true,
-        can_relocate: true,
-        can_mark_lost: true,
     },
     StatusRow {
         status: TaskStatus::NoArtifact,
@@ -190,14 +165,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: true,
         job: None,
         priority: 99,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: true,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Failed,
@@ -207,14 +174,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: true,
         job: None,
         priority: 99,
-        can_edit: false,
-        can_delete: true,
-        can_retry: true,
-        can_redownload: false,
-        can_load_into_editor: true,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
     StatusRow {
         status: TaskStatus::Expired,
@@ -224,14 +183,6 @@ pub const TABLE: [StatusRow; 11] = [
         terminal: true,
         job: None,
         priority: 99,
-        can_edit: false,
-        can_delete: true,
-        can_retry: false,
-        can_redownload: false,
-        can_load_into_editor: true,
-        can_play: false,
-        can_relocate: false,
-        can_mark_lost: false,
     },
 ];
 
@@ -370,5 +321,45 @@ mod tests {
             TaskStatus::NoArtifact
         );
         assert!(serde_json::from_str::<TaskStatus>("\"downloadFailed\"").is_err());
+    }
+
+    fn record(status: TaskStatus, task_id: Option<&str>) -> TaskRecord {
+        let mut record: TaskRecord =
+            serde_json::from_str(include_str!("../../tests/fixtures/record.json")).unwrap();
+        record.status = status;
+        record.task_id = task_id.map(str::to_string);
+        record
+    }
+
+    #[test]
+    fn actions_come_from_facts_not_status() {
+        let with_file = actions(&record(TaskStatus::Done, Some("2127604932748652544")), true, 0);
+        assert!(with_file.can_play);
+        assert!(with_file.can_open_folder);
+        assert!(with_file.can_save_to_library);
+        assert!(with_file.can_load_into_editor);
+        assert!(with_file.can_delete);
+        assert!(!with_file.can_download);
+        assert!(!with_file.can_retry);
+        assert!(!with_file.can_mark_lost);
+
+        let missing_file = actions(&record(TaskStatus::Done, Some("2127604932748652544")), false, 0);
+        assert!(missing_file.can_download);
+        assert!(missing_file.can_retry);
+        assert!(missing_file.can_mark_lost);
+        assert!(!missing_file.can_play);
+
+        let failed_without_task = actions(&record(TaskStatus::Failed, None), false, 0);
+        assert!(failed_without_task.can_retry, "重试按参数重发，不需要 task_id");
+        assert!(!failed_without_task.can_download, "没有 task_id 就不能补下载");
+
+        let draft = actions(&record(TaskStatus::Draft, None), false, 0);
+        assert!(draft.can_edit);
+        assert!(!draft.can_retry);
+        assert!(!draft.can_download);
+
+        let running = actions(&record(TaskStatus::Running, Some("2127604932748652544")), false, 0);
+        assert!(!running.can_retry, "还在生成中不提供重试");
+        assert!(!running.can_download, "还没到产物阶段不提供下载");
     }
 }

@@ -128,6 +128,70 @@ fn duplicate_upstream_code_uses_first_row() {
 }
 
 #[test]
+fn live_ref_image_count_and_support_voice_have_stable_json_types() {
+    let payload: serde_json::Value = serde_json::from_str(LIVE).unwrap();
+    let rows = payload["data"].as_array().unwrap();
+
+    for row in rows {
+        let code = row["code"].as_str().unwrap();
+        assert!(
+            row["refImageCount"].is_u64(),
+            "{code} 的 refImageCount 不是 JSON number"
+        );
+        assert!(
+            row["supportVoice"].is_boolean(),
+            "{code} 的 supportVoice 不是 JSON boolean"
+        );
+    }
+}
+
+#[test]
+fn non_native_ref_image_count_and_voice_types_are_unavailable() {
+    let mut string_count = full_row("SEED_MINI");
+    string_count["refImageCount"] = json!("9");
+    let mut numeric_voice = full_row("SEED_V25");
+    numeric_voice["supportVoice"] = json!(1);
+    let payload = body(json!([string_count, numeric_voice]));
+
+    let catalog = parse_catalog(
+        &payload,
+        &["SEED_MINI".to_string(), "SEED_V25".to_string()],
+        0,
+        0,
+    )
+    .unwrap();
+
+    let reasons: Vec<&str> = catalog
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            ModelEntry::Unavailable { reason, .. } => reason.as_str(),
+            other => panic!("应 Unavailable: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        vec!["字段不完整：参考图数量无法识别", "voice 支持类型无法识别"]
+    );
+}
+
+#[test]
+fn first_bad_duplicate_row_is_not_overwritten_by_later_good_row() {
+    let mut bad = full_row("SEED_MINI");
+    bad.as_object_mut().unwrap().remove("supportedResolutions");
+    let payload = body(json!([bad, full_row("SEED_MINI")]));
+
+    let catalog = parse_catalog(&payload, &["SEED_MINI".to_string()], 0, 0).unwrap();
+
+    match &catalog.entries[0] {
+        ModelEntry::Unavailable { reason, .. } => {
+            assert_eq!(reason, "字段不完整：缺少分辨率");
+        }
+        other => panic!("第一条坏不能被第二条好覆盖: {other:?}"),
+    }
+}
+
+#[test]
 fn all_unavailable_is_still_ok() {
     let payload = body(json!([full_row("SEED")]));
     let codes = vec!["SEED_MINI".to_string(), "SEED_V25".to_string()];

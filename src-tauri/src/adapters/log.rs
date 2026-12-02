@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adapters::fs::long_path;
@@ -28,7 +28,12 @@ impl Level {
     }
 }
 
+#[derive(Clone)]
 pub struct LogSink {
+    inner: Arc<LogInner>,
+}
+
+struct LogInner {
     path: PathBuf,
     file: Mutex<Option<File>>,
     disabled: bool,
@@ -37,33 +42,37 @@ pub struct LogSink {
 impl LogSink {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
-            path: long_path(&path.into()),
-            file: Mutex::new(None),
-            disabled: false,
+            inner: Arc::new(LogInner {
+                path: long_path(&path.into()),
+                file: Mutex::new(None),
+                disabled: false,
+            }),
         }
     }
 
     /// 日志文件打不开时的真正 no-op：不建文件、不重试、每行直接丢弃。
     pub fn disabled() -> Self {
         Self {
-            path: PathBuf::new(),
-            file: Mutex::new(None),
-            disabled: true,
+            inner: Arc::new(LogInner {
+                path: PathBuf::new(),
+                file: Mutex::new(None),
+                disabled: true,
+            }),
         }
     }
 
     pub fn line(&self, level: Level, code: &str, event: &str, fields: &[(&str, &str)]) {
-        if self.disabled {
+        if self.inner.disabled {
             return;
         }
 
         let text = format_line(level, code, event, fields);
 
-        let Ok(mut guard) = self.file.lock() else {
+        let Ok(mut guard) = self.inner.file.lock() else {
             return;
         };
         if guard.is_none() {
-            *guard = open_log(&self.path).ok();
+            *guard = open_log(&self.inner.path).ok();
         }
 
         let needs_rotation = guard
@@ -73,10 +82,10 @@ impl LogSink {
             .unwrap_or(false);
         if needs_rotation {
             *guard = None;
-            let backup = rotated_path(&self.path);
+            let backup = rotated_path(&self.inner.path);
             let _ = fs::remove_file(&backup);
-            let _ = fs::rename(&self.path, &backup);
-            *guard = open_log(&self.path).ok();
+            let _ = fs::rename(&self.inner.path, &backup);
+            *guard = open_log(&self.inner.path).ok();
         }
 
         let Some(file) = guard.as_mut() else {
@@ -136,6 +145,7 @@ fn allowed_fields(event: &str) -> &'static [&'static str] {
         "read_failed" => &["detail"],
         "parse_failed" => &["detail"],
         "cleanup" => &["detail"],
+        "cache" => &["detail"],
         _ => &[],
     }
 }

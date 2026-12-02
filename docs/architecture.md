@@ -18,7 +18,8 @@
 | 快照            | 进程内只读全量视图（索引 + 指针级读视图）     | `Snapshot` 的 `load` / `get` / `upsert` / `merge` / `remove` / `replace_all`；`AppState::load_all` 只从 `logs/` 重读出报告（不装快照、不动水位） | 绕过 `Snapshot` 直接改内存；另建第二份任务表；在 `snapshot.rs` 之外持有 `Arc<Vec<Arc<TaskRecord>>>` | 出现第二个顺序视图或第二个 `by_id`/`order`；直接改内部 `RwLock`；写路径不经过 `upsert`/`merge`/`remove` |
 | 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `records::write_locked` 落盘前校验 | 直接给 `status` 赋值                                    | `write_locked` 之外出现状态赋值；日志里出现非法迁移或回退 |
 | 定价            | 一次发布或一条任务花多少点                   | P1 起：`price()`                                     | UI 和命令层算价                                         | `price()` 之外出现价格计算；报价与 `spent` 不一致          |
-| 出网            | 一切上游 HTTP 请求                           | P1 起：`http` 模块                                   | 其他代码建 client、直接 `reqwest`                       | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 有命中   |
+| 出网            | 一切上游 HTTP 请求                           | `adapters::http::Http`（实现 `CatalogTransport`，唯一 `reqwest::blocking::Client`） | 其他代码建 client、直接 `reqwest`、加第二个端点          | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 只命中 `adapters/http.rs` |
+| 目录            | 上游能力的带过期缓存与白名单视图             | `CatalogStore::new` / `snapshot` / `refresh`；解析是纯函数 `parse_catalog` | 其他代码发目录 GET、读写 `data/cache/catalog.json`、硬编码模型能力或价格；把目录当任务真值 | `reqwest::` 在 `adapters/http.rs` 之外；`catalog.json` 在 `app/catalog.rs` 之外被打开；出现第二份模型能力表 |
 | 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
 | 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（当前空骨架，未注册命令）     | 组件直接 `invoke` / `listen`；别处注册命令              | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
 | 配置            | 应用配置与默认值的读写                       | `ConfigStore`（`load` / `get` / `save` / `reload`）  | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `ConfigStore` 之外被打开；两套默认值或两个写入口 |
@@ -55,7 +56,7 @@
 
 ## 分层
 
-当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`run()` 在 `tauri::Builder` 之前调 `boot()`，并持有返回的 `Boot`（内含 `AppState` 与 `FileLock`）直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore` 与当前白名单；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前调 `boot()`，并持有返回的 `Boot`（内含 `AppState`、`CatalogStore` 与 `FileLock`）直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -90,14 +91,14 @@
 domain ◀── app ──▶ adapters
 ```
 
-`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `lock` / `log` / `root`；HTTP 端口还没写，依赖到 P1 起再补。
+`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `http` / `lock` / `log` / `root`；`http` 是唯一出网点，其他适配器不联网。
 
 （允许谁 import 谁；反过来会坏在哪。只写会被违反的那几条。）
 
 | 允许                                        | 反过来 / 越级会坏在哪                                              |
 | ------------------------------------------- | ------------------------------------------------------------------ |
 | `app/` → `domain/`                          | 领域引应用层：纯规则带上运行时依赖，无法单测                        |
-| `app/` → `adapters`（`clock` / `fs` / `lock` / `log` / `root`） | 适配器反向引 `app/` / `domain/`：外界依赖反向决定业务，测试无法替换 |
+| `app/` → `adapters`（`clock` / `fs` / `http` / `lock` / `log` / `root`） | 适配器反向引 `app/` / `domain/`：外界依赖反向决定业务，测试无法替换 |
 | `domain/` → 标准库与领域值类型               | 领域引 Tauri / HTTP / fs：纯逻辑带上运行时依赖，无法单测、无法换壳  |
 | `commands/` → `app/`（P4 起，当前为空骨架）  | 命令调领域或适配器：绕过服务编排与校验，入口各写一套                |
 
@@ -138,6 +139,7 @@ domain ◀── app ──▶ adapters
 4. **长命令。** `import`、`plan`、`publish`、`recover` 进入 `commands/` 后立即 `spawn_blocking` 或入队返回；进度走 `publish:progress` 等事件，最终结果由后续 `get_state` 对齐。发布可乐观清空待发，任务中心必须用后端返回的 id 和状态，不本地先标“已发布”。
 5. **落盘与通知。** 应用服务更新 `AppState` 并写 `logs/`，成功后才发事件；写失败不更新投影，错误经命令边界映射成 `AppError` 返回，状态停在失败前。
 6. **失败分界。** 参数错误停在命令边界；领域规则拒绝停在应用服务；IO / 网络错误由适配器返回给服务，不把原始错误穿透到 UI。
+7. **目录。** 启动先读 `data/cache/catalog.json`，坏缓存只进 `problems`、不阻断；窗口起来后后台 `refresh(force = true)` 一次，成功替换并清 `problems`、失败保留旧目录。读目录只走 `CatalogStore::snapshot()`；零可用是有效目录（`entries` 全是 `Unavailable`），不是拉取失败。
 
 ## 运行与部署
 

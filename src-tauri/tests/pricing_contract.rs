@@ -35,7 +35,6 @@ fn plan(model: &Model, resolution: &str, duration: u32, voice: bool) -> Plan {
         ratio: "9:16".to_string(),
         duration,
         prompt: "测试".to_string(),
-        images: vec![],
         voice,
     }
 }
@@ -44,36 +43,52 @@ fn pricing_from(text: &str) -> Pricing {
     Pricing::from_json(&serde_json::from_str(text).unwrap()).unwrap()
 }
 
+const EXPECTATIONS: &str = include_str!("fixtures/catalog/pricing_expectations.json");
+
+fn assert_expectations(group: &str, fixture: &str) {
+    let model = model_with(group, pricing_from(fixture));
+    let catalog = catalog_with(model.clone());
+    let table: serde_json::Value = serde_json::from_str(EXPECTATIONS).unwrap();
+    let cases = table[group]
+        .as_array()
+        .unwrap_or_else(|| panic!("pricing_expectations.json 缺 {group}"));
+    assert!(!cases.is_empty(), "{group} 没有期望价");
+
+    for case in cases {
+        let resolution = case["resolution"].as_str().unwrap();
+        let duration = case["duration"].as_u64().unwrap() as u32;
+        let voice = case["voice"].as_bool().unwrap();
+        let expected = case["price"].as_u64().unwrap() as u32;
+        assert_eq!(
+            price(&plan(&model, resolution, duration, voice), &catalog, 0).unwrap(),
+            expected,
+            "{group}: {resolution} {duration}s voice={voice}"
+        );
+    }
+}
+
 #[test]
 fn flat_pricing_ignores_duration_and_voice() {
-    let pricing = pricing_from(include_str!("fixtures/catalog/pricing_flat.json"));
-    let model = model_with("FLAT", pricing);
-    let catalog = catalog_with(model.clone());
-
-    assert_eq!(price(&plan(&model, "720P", 5, false), &catalog, 0).unwrap(), 100);
-    assert_eq!(price(&plan(&model, "720P", 10, true), &catalog, 0).unwrap(), 100);
-    assert_eq!(price(&plan(&model, "1080P", 5, false), &catalog, 0).unwrap(), 200);
+    assert_expectations(
+        "flat",
+        include_str!("fixtures/catalog/pricing_flat.json"),
+    );
 }
 
 #[test]
 fn by_voice_pricing_selects_table_by_voice() {
-    let pricing = pricing_from(include_str!("fixtures/catalog/pricing_by_voice.json"));
-    let model = model_with("VOICE", pricing);
-    let catalog = catalog_with(model.clone());
-
-    assert_eq!(price(&plan(&model, "720P", 5, false), &catalog, 0).unwrap(), 150);
-    assert_eq!(price(&plan(&model, "720P", 5, true), &catalog, 0).unwrap(), 200);
-    assert_eq!(price(&plan(&model, "720P", 10, false), &catalog, 0).unwrap(), 300);
+    assert_expectations(
+        "byVoice",
+        include_str!("fixtures/catalog/pricing_by_voice.json"),
+    );
 }
 
 #[test]
 fn by_duration_pricing_matches_resolution_and_seconds() {
-    let pricing = pricing_from(include_str!("fixtures/catalog/pricing_by_duration.json"));
-    let model = model_with("DUR", pricing);
-    let catalog = catalog_with(model.clone());
-
-    assert_eq!(price(&plan(&model, "720P", 5, false), &catalog, 0).unwrap(), 70);
-    assert_eq!(price(&plan(&model, "1080P", 10, true), &catalog, 0).unwrap(), 340);
+    assert_expectations(
+        "byDuration",
+        include_str!("fixtures/catalog/pricing_by_duration.json"),
+    );
 }
 
 #[test]
