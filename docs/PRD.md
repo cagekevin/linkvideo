@@ -993,7 +993,7 @@ key 无效时不会让 30 条各失败一遍：
 
 **「已失效」只在上游明确说任务不存在时出现** —— 网络抖动、服务端 5xx、401/403 都不算，那些会照常重试或暂停。
 
-**已完成 / 下载失败 / 无产物 / 失败 / 已失效这类本该有视频的记录，本地文件不在时，都显示破视频并给「下载 / 重试 / 标记为丢失」；这和上游任务号还在不在无关。**
+**已完成 / 下载失败 / 无产物 / 失败 / 已失效这类本该有视频的记录，本地文件不在时，都显示破视频并给「下载 / 重试」；这和上游任务号还在不在无关。**
 
 ---
 
@@ -1527,6 +1527,7 @@ Authorization: Bearer <token>
 | `tasks[].files[].absPath` | 绝对路径，供播放器与「打开文件夹」用；`path` 为空时为 `null` |
 | `tasks[].timeoutCount` | 累计超时次数。**判断「是否超过时」看它，不看 `status`**：超时后回到生成中会重置 `stateSinceWall` |
 | `tasks[].actions` | 这条现在能做什么：`canPlay` / `canOpenFolder` / `canLoadIntoEditor` / `canSaveToLibrary` / `canDownload` / `canRetry` / `canDelete` / `canEdit`。界面只渲染，不自己按状态推 |
+| `tasks[].lost` | 遗留字段：没有写入口（「标记为丢失」已删），新记录恒为 `false`，旧数据可能是 `true`。不要读它做判断 |
 | `tasks[].unitCost` | 最后一次尝试的单价 |
 | `tasks[].spent` | 这条累计花了多少（重试会累加） |
 

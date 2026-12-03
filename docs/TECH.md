@@ -403,7 +403,7 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
 
 - `can_edit` = 待发；`can_delete` = 所有状态单条可删。
 - 有片（`Done` 且 `files_present`）：播放 / 打开文件夹 / 载入编辑区 / 存素材库。
-- 没片（`Done` / `DownloadFailed` / `NoArtifact` / `Failed` / `Expired` 且本地文件不在）：下载 / 重试 / 标记为丢失；`can_download` 还要有 `task_id`，重试不需要。
+- 没片（`Done` / `DownloadFailed` / `NoArtifact` / `Failed` / `Expired` 且本地文件不在）：下载 / 重试；`can_download` 还要有 `task_id`，重试不需要。
 - 运行中（`Running` / `Timeout` / `Unresolved` / `Submitting` / `Pending`）不提供下载和重试，避免重复提交。
 
 **`can_transition` 是白名单** —— 不在表里的迁移一律拒绝。`write()` 落盘前查一次，非法迁移返回 `Problem::internal`。
