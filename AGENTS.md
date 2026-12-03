@@ -40,4 +40,4 @@ link-video 是 Tauri 2 桌面应用：React/TSX 前端 + Rust 后端，由官方
 
 - [docs/conventions.md](docs/conventions.md) — 技术约定：目录、命令、编码规则、测试分层。
 - [docs/governance.md](docs/governance.md) — 制度资产：文档体系分层、ADR 与债务账本怎么维护。
-- 产品行为见 `docs/PRD.md`，技术设计见 `docs/TECH.md`，文档冲突时谁赢见 `docs/README.md`。
+- 产品行为见 `docs/PRD.md`，结构与不变量见 `docs/architecture.md`，文档冲突时谁赢见 `docs/README.md`。

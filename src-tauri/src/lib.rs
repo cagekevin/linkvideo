@@ -91,6 +91,8 @@ const APP_NAME: &str = "link-video";
 
 pub fn run() {
     // 单实例判定放在最前（plan 10 §0.3 ①）：判的是「本 app 有没有实例」，与 exe 放哪无关。
+    // **必须早于建窗口**：WebView2 在 `setup` 之前创建，两个实例撞上时是 WebView2 先失败，
+    // 表现出来是 Tauri panic + 闪退，而不是「第二个窗口没开」。
     // 第二实例不是错误 —— 把已有窗口叫到前面（必要时问一句结束卡死的），然后 exit(0)。
     let _instance = match adapters::instance::acquire(APP_NAME) {
         Ok(guard) => guard,

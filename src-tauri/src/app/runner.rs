@@ -159,7 +159,7 @@ pub struct Runner {
     core: Arc<Mutex<Core>>,
     /// 与 `core` 配对：`in_flight` 清空时唤醒 `wait_idle`。
     idle: Arc<Condvar>,
-    /// 上传逐张、进程内串行（TECH §5.3）：`uploadByBase64` 峰值 ≈ 4N。
+    /// 上传逐张、进程内串行：`uploadByBase64` 峰值 ≈ 4N。
     upload_lock: Mutex<()>,
     memory: Arc<dyn MemoryProbe>,
     /// 上一轮是否因 RSS 暂停；只在翻转时记一次日志。
@@ -898,7 +898,7 @@ impl Runner {
             return;
         };
 
-        // 上传逐张、进程内串行（TECH §5.3）：拿不到锁就等，不重新入队。
+        // 上传逐张、进程内串行：拿不到锁就等，不重新入队。
         let _upload_guard = self
             .upload_lock
             .lock()
@@ -2990,7 +2990,7 @@ mod tests {
         assert_eq!(
             h.transport.max_uploading(),
             1,
-            "并发 10 条时必须串行上传（TECH §5.3）"
+            "并发 10 条时必须串行上传：峰值内存 ≈ 4N"
         );
         let running = h
             .state

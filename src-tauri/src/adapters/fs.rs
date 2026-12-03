@@ -157,7 +157,7 @@ pub fn cleanup_orphan_tmp(root: &Path) -> Vec<(PathBuf, io::Error)> {
 
 /// 删除输出目录下残留的 `*.part`（当前目录 + 一层日期子目录）。
 ///
-/// 启动时锁已持有、本进程还没开始下载，因此不按 mtime 留窗口（TECH §`.part` 清理的 1 小时
+/// 启动时锁已持有、本进程还没开始下载，因此不按 mtime 留窗口（原方案的 1 小时
 /// 前提是「可能有并发下载」，单实例锁下不成立）；崩溃后立刻重启也能清掉。
 /// 只扫一层，避免用户把输出目录设到更大的树时递归删掉别人的 `.part`。
 pub fn cleanup_part_files(dir: &Path) -> Vec<(PathBuf, io::Error)> {

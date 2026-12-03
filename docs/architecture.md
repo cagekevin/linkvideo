@@ -147,7 +147,7 @@ domain ◀── app ──▶ adapters
 - **写入口只有六个**：`create_draft` / `create_drafts` / `patch` / `delete` / `reorder_drafts` / `copy_draft`，**六个之外一个都不许加**；第七个必须证明前六个做不到，并同提交改本条。id 与 seq 只由 `AppState` 在写锁内分配（`Watermark { taken_ids, next_seq }` 与锁同体）。`patch` 带 `expected_status`（CAS），返回 `Option<TaskRecord>`：`Some` = 已落盘，`None` = 前置状态不符、什么都没写；`status` 非空时 `expected_status` 必须非空。`reorder_drafts` / `copy_draft` 只置换 `Draft` 自己的 seq，用 `write_locked(SeqScope::BatchChecked)` + 一次 `finish_batch`。违反时：`Change` 出现在 `records.rs` 之外，或 `pub fn` 写记录的函数数 ≠ 6，或状态迁移没带期望状态。
 - **记录带版本、严格解析**：`schemaVersion` 缺省按当前版本（2）读，**只认当前版本**，其它值一律 `unsupported_schema`；全部持久类型 `deny_unknown_fields`，未知字段进 `LoadReport.skipped`，不静默忽略。新增或删除持久字段必须同提交 bump 版本。违反时：`record_*_is_skipped` 系列测试变红，或缺省字段被静默补值。
 - **装载是唯一过滤点**：`load_boot` / `load_report` 共用一次遍历与 `parse_record`；`AppState::new` 只接收已过滤记录；日志只在启动处写一次（`records::log_skipped`）。违反时：`AppState::new` 里出现 `check_invariants`，或运行期重读时 `run.log` 增长。
-- **不变量读写共用**：`check_invariants` 同时是写门与读门，违反写不进盘、读进 `skipped`；`attempt_count <= attempts.len()`（不是相等）、时间戳有序。`Failed => error` 不是不变量（没有 PRD/TECH 依据）。违反时：`load_all_reports_inconsistent_record` 或 `write_rejects_inconsistent_record` 变红。
+- **不变量读写共用**：`check_invariants` 同时是写门与读门，违反写不进盘、读进 `skipped`；`attempt_count <= attempts.len()`（不是相等）、时间戳有序。`Failed => error` 不是不变量（没有 PRD 依据）。违反时：`load_all_reports_inconsistent_record` 或 `write_rejects_inconsistent_record` 变红。
 - **不可逆就 durable**：终态（`Done` / `NoArtifact` / `Failed` / `Expired`）、进入 `Running`、`task_id` / `batch_id` 走 fsync；draft 导入与中间态不 fsync（已知窗口）。「已持续」只经 `elapsed_since_state` 算，一律夹到非负。违反时：`durable_for_matrix` 与 `done_patch_uses_durable_write` 变红。
 
 ## 数据流

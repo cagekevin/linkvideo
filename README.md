@@ -3,7 +3,7 @@
 Tauri 2 桌面应用：React / TypeScript 前端 + Rust 后端。
 
 - 产品行为：`docs/PRD.md`
-- 技术设计与分层：`docs/TECH.md`
+- 技术设计与分层：`docs/architecture.md`
 - 工程约定：`docs/conventions.md`
 - 文档冲突时谁赢：`docs/README.md`
 

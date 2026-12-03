@@ -2,6 +2,13 @@
 //!
 //! 其他代码不许建 client、不许直接 `reqwest`。上游 JSON 字段名只出现在本文件，
 //! 执行器只读 typed 结果；业务码与 HTTP 状态在这里收敛成 `Fault`。
+//!
+//! 上游契约里最容易踩的四条（来自接口实测，不在上游文档里）：
+//!
+//! - 成功只看业务码 `code == 200` —— 整数与字符串两种形态都出现过，HTTP 2xx 不代表成功。
+//! - 目录 GET 不带鉴权，但请求头必须带 `Referer` 与浏览器 UA。
+//! - 建单的 `videoType` 要用目录里的 `api_code`，不是展示用的 `code`。
+//! - `imageUrl`（单张）与 `imageList`（多张）互斥，同一次只能出一个。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
