@@ -21,7 +21,11 @@
 | 出网            | 一切上游 HTTP 请求                           | `adapters::http::Http`（实现 `CatalogTransport`，唯一 `reqwest::blocking::Client`） | 其他代码建 client、直接 `reqwest`、加第二个端点          | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 只命中 `adapters/http.rs` |
 | 目录            | 上游能力的带过期缓存与白名单视图             | `CatalogStore::new` / `snapshot` / `refresh`；解析是纯函数 `parse_catalog` | 其他代码发目录 GET、读写 `data/cache/catalog.json`、硬编码模型能力或价格；把目录当任务真值 | `reqwest::` 在 `adapters/http.rs` 之外；`catalog.json` 在 `app/catalog.rs` 之外被打开；出现第二份模型能力表 |
 | 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
-| 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（`state` / `composer` / `drafts` / `tasks` / `settings`，共 21 条命令，全部在 `generate_handler!` 注册）；`src/api/` 是唯一调用封装 | 组件直接 `invoke` / `listen`；别处注册命令；命令里写业务规则 | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
+| 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（`state` / `composer` / `drafts` / `tasks` / `settings` / `library` / `presets` / `transfer`，共 36 条命令，全部在 `generate_handler!` 注册）；`src/api/` 是唯一调用封装，文件框与拖放也在那里 | 组件直接 `invoke` / `listen` / `plugin-dialog`；别处注册命令；命令里写业务规则 | 出现 `invoke` / `listen` / `@tauri-apps/`（`src/api/` 之外）；命令未注册或前端调用不存在的命令 |
+| 素材库 | 目录即真相的素材池：扫描、复制、删除 | `app::library` 的 `scan` / `copy_into` / `remove` / `add`；`save_task_to_library` 归档产物 | 建索引 / 清单 / 引用计数；删除前检查引用；`data/library` 在 `library.rs` 之外被枚举 | `app/library.rs` 出现 `write_atomic` / `fs::write`（库目录只放素材，不放清单）；出现第二个 `read_dir(library)` |
+| 预设 | 单清单 + 每个预设一个素材子目录 | `app::presets::PresetStore` 的 `load` / `save` / `delete` / `apply`；清单原子写，坏清单备份后空列表启动 | 别处打开 `manifest.json`；引用任务记录；`assets` 存绝对路径 | `manifest.json` 在 `app/presets.rs` 之外被打开；`Preset` 里出现任务字段 |
+| 缩略图缓存 | 派生缓存，可随时整目录清空 | `app::thumbs::thumb`（唯一生成点）+ `app::thumbs::thumbs_for`；策略 `domain::cache::evict_plan`；fs `adapters::thumbs` | 第二个生成点；把解码结果进内存缓存；容量常量写在别处 | 两个 `THUMB_CACHE_MAX_*` 定义；`thumb(` 在 `app/thumbs.rs` 之外被调用 |
+| 转移格式 | `.jsonl` 的解析与序列化 | `domain::transfer::{parse_jsonl, format_jsonl}`；读文件 `adapters::transfer::read_lines`；落盘走 `AppState::create_drafts` | 导入自己写 `logs/`、自己造 id / seq；第二套素材校验（复用 `admit` / `collect`）；`read_to_string` 整文件读 | 出现第二个 jsonl 解析器；导入路径绕过 `create_drafts` |
 | 配置            | 应用配置与默认值的读写                       | `ConfigStore`（`load` / `get` / `save` / `reload`）  | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `ConfigStore` 之外被打开；两套默认值或两个写入口 |
 | 后台执行        | 唯一的任务调度与执行者                       | `Runner` 的 `start` / `publish` / `pause` / `resume` / `shutdown`；内部 `Scheduler` 是唯一算槽位与顺序的地方 | 第二个调度者；进程内槽位计数器；`in_flight` 落盘；worker 自己判断槽位 | `row(status).holds_slot` 之外出现槽位计数；`select_due` 之外出现任务挑选；`logs/` 里出现队列 |
 | 通知            | 完成 / 限流提醒的判定与发送                  | `app::notify` 的纯判定 + `NotifySink`；`record_batch` 是 `last_notified_batch` 唯一写者 | 组件或 worker 直接发系统通知；第二处写 `last_notified_batch`；通知读 `logs/` | `NotificationExt` 只出现在 `lib.rs`；`last_notified_batch` 在 `notify.rs` 之外被赋值 |
@@ -35,7 +39,7 @@
 
 | 放什么     | 例                                                                     |
 | ---------- | ---------------------------------------------------------------------- |
-| 前端       | `src/`、`public/`、`index.html`、`vite.config.ts`、`tsconfig.json`、`tsconfig.node.json` |
+| 前端       | `src/`、`index.html`、`vite.config.ts`、`vitest.config.ts`、`tsconfig.json`、`tsconfig.node.json` |
 | 后端       | `src-tauri/`                                                           |
 | 文档       | `docs/`、`daily/`、`README.md`、`AGENTS.md`                            |
 | 脚本       | `scripts/`、`setup.sh`                                                 |
@@ -59,7 +63,7 @@
 
 ## 分层
 
-当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 有五个模块、21 条命令，全部在 `lib.rs` 的 `generate_handler!` 注册；`src/api/` 已有 `types` / `commands` / `events` / `files` 四个文件，`invoke` / `listen` / `convertFileSrc` 只在这里出现；React 是 PRD 三区布局（左任务中心、右上编辑区、右下待发），只消费 `get_state` 快照与事件。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `notify` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view`；`domain` 新增 `naming`。`Runner` 内部是发布线程 + `Scheduler` + 最多 10 个 worker：`Scheduler` 每轮从快照算槽位与顺序，`in_flight` 只做进程内去重，`upload_lock` 保证上传串行；系统通知实现放在 `lib.rs`，`app::notify` 只依赖 `NotifySink`，`adapters::memory` 只提供 RSS 读数。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 有八个模块、36 条命令，全部在 `lib.rs` 的 `generate_handler!` 注册；`src/api/` 已有 `types` / `commands` / `events` / `files` 四个文件，`invoke` / `listen` / `convertFileSrc` 只在这里出现；React 是 PRD 三区布局（左任务中心、右上编辑区、右下待发），只消费 `get_state` 快照与事件。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `notify` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view` / `library` / `presets` / `thumbs` / `paste`（含 `gc`）；`domain` 现有 `naming` / `cache` / `transfer`。`Runner` 内部是发布线程 + `Scheduler` + 最多 10 个 worker：`Scheduler` 每轮从快照算槽位与顺序，`in_flight` 只做进程内去重，`upload_lock` 保证上传串行；系统通知实现放在 `lib.rs`，`app::notify` 只依赖 `NotifySink`，`adapters::memory` 只提供 RSS 读数。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -94,7 +98,7 @@
 domain ◀── app ──▶ adapters
 ```
 
-`commands/` 已注册 21 条命令，只做参数转换、调 `Service`、错误映射；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `memory` / `root`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON；`memory` 只读 RSS，不写任何东西。
+`commands/` 已注册 36 条命令，只做参数转换、调 `Service`、错误映射；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `memory` / `root` / `thumbs` / `transfer`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON；`memory` 只读 RSS，不写任何东西；`thumbs` 只碰缩略图目录，`transfer` 只读 `.jsonl`。
 
 （允许谁 import 谁；反过来会坏在哪。只写会被违反的那几条。）
 
@@ -123,8 +127,11 @@ domain ◀── app ──▶ adapters
 - 动作只有一个计算点：`app::view::actions`。违反时：`app` / `commands` 里出现 `can_*` 组合判断（允许 `view::actions(...)?.can_x` 单字段读），或 `domain::status::actions` 在 `view.rs` 之外被调用。
 - API Key 真源是 `data/.env`：`Http` 只存根、每次请求现读；唯一写入口是 `adapters::http::write_api_key`（原子写、保留其它行、Unix 0600）；任何投影、日志、事件只出 `hasApiKey`。违反时：`Http` 里出现 key 字段、出现第二处写 `.env`、或投影/日志里出现 `LINKFOX_API_KEY`。
 - 异常退出只有一份：`.running` 由生产入口 `boot_with_events` 先读后写，正常退出（`ExitRequested`）删；`abnormalExit` 由 `finish` 在 `recover` **之前**数 `Submitting` 得到，只由 `Service` 持有并投影。违反时：`boot_at` 写标记、或除 `Service` 之外第二次产出这两个数。
-- 播放只有一条路：`<video>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；真实输出根在 `setup` 里 `allow_directory`。违反时：组件里出现 `convertFileSrc`，或出现第二种本地视频加载方式。
+- 播放只有一条路：`<video>` / `<img>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；`setup` 里 `allow_directory` 四个目录（真实输出根、`data/library`、`data/cache/thumbs`、`data/paste`）。违反时：组件里出现 `convertFileSrc`，或出现第二种本地文件加载方式。
 - 任务中心只读派生：`tasks` 减去 `drafts` 的 id，分组只走 `lib/status.ts` 的 `stageOf`，颜色只走 `toneOf`。违反时：`src/features` 里出现 `status ===`，或前端自己维护第二份任务列表。
+- 素材库不建索引：`data/library/` 只在 `app/library.rs` 被枚举，目录里只有素材文件（`add` / `save_task` 复制进来的、用户丢进来的），没有任何程序生成的清单。违反时：`app/library.rs` 出现 `write_atomic` / `fs::write`；库目录出现 `.json` 清单。
+- 库条目能不能用只读 `usable`：`kind` 只决定占位图，`usable = kind == image` 由 Rust 给；前端不写 `kind === "image"` 判断可用性。违反时：`src/` 里出现 `kind ===` 的可用性判断（占位图 `switch` 不算）。
+- 缩略图一个生成点、一套容量判据：`app::thumbs::thumb` 是唯一生成者，`THUMB_CACHE_MAX_BYTES` / `THUMB_CACHE_MAX_FILES` / `THUMB_MAX_DECODE_PIXELS` 只在 `domain/cache.rs`。违反时：出现第二个生成函数或第二处常量；解码前没有像素上限。
 
 ### 地基不变量（2026-12-02 加固后）
 

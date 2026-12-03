@@ -1,16 +1,28 @@
 export * from "./types";
 export {
+  addToLibrary,
   applyDraftParams,
+  applyPreset,
+  clearThumbCache,
   copyDraft,
   createTasks,
   convergeParams,
+  deleteLibraryItem,
+  deletePreset,
   deleteTasks,
   downloadTask,
+  exportDrafts,
   getState,
+  importDrafts,
   inspectAssets,
+  libraryThumbs,
+  listLibrary,
+  listPresets,
+  loadExample,
   markTaskLost,
   openOutputDir,
   pasteImage,
+  previewRequest,
   publishDrafts,
   quote,
   quotePublish,
@@ -19,8 +31,13 @@ export {
   resumeQueue,
   retryTask,
   revealTask,
+  savePreset,
+  saveTaskToLibrary,
   setApiKey,
   updateDraft,
+  updateSettings,
 } from "./commands";
 export { CHANNELS, subscribeEvents, type Channel } from "./events";
 export { assetUrl } from "./files";
+export { pickDirectory, pickImages, pickJsonl, saveJsonl } from "./dialog";
+export { onFileDrop } from "./window";

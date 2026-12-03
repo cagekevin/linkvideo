@@ -2,9 +2,9 @@
 
 use serde_json::json;
 
-use tauri_app_lib::domain::catalog::{ModelEntry, effective_models, parse_catalog};
-use tauri_app_lib::domain::pricing::Pricing;
-use tauri_app_lib::domain::problem::ProblemKind;
+use link_video_lib::domain::catalog::{ModelEntry, effective_models, parse_catalog};
+use link_video_lib::domain::pricing::Pricing;
+use link_video_lib::domain::problem::ProblemKind;
 
 const LIVE: &str = include_str!("fixtures/catalog/live-2026-12-02.json");
 

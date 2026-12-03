@@ -29,14 +29,14 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 
 | Path                | Owns                                                                                                                                                                                  |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/`              | React 前端源码（TSX 组件、页面、样式），不含 `src/api/`；Vite 入口 `index.html`，静态资源在 `public/`                                                                                 |
+| `src/`              | React 前端源码（TSX 组件、页面、样式），不含 `src/api/`；Vite 入口 `index.html`。无 `public/`：图标源在各平台的 `src-tauri/icons/`，不放会打进 `dist` 的目录 |
 | `src/api/`          | TS 契约层：命令与事件的 TypeScript 类型、`invoke` / `listen` 的唯一封装                                                                                                                |
 | `src-tauri/src/`    | Rust 后端：`main.rs` 为入口，`lib.rs` 注册命令与插件；下分 `domain/`、`app/`、`adapters/`、`commands/`；不拆 `crates/link-core`，等真有第二个消费者再拆 |
 | `src-tauri/capabilities/` | 权限清单 `default.json`，定义窗口可用的 Tauri 权限（core、opener 等）                                                                                                         |
 | `src-tauri/tauri.conf.json` | Tauri 配置：productName、identifier、窗口、前端构建命令与 `frontendDist`（`../dist`）、打包图标                                                                             |
 | `src-tauri/Cargo.toml` | Rust 依赖（tauri、tauri-plugin-opener、serde 等）与 release profile                                                                                                                |
 | `vite.config.ts`    | Vite 配置（React 插件、开发端口 1420）                                                                                                                                                |
-| `package.json`      | 前端依赖与脚本：`dev` / `build` / `preview` / `tauri`                                                                                                                                  |
+| `package.json`      | 前端依赖与脚本：`dev` / `build` / `preview` / `tauri` / `test` / `typecheck`                                                                                                          |
 | `setup.sh`          | 一键安装：npm 装前端依赖 + 校验 Tauri CLI 与 Rust 工具链                                                                                                                              |
 | `docs`              | 项目记录：`PRD.md`、`TECH.md`、`conventions.md`、`governance.md`、`plan/`、`architecture.md`、`adr/`；`README.md` 说明冲突时谁赢                              |
 | `daily/架构日志`    | 区域日志、债务账本与索引（`scripts/arch-index.mjs` 生成）                                                                                                                             |

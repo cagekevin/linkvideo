@@ -1,11 +1,21 @@
-import { useEffect, useState } from "react";
-import { ArrowUpToLine, Copy, GripVertical, Inbox, Pencil, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowUpToLine,
+  Copy,
+  FileCode,
+  GripVertical,
+  Inbox,
+  Pencil,
+  Trash2,
+} from "lucide-react";
 import {
   copyDraft,
   deleteTasks,
+  previewRequest,
   publishDrafts,
   quotePublish,
   reorderDrafts,
+  type PreviewRequest,
   type Problem,
   type TaskView,
 } from "../../api";
@@ -17,6 +27,7 @@ import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/Toast";
 import { toneOf } from "../../lib/status";
 import { refresh } from "../../state/store";
+import { useWindowDrop } from "../composer/useWindowDrop";
 import { isSameOrder, moveId, moveToTop } from "./order";
 
 /**
@@ -34,6 +45,12 @@ export type DraftsPanelProps = {
   onEdit: (id: string) => void;
   /** 批量改参数复用编辑区的表单：把选中的 id 交给外层。 */
   onApplyParams: (ids: string[]) => void;
+  /** 导入：外层弹文件框、读文件、走 `import_drafts`。 */
+  onImport: () => void;
+  /** 拖进来的 `.jsonl`：路径直接交给外层，不在这里读文件。 */
+  onImportPath: (path: string) => void;
+  /** 导出：勾选优先，没勾选导全部（由外层决定 ids）。 */
+  onExport: (ids: string[]) => void;
 };
 
 export function DraftsPanel({
@@ -42,6 +59,9 @@ export function DraftsPanel({
   confirmBeforePublish,
   onEdit,
   onApplyParams,
+  onImport,
+  onImportPath,
+  onExport,
 }: DraftsPanelProps) {
   const toast = useToast();
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -49,10 +69,19 @@ export function DraftsPanel({
   const [dragging, setDragging] = useState<string | null>(null);
   const [over, setOver] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [publishOpen, setPublishOpen] = useState(false);
   const [publishTotal, setPublishTotal] = useState<number | null>(null);
   const [publishProblems, setPublishProblems] = useState<Problem[]>([]);
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<PreviewRequest | null>(null);
+
+  const panelRef = useRef<HTMLDivElement>(null);
+  // 拖进待发区的 `.jsonl` 走导入；图片仍归编辑区（那边有自己的一次订阅）。
+  useWindowDrop(panelRef, (paths) => {
+    const jsonl = paths.find((path) => /\.jsonl?$/i.test(path));
+    if (jsonl) onImportPath(jsonl);
+  });
 
   const ids = drafts.map((draft) => draft.id);
   const selectedIds = drafts
@@ -180,7 +209,7 @@ export function DraftsPanel({
     });
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div ref={panelRef} className="flex min-h-0 flex-1 flex-col">
       {selected.size > 0 ? (
         <div className="mx-2 mb-1.5 flex items-center gap-1.5 rounded-[8px] bg-[var(--color-subtle)] px-2 py-1.5">
           <span className="text-[11.5px] text-[var(--color-muted)]">
@@ -321,6 +350,19 @@ export function DraftsPanel({
                       置顶
                     </Button>
                     <Button
+                      variant="icon"
+                      size="sm"
+                      disabled={busy}
+                      icon={<FileCode size={13} />}
+                      onClick={() =>
+                        void run(async () => {
+                          setPreview(await previewRequest(draft.id));
+                        })
+                      }
+                    >
+                      查看将发出的请求体
+                    </Button>
+                    <Button
                       variant="danger"
                       size="sm"
                       disabled={busy}
@@ -342,16 +384,91 @@ export function DraftsPanel({
           <span className="text-[11.5px] text-[var(--color-muted)]">
             待发 {drafts.length} 条
           </span>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={busy || drafts.length === 0}
-            onClick={startPublish}
-          >
-            发布
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button variant="ghost" size="sm" disabled={busy} onClick={onImport}>
+              导入
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy || drafts.length === 0}
+              onClick={() => onExport(selectedIds.length > 0 ? selectedIds : ids)}
+            >
+              导出
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={busy || drafts.length === 0}
+              onClick={() => setConfirmClear(true)}
+            >
+              清空
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={busy || drafts.length === 0}
+              onClick={startPublish}
+            >
+              发布
+            </Button>
+          </div>
         </div>
       </div>
+
+      <Modal
+        open={preview !== null}
+        title="将发出的请求体"
+        description="与提交共用同一个构造点；图片地址在提交时才上传。"
+        onClose={() => setPreview(null)}
+        footer={
+          <Button variant="ghost" onClick={() => setPreview(null)}>
+            关闭
+          </Button>
+        }
+      >
+        <div className="flex flex-col gap-2">
+          <pre className="max-h-[320px] overflow-auto rounded-[8px] bg-black/[0.04] p-2 text-[11px] leading-[16px]">
+            {preview ? JSON.stringify(preview.request, null, 2) : ""}
+          </pre>
+          {preview && preview.unresolved.length > 0 ? (
+            <p className="text-[11.5px] text-[var(--color-muted)]">
+              提交时替换：{preview.unresolved.join("、")}
+            </p>
+          ) : null}
+        </div>
+      </Modal>
+
+      <Modal
+        open={confirmClear}
+        title="清空待发"
+        description={`将删除全部 ${drafts.length} 条待发，删除后不可撤销（可以重新导入）。`}
+        dismissible={!busy}
+        onClose={() => setConfirmClear(false)}
+        footer={
+          <ConfirmFooter
+            confirmLabel="清空"
+            danger
+            disabled={busy}
+            onCancel={() => setConfirmClear(false)}
+            onConfirm={() =>
+              void run(async () => {
+                const result = await deleteTasks(ids);
+                setConfirmClear(false);
+                setSelected(new Set());
+                toast.push(
+                  result.skipped.length > 0
+                    ? `已清空 ${result.deleted.length} 条，跳过 ${result.skipped.length} 条（上游还在跑）`
+                    : `已清空 ${result.deleted.length} 条`,
+                  "success",
+                );
+              })
+            }
+          />
+        }
+      >
+        <p className="text-[13px] text-[var(--color-muted)]">还未发布，不花钱。</p>
+      </Modal>
 
       <Modal
         open={confirmDelete}

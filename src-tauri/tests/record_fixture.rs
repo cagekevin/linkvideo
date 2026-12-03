@@ -2,10 +2,10 @@
 
 use serde_json::Value;
 
-use tauri_app_lib::domain::problem::Subject;
-use tauri_app_lib::domain::record::TaskRecord;
-use tauri_app_lib::domain::spec::Source;
-use tauri_app_lib::domain::status::TaskStatus;
+use link_video_lib::domain::problem::Subject;
+use link_video_lib::domain::record::TaskRecord;
+use link_video_lib::domain::spec::Source;
+use link_video_lib::domain::status::TaskStatus;
 
 const RECORD: &str = include_str!("fixtures/record.json");
 const MISSING_REQUIRED: &str = include_str!("fixtures/record_missing_required.json");
@@ -69,7 +69,7 @@ fn record_fixture_keeps_transient_problem_subject_wire() {
 
     assert_eq!(
         problem.kind,
-        tauri_app_lib::domain::problem::ProblemKind::Invalid
+        link_video_lib::domain::problem::ProblemKind::Invalid
     );
     assert_eq!(problem.subject, Some(Subject::DraftOrder(3)));
     // 真正拒绝 DraftOrder 落盘是步骤 7 的 write() 责任，这里只钉 serde 能表达的形状。

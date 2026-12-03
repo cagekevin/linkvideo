@@ -1,10 +1,10 @@
 //! 第 4 步：参数校验与素材魔数判定。纯逻辑，不碰文件系统。
 
-use tauri_app_lib::domain::catalog::Model;
-use tauri_app_lib::domain::pricing::Pricing;
-use tauri_app_lib::domain::problem::{ProblemKind, Subject};
-use tauri_app_lib::domain::spec::{MediaKind, Source, Spec};
-use tauri_app_lib::domain::validate::{Ratio, Wish, collect, image_kind, image_refs, plan};
+use link_video_lib::domain::catalog::Model;
+use link_video_lib::domain::pricing::Pricing;
+use link_video_lib::domain::problem::{ProblemKind, Subject};
+use link_video_lib::domain::spec::{MediaKind, Source, Spec};
+use link_video_lib::domain::validate::{Ratio, Wish, collect, image_kind, image_refs, plan};
 
 fn image() -> Spec {
     Spec {

@@ -1,16 +1,15 @@
-//! 花钱前的唯一闸门：价格算得出、素材存在、单条 ≤ 150 MB。
+//! 花钱前的唯一闸门：价格算得出、素材过得了 `admit`。
 //!
-//! 只看这三件事。参数合法性在 `prepare` 已做过；磁盘余量 P2 不做（记债）。
+//! 素材不自己判：存在 / 格式 / 单张 / 合计全走 `admit::inspect`（plan 09 §0.1）。
+//! 参数合法性在 `prepare` 已做过；磁盘余量 P2 不做（记债）。
 
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::app::admit::MAX_TOTAL_BYTES;
+use crate::app::admit;
 use crate::app::records::DraftInput;
 use crate::domain::catalog::{Catalog, Model, ModelEntry};
 use crate::domain::pricing::price;
-use crate::domain::problem::{Problem, ProblemKind, Subject};
+use crate::domain::problem::{Problem, Subject};
 use crate::domain::spec::Source;
 use crate::domain::validate::{Plan, canonical_ratio};
 
@@ -66,51 +65,22 @@ pub fn preflight(
             }
         }
 
-        let mut total = 0u64;
-        for spec in &input.images {
-            let Source::Local(path) = &spec.source else {
-                continue;
-            };
-            match fs::metadata(path) {
-                Ok(metadata) if metadata.is_file() => total += metadata.len(),
-                Ok(_) => problems.push(with_subject(
-                    Problem::invalid_at(now, format!("{} 不是文件", path.display())),
-                    subject.clone(),
-                )),
-                Err(error) if error.kind() == ErrorKind::NotFound => problems.push(with_subject(
-                    Problem::storage_at(
-                        now,
-                        format!("找不到 {}", path.display()),
-                        Some(error.to_string()),
-                    ),
-                    subject.clone(),
-                )),
-                Err(error) => problems.push(with_subject(
-                    Problem::storage_at(
-                        now,
-                        format!("读取素材失败 {}", path.display()),
-                        Some(error.to_string()),
-                    ),
-                    subject.clone(),
-                )),
+        // 素材判据只有 `admit::inspect` 一处（单张 20 MB、扩展名 + 魔数、合计 150 MB）。
+        // URL 素材它不探测，与入队时同口径。这里只把 subject 换回自己的套（请求级），
+        // 不保留逐张下标 —— 与原行为一致，且一个 Subject 表达不了「第 2 条的第 1 张」。
+        let paths: Vec<std::path::PathBuf> = input
+            .images
+            .iter()
+            .filter_map(|spec| match &spec.source {
+                Source::Local(path) => Some(path.clone()),
+                Source::Url(_) => None,
+            })
+            .collect();
+        if !paths.is_empty() {
+            let (_specs, media_problems) = admit::inspect(&paths, now);
+            for problem in media_problems {
+                problems.push(with_subject(problem, subject.clone()));
             }
-        }
-
-        if total > MAX_TOTAL_BYTES {
-            problems.push(with_subject(
-                Problem {
-                    kind: ProblemKind::TooLarge,
-                    message: format!("素材合计 {} MB，超过 150 MB 上限", total / 1024 / 1024),
-                    detail: None,
-                    retryable: false,
-                    field: None,
-                    allowed: Vec::new(),
-                    alternatives: Vec::new(),
-                    subject: None,
-                    at: now,
-                },
-                subject,
-            ));
         }
     }
 
@@ -229,6 +199,33 @@ mod tests {
         assert_eq!(total, 140);
     }
 
+    /// 单张超 20 MB、合计远不到 150 MB：入队会拒，发布前也必须拒。
+    /// 判据来自 PRD §1（单文件 20 MB），不是从实现反推。
+    #[test]
+    fn preflight_rejects_oversize_single_image() {
+        let dir = TempDir::new("preflight-oversize");
+        let path = dir.path().join("big.png");
+        // 只占长度不写真数据：大小判断在魔数之前，21 MB 的“图”必须被拒。
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(21 * 1024 * 1024).unwrap();
+
+        let problems = preflight(
+            &[input(Some(path))],
+            &catalog(),
+            dir.path(),
+            Subject::RequestIndex(0),
+            1,
+        )
+        .unwrap_err();
+
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.kind == crate::domain::problem::ProblemKind::TooLarge),
+            "单张 21 MB 应在发布前被拒，实际：{problems:?}"
+        );
+    }
+
     #[test]
     fn ratio_none_uses_the_same_default_as_submit() {
         let dir = TempDir::new("preflight-ratio");
@@ -275,16 +272,21 @@ mod tests {
         assert_eq!(problems[0].field.as_deref(), Some("price"));
     }
 
+    /// 合计 150 MB 仍要能在发布前拦住：一张 19 MB 的图重复 9 次 = 171 MB。
+    /// 用稀疏文件（先写 8 字节 PNG 头，再 `set_len` 撑到 19 MB），不真写 171 MB。
     #[test]
     fn over_150mb_is_reported() {
         let dir = TempDir::new("preflight-large");
         let path = dir.path().join("a.png");
-        // 稀疏文件：只验大小，不真写 151 MB。
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(MAX_TOTAL_BYTES + 1).unwrap();
+        fs::write(&path, PNG).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(19 * 1024 * 1024).unwrap();
+        drop(file);
 
+        let same = path.clone();
+        let inputs: Vec<DraftInput> = (0..9).map(|_| input(Some(same.clone()))).collect();
         let problems = preflight(
-            &[input(Some(path))],
+            &inputs,
             &catalog(),
             dir.path(),
             Subject::RequestIndex(0),
@@ -292,7 +294,10 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(problems[0].message.contains("150 MB"));
+        assert!(
+            problems.iter().any(|problem| problem.message.contains("150 MB")),
+            "171 MB 合计应在发布前被拒，实际：{problems:?}"
+        );
     }
 
     #[test]

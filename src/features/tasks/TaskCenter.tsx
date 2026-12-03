@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  Archive,
   Download,
   FolderOpen,
   Pencil,
@@ -15,6 +16,7 @@ import {
   markTaskLost,
   retryTask,
   revealTask,
+  saveTaskToLibrary,
   type TaskView,
 } from "../../api";
 import { Button } from "../../components/ui/Button";
@@ -42,6 +44,8 @@ export type TaskCenterProps = {
   spentTotal: number;
   concurrency: number;
   onLoadIntoEditor: (id: string) => void;
+  /** 空工作区的「看一个示例」；只在没有记录时给（PRD §第一次打开 三）。 */
+  onLoadExample?: () => void;
 };
 
 type Filter = "all" | TaskStage;
@@ -64,6 +68,7 @@ export function TaskCenter({
   spentTotal,
   concurrency,
   onLoadIntoEditor,
+  onLoadExample,
 }: TaskCenterProps) {
   const toast = useToast();
   const [filter, setFilter] = useState<Filter>("all");
@@ -161,6 +166,13 @@ export function TaskCenter({
               tasks.length === 0
                 ? "在右边填好一条，点「发布」后会出现在这里。"
                 : "换个筛选或关键词试试。"
+            }
+            action={
+              tasks.length === 0 && onLoadExample ? (
+                <Button variant="secondary" onClick={onLoadExample}>
+                  看一个示例
+                </Button>
+              ) : undefined
             }
           />
         ) : (
@@ -293,6 +305,22 @@ export function TaskCenter({
                         }
                       >
                         标记丢失
+                      </Button>
+                    ) : null}
+                    {task.actions.canSaveToLibrary ? (
+                      <Button
+                        variant="icon"
+                        size="sm"
+                        disabled={busy}
+                        icon={<Archive size={13} />}
+                        onClick={() =>
+                          void run(async () => {
+                            const saved = await saveTaskToLibrary(task.id);
+                            toast.push(`已存进素材库：${saved.name}`, "success");
+                          })
+                        }
+                      >
+                        存进素材库
                       </Button>
                     ) : null}
                     {task.actions.canDelete ? (

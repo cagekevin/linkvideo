@@ -1,10 +1,10 @@
-import { useCallback, useRef, useState } from "react";
-import { open } from "@tauri-apps/plugin-dialog";
-import { Check, ClipboardPaste, Plus } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Bookmark, Check, ClipboardPaste, Images, Plus } from "lucide-react";
 import {
   applyDraftParams,
   createTasks,
   inspectAssets,
+  pickImages,
   updateDraft,
   type Problem,
   type Spec,
@@ -31,6 +31,15 @@ import { useWindowDrop } from "./useWindowDrop";
  * 素材入口（粘贴）在 `useAssetIntake`，报价防抖在 `useQuote`。
  */
 
+/** 编辑区此刻的参数：导入提示词清单要用它（PRD：不是设置里的默认值）。 */
+export type EditorParams = {
+  model: string;
+  resolution: string;
+  ratio: string | null;
+  duration: number;
+  voice: boolean;
+};
+
 export type ComposerProps = {
   state: UiState;
   /** 非空 = 修改模式：保存回原条，不新增（PRD §7）。 */
@@ -43,9 +52,21 @@ export type ComposerProps = {
   onSaved: () => void;
   onApplied: () => void;
   onCancelEdit: () => void;
+  /** 参数一改就通知外层（导入用），不落盘、不另存一份。 */
+  onParamsChange: (params: EditorParams) => void;
+  /** 正文/素材一改就通知外层（存为预设、覆盖确认用），同样只是读镜像。 */
+  onContentChange: (content: { text: string; images: Spec[] }) => void;
+  /** 素材库点了「用这张」：塞进素材槽后由外层清空。 */
+  libraryPick: Spec | null;
+  onLibraryPicked: () => void;
+  /** 套用预设：替换正文与素材后由外层清空。 */
+  presetApply: { text: string; specs: Spec[] } | null;
+  onPresetApplied: () => void;
+  onOpenLibrary: () => void;
+  onOpenPresets: () => void;
+  /** 把编辑区当前内容存成预设（外层打开预设编辑态）。 */
+  onSavePreset: () => void;
 };
-
-const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"];
 
 /** 引用预览：只负责显示；越界的红色提示与 Rust 的 `problems` 同源规则。 */
 function PromptPreview({ prompt, imageCount }: { prompt: string; imageCount: number }) {
@@ -71,10 +92,6 @@ function PromptPreview({ prompt, imageCount }: { prompt: string; imageCount: num
   );
 }
 
-function isImagePath(path: string): boolean {
-  const extension = path.split(".").pop()?.toLowerCase() ?? "";
-  return IMAGE_EXTENSIONS.includes(extension);
-}
 
 
 
@@ -87,6 +104,15 @@ export function Composer({
   onSaved,
   onApplied,
   onCancelEdit,
+  onParamsChange,
+  onContentChange,
+  libraryPick,
+  onLibraryPicked,
+  presetApply,
+  onPresetApplied,
+  onOpenLibrary,
+  onOpenPresets,
+  onSavePreset,
 }: ComposerProps) {
   const toast = useToast();
   const models = state.catalog.models;
@@ -147,9 +173,10 @@ export function Composer({
 
   const addPaths = useCallback(
     async (paths: string[]) => {
-      const files = paths.filter(isImagePath);
-      if (files.length === 0) return;
-      const response = await inspectAssets(files);
+      if (paths.length === 0) return;
+      // 不过滤扩展名：能不能用由 Rust 的 `admit` 判（plan 09 §0.1）。
+      // 前端自己筛会把「拖错了」变成静默丢弃，比报错更坏。
+      const response = await inspectAssets(paths);
       addSpecs(response.specs, response.problems);
     },
     [addSpecs],
@@ -158,15 +185,35 @@ export function Composer({
   const { onPasteImage } = useAssetIntake(addSpecs);
 
   const pickFiles = async () => {
-    const picked = await open({
-      multiple: true,
-      filters: [{ name: "图片", extensions: IMAGE_EXTENSIONS }],
-    });
-    if (!picked) return;
-    await addPaths(Array.isArray(picked) ? picked : [picked]);
+    const picked = await pickImages();
+    if (picked.length === 0) return;
+    await addPaths(picked);
   };
 
   useWindowDrop(composerRef, addPaths);
+
+  // 编辑区是参数的唯一持有者；外层只在导入那一刻读一次。
+  useEffect(() => {
+    onParamsChange({ model, resolution, ratio, duration, voice });
+  }, [onParamsChange, model, resolution, ratio, duration, voice]);
+
+  useEffect(() => {
+    onContentChange({ text: prompt, images });
+  }, [onContentChange, prompt, images]);
+
+  useEffect(() => {
+    if (!libraryPick) return;
+    setImages((previous) => [...previous, libraryPick]);
+    onLibraryPicked();
+  }, [libraryPick, onLibraryPicked]);
+
+  useEffect(() => {
+    if (!presetApply) return;
+    setPrompt(presetApply.text);
+    setImages(presetApply.specs);
+    setIntakeProblems([]);
+    onPresetApplied();
+  }, [presetApply, onPresetApplied]);
 
   const removeAt = (index: number) => {
     setImages((previous) => previous.filter((_, position) => position !== index));
@@ -264,6 +311,20 @@ export function Composer({
           </Button>
         </div>
       ) : null}
+      <div className="flex items-center gap-2">
+        <Button variant="secondary" size="sm" onClick={onOpenLibrary} icon={<Images size={13} />}>
+          素材库
+        </Button>
+        <Button variant="secondary" size="sm" onClick={onOpenPresets} icon={<Bookmark size={13} />}>
+          预设
+        </Button>
+        {isBatch ? null : (
+          <Button variant="ghost" size="sm" className="ml-auto" onClick={onSavePreset}>
+            存为预设
+          </Button>
+        )}
+      </div>
+
       <Card className="flex flex-col gap-3 p-3">
         {isBatch ? null : (
           <Field label="素材" hint="点击槽位把图片引用插到提示词；拖入或粘贴也可加图。">

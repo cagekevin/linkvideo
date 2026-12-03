@@ -99,3 +99,46 @@ pub async fn create_tasks(
     })
     .await
 }
+
+/// 「查看将发出的请求体」：与提交共用 `create_body`，图片位置标未解析。
+#[tauri::command]
+pub async fn preview_request(
+    handles: State<'_, AppHandles>,
+    id: String,
+) -> Result<Value, AppError> {
+    blocking(&handles, move |service| {
+        let (request, unresolved) = service.preview_request(&id).map_err(AppError::from)?;
+        Ok(json!({ "request": request, "unresolved": unresolved }))
+    })
+    .await
+}
+
+/// 「先看示例」：复制示例图进库 + 建一条待发，一次做完。**不发布。**
+#[tauri::command]
+pub async fn load_example(
+    app: tauri::AppHandle,
+    handles: State<'_, AppHandles>,
+) -> Result<Value, AppError> {
+    use tauri::Manager;
+
+    let source = app
+        .path()
+        .resolve(
+            "resources/example.png",
+            tauri::path::BaseDirectory::Resource,
+        )
+        .map_err(|error| AppError {
+            code: "storage".to_string(),
+            message: "示例图不在安装包里".to_string(),
+            details: Some(error.to_string()),
+        })?;
+
+    blocking(&handles, move |service| {
+        let (value, problems) = service.load_example(&source);
+        if value.is_null() {
+            return Err(AppError::from_problems(problems));
+        }
+        Ok(value)
+    })
+    .await
+}

@@ -6,13 +6,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use tauri_app_lib::app::enqueue::enqueue;
-use tauri_app_lib::app::startup::boot_at;
-use tauri_app_lib::domain::catalog::{Catalog, Model, ModelEntry};
-use tauri_app_lib::domain::pricing::Pricing;
-use tauri_app_lib::domain::spec::{MediaKind, Source, Spec};
-use tauri_app_lib::domain::status::TaskStatus;
-use tauri_app_lib::domain::validate::{Ratio, Wish};
+use link_video_lib::app::enqueue::enqueue;
+use link_video_lib::app::startup::boot_at;
+use link_video_lib::domain::catalog::{Catalog, Model, ModelEntry};
+use link_video_lib::domain::pricing::Pricing;
+use link_video_lib::domain::spec::{MediaKind, Source, Spec};
+use link_video_lib::domain::status::TaskStatus;
+use link_video_lib::domain::validate::{Ratio, Wish};
 
 const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 

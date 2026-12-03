@@ -41,6 +41,26 @@ pub fn resolve_output(root: &Path, configured: &str) -> PathBuf {
     }
 }
 
+/// 素材库：库就是这个目录本身，不建索引。
+pub fn library(root: &Path) -> PathBuf {
+    root.join("data").join("library")
+}
+
+/// 预设：清单与素材副本都在这里，每个预设一个子目录。
+pub fn presets(root: &Path) -> PathBuf {
+    root.join("data").join("presets")
+}
+
+/// 缩略图缓存：可随时整目录清空，程序会重建。
+pub fn thumbs(root: &Path) -> PathBuf {
+    root.join("data").join("cache").join("thumbs")
+}
+
+/// 粘贴落盘：被记录引用的持久文件，只能由 `app::paste::gc` 删。
+pub fn paste(root: &Path) -> PathBuf {
+    root.join("data").join("paste")
+}
+
 /// 按日期分目录；调用方只在 `config.date_subdir` 为真时用它。
 pub fn date_subdir(output: &Path, date: &str) -> PathBuf {
     output.join(date)
@@ -135,6 +155,16 @@ mod tests {
             resolve_output(root, "/mnt/e/videos"),
             Path::new("/mnt/e/videos")
         );
+    }
+
+    #[test]
+    fn data_dirs_live_under_root() {
+        let root = Path::new("/workspace");
+
+        assert_eq!(library(root), Path::new("/workspace/data/library"));
+        assert_eq!(presets(root), Path::new("/workspace/data/presets"));
+        assert_eq!(thumbs(root), Path::new("/workspace/data/cache/thumbs"));
+        assert_eq!(paste(root), Path::new("/workspace/data/paste"));
     }
 
     #[test]

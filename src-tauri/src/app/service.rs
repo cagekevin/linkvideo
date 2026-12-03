@@ -12,9 +12,12 @@ use serde_json::{Value, json};
 
 use crate::adapters::http::NetStatus;
 use crate::adapters::local_http::{Endpoint, Handler, LocalRequest, LocalResponse};
-use crate::adapters::root::resolve_output;
+use crate::adapters::root::{resolve_output, thumbs as thumbs_dir};
 use crate::app::catalog::CatalogStore;
 use crate::app::enqueue::prepare;
+use crate::app::library::{self, LibraryKind};
+use crate::app::presets::{self, PresetDraft, PresetStore};
+use crate::app::thumbs;
 use crate::app::preflight::preflight;
 use crate::app::records::{AppState, BulkWriteError, Clear, DraftInput, RecordPatch};
 use crate::app::runner::Runner;
@@ -25,6 +28,7 @@ use crate::domain::problem::{Problem, ProblemKind, Subject};
 use crate::domain::record::{TaskRecord, TaskSnapshot};
 use crate::domain::spec::{MediaKind, Source, Spec};
 use crate::domain::status::{TaskStatus, row};
+use crate::domain::transfer::{Format, Params};
 use crate::domain::validate::{Plan, Ratio, Wish, canonical_ratio, collect};
 
 /// 批量改参数的输入：`None` = 这一项不动（不写默认值）。
@@ -325,22 +329,7 @@ impl Service {
                 "models": models,
                 "problems": problems,
             },
-            "config": {
-                "defaults": {
-                    "model": config.defaults.model,
-                    "resolution": config.defaults.resolution,
-                    "ratio": config.defaults.ratio,
-                    "duration": config.defaults.duration,
-                },
-                "outputDir": config.output_dir,
-                "dateSubdir": config.date_subdir,
-                "concurrency": config.concurrency,
-                "maxAttempts": config.max_attempts,
-                "notifyOnFinish": config.notify_on_finish,
-                "clearEditorAfterQueue": config.clear_editor_after_queue,
-                "confirmBeforePublish": config.confirm_before_publish,
-                "confirmPresetOverwrite": config.confirm_preset_overwrite,
-            },
+            "config": config_view(&config),
             "hasApiKey": crate::adapters::http::has_api_key(&self.root),
             "paused": paused,
             "abnormalExit": match &self.abnormal_exit {
@@ -875,6 +864,437 @@ fn not_allowed(now: u64, record: &TaskRecord, verb: &str) -> Problem {
         ),
         &record.id,
     )
+}
+
+/// `UiState.config` 的唯一形状：`get_state` 与 `update_settings` 共用一份。
+fn config_view(config: &crate::domain::config::Config) -> Value {
+    json!({
+        "defaults": {
+            "model": config.defaults.model,
+            "resolution": config.defaults.resolution,
+            "ratio": config.defaults.ratio,
+            "duration": config.defaults.duration,
+        },
+        "outputDir": config.output_dir,
+        "dateSubdir": config.date_subdir,
+        "nameFormat": config.name_format,
+        "nameTemplate": config.name_template,
+        "concurrency": config.concurrency,
+        "maxAttempts": config.max_attempts,
+        "notifyOnFinish": config.notify_on_finish,
+        "clearEditorAfterQueue": config.clear_editor_after_queue,
+        "confirmBeforePublish": config.confirm_before_publish,
+        "confirmPresetOverwrite": config.confirm_preset_overwrite,
+    })
+}
+
+/// `update_settings` 的改动集：只有 PRD 暴露的字段，缺省 = 这一项不动。
+#[derive(Debug, Clone, Default)]
+pub struct SettingsPatch {
+    pub defaults: Option<Defaults>,
+    pub output_dir: Option<String>,
+    pub date_subdir: Option<bool>,
+    pub name_format: Option<crate::domain::config::NameFormat>,
+    pub name_template: Option<String>,
+    pub concurrency: Option<usize>,
+    pub max_attempts: Option<u32>,
+    pub clear_editor_after_queue: Option<bool>,
+    pub confirm_before_publish: Option<bool>,
+    pub confirm_preset_overwrite: Option<bool>,
+}
+
+/// 素材库、预设、导入导出、设置、请求体预览。全部薄编排：
+/// 文件由 `app::library` / `app::presets` / `app::thumbs` 动，这里只做顺序与错误映射。
+impl Service {
+    // ---------- 素材库 ----------
+
+    /// 库清单：目录里所有文件，`kind` / `usable` 由后端算。
+    pub fn list_library(&self) -> Result<Vec<Value>, Problem> {
+        let now = self.now();
+        let dir = library::ensure_dir(&self.root);
+        let entries = library::scan(&dir).map_err(|error| {
+            Problem::storage_at(
+                now,
+                format!("素材库读不出来：{}", dir.display()),
+                Some(error.to_string()),
+            )
+        })?;
+
+        Ok(entries
+            .into_iter()
+            .map(|entry| {
+                let kind = LibraryKind::of(&entry.name);
+                json!({
+                    "name": entry.name,
+                    "absPath": dir.join(&entry.name).to_string_lossy(),
+                    "bytes": entry.bytes,
+                    "modifiedAt": entry.modified_at,
+                    "kind": kind.wire(),
+                    "usable": kind.usable(),
+                })
+            })
+            .collect())
+    }
+
+    /// 批量缩略图：超过 200 整批拒绝（不静默截断）。
+    pub fn library_thumbs(&self, names: &[String]) -> Result<Vec<(String, Option<PathBuf>)>, Problem> {
+        if names.len() > crate::app::thumbs::MAX_BATCH {
+            return Err(Problem::invalid_at(
+                self.now(),
+                format!("一次最多取 {} 个缩略图", crate::app::thumbs::MAX_BATCH),
+            ));
+        }
+        Ok(thumbs::thumbs_for(&self.root, names))
+    }
+
+    /// 手动加库：先 `admit::inspect` 再复制，只收图片。
+    pub fn add_to_library(&self, paths: Vec<String>) -> (Vec<Spec>, Vec<Problem>) {
+        let now = self.now();
+        let dir = library::ensure_dir(&self.root);
+        library::add(&dir, &paths, now)
+    }
+
+    pub fn delete_library_item(&self, name: &str) -> Result<(), Problem> {
+        let now = self.now();
+        library::remove(&library::ensure_dir(&self.root), name, now)
+    }
+
+    /// 从任务卡存进素材库：归档产物（`Done` 时是 mp4），不是引用。
+    pub fn save_task_to_library(&self, id: &str) -> Result<(String, LibraryKind), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_save_to_library {
+            return Err(not_allowed(now, &record, "存进素材库"));
+        }
+        let source = record
+            .files
+            .iter()
+            .map(|file| output_dir.join(&file.path))
+            .find(|path| path.is_file())
+            .ok_or_else(|| with_task(Problem::not_found_at(now, "产物文件不在了"), id))?;
+
+        let dir = library::ensure_dir(&self.root);
+        let name = library::copy_into(&dir, &source, now).map_err(|problem| with_task(problem, id))?;
+        let kind = LibraryKind::of(&name);
+        Ok((name, kind))
+    }
+
+    pub fn clear_thumb_cache(&self) -> Result<(usize, u64), Problem> {
+        let now = self.now();
+        let dir = thumbs_dir(&self.root);
+        crate::adapters::thumbs::clear(&dir).map_err(|error| {
+            Problem::storage_at(now, "清空缩略图缓存失败", Some(error.to_string()))
+        })
+    }
+
+    // ---------- 预设 ----------
+
+    pub fn list_presets(&self) -> Value {
+        let now = self.now();
+        let store = PresetStore::new(&self.root);
+        let loaded = store.load(now);
+
+        let presets: Vec<Value> = loaded
+            .presets
+            .iter()
+            .map(|preset| {
+                let images: Vec<Value> = preset
+                    .assets
+                    .iter()
+                    .map(|asset| {
+                        let path = store.asset_path(asset);
+                        json!({
+                            "file": asset.file,
+                            "present": path.is_file(),
+                        })
+                    })
+                    .collect();
+                let thumb = preset
+                    .assets
+                    .first()
+                    .map(|asset| store.asset_path(asset))
+                    .filter(|path| path.is_file())
+                    .and_then(|path| thumbs::thumb(&self.root, &path))
+                    .map(|path| path.to_string_lossy().to_string());
+                let missing = preset
+                    .assets
+                    .iter()
+                    .filter(|asset| !store.asset_path(asset).is_file())
+                    .count();
+                json!({
+                    "id": preset.id,
+                    "name": preset.name,
+                    "displayName": presets::display_name(preset.name.as_deref(), &preset.text),
+                    "text": preset.text,
+                    "images": images,
+                    "missing": missing,
+                    "thumb": thumb,
+                })
+            })
+            .collect();
+
+        let bad: Vec<Value> = loaded
+            .bad
+            .iter()
+            .map(|entry| json!({ "index": entry.index, "reason": entry.reason }))
+            .collect();
+
+        json!({
+            "presets": presets,
+            "bad": bad,
+            "brokenBackup": loaded.broken_backup,
+            "notice": presets::bad_notice(&loaded.bad),
+        })
+    }
+
+    pub fn save_preset(
+        &self,
+        draft: PresetDraft,
+    ) -> Result<presets::Preset, Vec<Problem>> {
+        let now = self.now();
+        PresetStore::new(&self.root).save(draft, now)
+    }
+
+    pub fn delete_preset(&self, id: &str) -> Result<(), Problem> {
+        let now = self.now();
+        PresetStore::new(&self.root).delete(id, now)
+    }
+
+    /// 套用预设：正文照给，缺素材跳过并报（不整条拒绝）。
+    pub fn apply_preset(&self, id: &str) -> Result<(String, Vec<Spec>, Vec<String>, String), Problem> {
+        let now = self.now();
+        let store = PresetStore::new(&self.root);
+        let preset = store
+            .load(now)
+            .presets
+            .into_iter()
+            .find(|preset| preset.id == id)
+            .ok_or_else(|| Problem::not_found_at(now, format!("没有预设 {id}")))?;
+        let (specs, missing) = store.apply(&preset, now);
+        let message = presets::missing_message(&missing);
+        Ok((preset.text, specs, missing, message))
+    }
+
+    // ---------- 导入导出 ----------
+
+    /// 导入：读文件 → 解析 → 走 `create_tasks`（= `prepare` + `create_drafts`）。
+    ///
+    /// 任何一道闸不过就一条都不写；`ids` 为空表示整份被拒。
+    pub fn import_drafts(
+        &self,
+        path: &str,
+        params: Params,
+    ) -> Result<(Vec<String>, Format, Vec<Problem>), Problem> {
+        let now = self.now();
+        let path = PathBuf::from(path);
+        let lines = crate::adapters::transfer::read_lines(&path, now)?;
+        let base = path
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| self.root.clone());
+
+        let (wishes, format) = match crate::domain::transfer::parse_jsonl(&lines, &base, &params, now) {
+            Ok(parsed) => parsed,
+            Err(problems) => return Ok((Vec::new(), Format::Tasks, problems)),
+        };
+        let (ids, problems) = self.create_tasks(wishes);
+        Ok((ids, format, problems))
+    }
+
+    /// 导出：完整任务或提示词清单，写到用户选的路径。
+    pub fn export_drafts(
+        &self,
+        ids: &[String],
+        path: &str,
+        format: Format,
+    ) -> Result<usize, Problem> {
+        let now = self.now();
+        if ids.is_empty() {
+            return Err(Problem::invalid_at(now, "没有可导出的条目"));
+        }
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            records.push(self.state.load_one(id)?);
+        }
+        let text = crate::domain::transfer::format_jsonl(&records, format);
+        crate::adapters::fs::write_atomic(Path::new(path), text.as_bytes()).map_err(|error| {
+            Problem::storage_at(
+                now,
+                format!("写 {path} 失败"),
+                Some(error.to_string()),
+            )
+        })?;
+        Ok(records.len())
+    }
+
+    // ---------- 设置 ----------
+
+    /// 配置写入：唯一写者仍是 `ConfigStore::save`；校验失败一字节不写。
+    pub fn update_settings(&self, patch: SettingsPatch) -> Result<Value, Problem> {
+        let now = self.now();
+        let current = self.state.config.get();
+        let mut next = (*current).clone();
+
+        if let Some(defaults) = patch.defaults {
+            next.defaults = defaults;
+        }
+        if let Some(output_dir) = patch.output_dir {
+            let trimmed = output_dir.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(Problem::invalid_at(now, "outputDir: 不能为空"));
+            }
+            if trimmed != next.output_dir {
+                next.previous_output_dir = Some(next.output_dir.clone());
+                next.output_dir = trimmed;
+            }
+        }
+        if let Some(date_subdir) = patch.date_subdir {
+            next.date_subdir = date_subdir;
+        }
+        if let Some(name_format) = patch.name_format {
+            next.name_format = name_format;
+        }
+        if let Some(template) = patch.name_template {
+            let trimmed = template.trim().to_string();
+            next.name_template = if trimmed.is_empty() { None } else { Some(trimmed) };
+        }
+        if let Some(concurrency) = patch.concurrency {
+            next.concurrency = concurrency;
+        }
+        if let Some(max_attempts) = patch.max_attempts {
+            next.max_attempts = max_attempts;
+        }
+        if let Some(clear) = patch.clear_editor_after_queue {
+            next.clear_editor_after_queue = clear;
+        }
+        if let Some(confirm) = patch.confirm_before_publish {
+            next.confirm_before_publish = confirm;
+        }
+        if let Some(confirm) = patch.confirm_preset_overwrite {
+            next.confirm_preset_overwrite = confirm;
+        }
+
+        self.state.config.save(next.clone())?;
+        Ok(config_view(&next))
+    }
+
+    // ---------- 请求体预览 ----------
+
+    /// 「查看将发出的请求体」：与提交共用 `create_body`；图片位置标未解析。
+    pub fn preview_request(&self, id: &str) -> Result<(Value, Vec<String>), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_edit {
+            return Err(not_allowed(now, &record, "查看将发出的请求体"));
+        }
+
+        let catalog = self
+            .catalog()
+            .ok_or_else(|| catalog_problem(now, "目录不可用，拼不出请求体"))?;
+        let model = match catalog
+            .entries
+            .iter()
+            .find(|entry| entry.code() == record.model.to_uppercase())
+        {
+            Some(ModelEntry::Available(model)) => model,
+            _ => {
+                return Err(with_task(
+                    Problem::invalid_at(now, format!("模型 {} 不在目录里", record.model)),
+                    id,
+                ));
+            }
+        };
+
+        let unresolved: Vec<String> = (0..record.images.len())
+            .map(|index| format!("image{}, #{}", if record.images.len() == 1 { "Url" } else { "List" }, index + 1))
+            .collect();
+        let request = crate::adapters::http::CreateTaskRequest {
+            api_code: model.api_code.clone(),
+            prompt: record.prompt.clone(),
+            resolution: record.resolution.clone(),
+            ratio: canonical_ratio(model, record.ratio.as_deref()),
+            duration: record.duration,
+            voice: record.voice,
+            image_urls: vec!["<提交时上传，替换为公网地址>".to_string(); record.images.len()],
+        };
+        Ok((crate::adapters::http::create_body(&request), unresolved))
+    }
+
+    // ---------- 先看示例 ----------
+
+    /// 点一下做三件事：示例图进库、编辑区有内容、待发多一条。**不发布。**
+    ///
+    /// 复制幂等（同名已存在就复用），失败不回滚 —— 示例图留在库里没有坏处。
+    pub fn load_example(&self, source: &Path) -> (Value, Vec<Problem>) {
+        let now = self.now();
+        let dir = library::ensure_dir(&self.root);
+        let target = dir.join("example.png");
+        if !target.is_file() {
+            if let Err(error) = crate::adapters::fs::copy_file(source, &target) {
+                return (
+                    Value::Null,
+                    vec![Problem::storage_at(
+                        now,
+                        "示例图复制失败",
+                        Some(error.to_string()),
+                    )],
+                );
+            }
+        }
+
+        let (spec, mut problems) = library::spec_for(&dir, "example.png", now);
+        let Some(spec) = spec else {
+            if problems.is_empty() {
+                problems.push(Problem::invalid_at(now, "示例图读不出来"));
+            }
+            return (Value::Null, problems);
+        };
+
+        let config = self.state.config.get();
+        let Some(catalog) = self.catalog() else {
+            return (
+                Value::Null,
+                vec![catalog_problem(now, "目录不可用，不能加示例")],
+            );
+        };
+        let wish = Wish {
+            prompt: Some("镜头缓慢推进，人物转头看镜头，自然光".to_string()),
+            model: Some(config.defaults.model.clone()),
+            resolution: Some(config.defaults.resolution.clone()),
+            ratio: config
+                .defaults
+                .ratio
+                .clone()
+                .map(Ratio::Value)
+                .unwrap_or(Ratio::NotChosen),
+            duration: Some(config.defaults.duration),
+            voice: Some(false),
+            images: vec![spec.clone()],
+        };
+        let input = match prepare(&self.state, wish, &catalog) {
+            Ok(input) => input,
+            Err(problems) => return (Value::Null, problems),
+        };
+        if let Err(problem) = self.state.create_draft(input) {
+            return (Value::Null, vec![problem]);
+        }
+
+        (
+            json!({
+                "specs": vec![spec],
+                "prompt": "镜头缓慢推进，人物转头看镜头，自然光",
+                "defaults": {
+                    "model": config.defaults.model,
+                    "resolution": config.defaults.resolution,
+                    "ratio": config.defaults.ratio,
+                    "duration": config.defaults.duration,
+                },
+            }),
+            Vec::new(),
+        )
+    }
 }
 
 /// CAS 落空（加载后状态刚变过）：提示刷新，不假装动作成功。

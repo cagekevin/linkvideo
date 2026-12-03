@@ -1,10 +1,12 @@
 import { useEffect, type RefObject } from "react";
+import { onFileDrop } from "../../api/window";
 
 /**
- * 窗口级拖入：只有 Tauri 的 `onDragDropEvent` 拿得到真实路径。
+ * 窗口级拖入：只有 Tauri 的 drop 事件拿得到真实路径。
  *
  * 只认落在 `target` 里的那次 drop —— 拖到任务列表不该往编辑区加图。
  * 落点是物理像素，`elementFromPoint` 要逻辑像素，按 `devicePixelRatio` 换算。
+ * 订阅本身在 `src/api/window.ts`，这里只做「落在哪里」的判断。
  */
 
 function elementAt(position: { x: number; y: number }): Element | null {
@@ -24,11 +26,9 @@ export function useWindowDrop(
     let cancelled = false;
     void (async () => {
       try {
-        const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-        const stop = await getCurrentWebview().onDragDropEvent((event) => {
-          if (event.payload.type !== "drop") return;
-          if (!target.current?.contains(elementAt(event.payload.position))) return;
-          onPaths(event.payload.paths);
+        const stop = await onFileDrop((paths, position) => {
+          if (!target.current?.contains(elementAt(position))) return;
+          onPaths(paths);
         });
         // 订阅返回前组件已卸载：立刻退订，避免复活一个死订阅。
         if (cancelled) stop();

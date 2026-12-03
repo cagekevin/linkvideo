@@ -2,10 +2,10 @@
 
 use serde_json::json;
 
-use tauri_app_lib::domain::catalog::{Catalog, Model, ModelEntry};
-use tauri_app_lib::domain::pricing::{PRICE_FIELD, Pricing, price};
-use tauri_app_lib::domain::problem::ProblemKind;
-use tauri_app_lib::domain::validate::Plan;
+use link_video_lib::domain::catalog::{Catalog, Model, ModelEntry};
+use link_video_lib::domain::pricing::{PRICE_FIELD, Pricing, price};
+use link_video_lib::domain::problem::ProblemKind;
+use link_video_lib::domain::validate::Plan;
 
 fn model_with(code: &str, pricing: Pricing) -> Model {
     Model {

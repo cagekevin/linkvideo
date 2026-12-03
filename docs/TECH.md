@@ -911,12 +911,16 @@ pub struct Preset {
 }
 
 pub struct PresetAsset {
-    pub file: String,              // 相对 data/presets/ 的文件名
+    pub file: String,              // 相对 data/presets/ 的路径：<预设 id>/<序号>.<扩展名>
     pub kind: MediaKind,                // Image | Video | Audio
 }
 ```
 
 `manifest.json` 就是 `Vec<Preset>`。`assets` 的顺序就是素材槽的顺序。
+
+**每个预设一个子目录**（`data/presets/<id>/`）：删除预设时整目录删，不用靠文件名前缀猜归属。素材是**副本**，库里原图删了不影响预设。
+
+**显示名由 Rust 给**：`PresetView.displayName` = 名字 → 正文首行前 16 个**字符** → 「未命名」。前端只渲染，不截字（与 `statusLabel` 同口径）。
 
 ### 2.13.1 素材库与预设的异常边界
 
@@ -970,8 +974,10 @@ match thumb_for(&path) {
 
 ```
 素材库读不出来：拒绝访问 D:/link-video/data/library
-[重试]  [打开目录]
+[重试]
 ```
+
+不给「打开目录」：程序里「打开」类命令已有多条，再加一条就是第 N 条路径（记 `TD-P5-3`，P6 与帮助菜单一起收成一条）。
 
 #### 二、预设
 
@@ -1101,7 +1107,7 @@ pub fn load_config(root: &Path) -> Result<Config, Problem>;
 
 **输出目录不进 `paths`** —— 它有配置覆盖，必须走 `resolve_output(root, &config.output_dir)`。`publish` / `view` / `download` / `.part` 清理 / 旧目录查找都只走这一个函数，不许各自 `paths::output(root).join(...)`。
 
-**当前不建 `paths` 模块**：配置文件路径是 `app/config.rs` 的私有 `config_path`，目录缓存路径是 `app/catalog.rs` 的私有 `catalog_cache`。等出现第二个消费者再抽，避免为两个调用点开一个公共面。
+**四个数据目录的拼法在 `adapters::root`**：`library(root)` / `presets(root)` / `thumbs(root)` / `paste(root)`（P5 起；此前因为只有一个消费者没建）。配置文件路径仍是 `app/config.rs` 的私有 `config_path`，目录缓存路径仍是 `app/catalog.rs` 的私有 `catalog_cache`。
 
 **别处不许 `format!("logs/{id}.json")`** —— 路径拼错编译器不管。
 
@@ -3530,6 +3536,12 @@ fn evict_thumbs(dir: &Path) -> io::Result<()> {
 
 **500 MB / 5000 个** —— 一个缩略图约 100 KB，5000 个就是 500 MB，两个上限同时管。
 
+**解码前先看像素数**：`width * height > 40_000_000` 直接不生成（返回 `None`，界面给占位图）。一个 20 MB 的 JPEG 可以解出 100 MP ≈ 400 MB 位图，没有这条线，缩略图自己就能把内存打爆。
+
+**缩略图统一存 png**：没有质量参数要调，`<key>.png` 一把梭；key = `hash(源路径 + mtime + 字节数)`（`DefaultHasher`，缓存标识不是安全用途）。
+
+**「清空缩略图缓存」清内容、保留目录**：下一次生成直接写进来，不用重建目录。
+
 **为什么用 `atime` 不用 `mtime`：** 缩略图生成后不会被改（`mtime` 固定），只有被读过才更新 `atime`。用 `mtime` 淘汰会变成「按生成顺序删」，常用的和不常用的没有区别。
 
 **Windows 上 `atime` 可能被禁用**（`NtfsDisableLastAccessUpdate` 默认开）。降级用 `mtime` —— 效果差一点，但不会坏。
@@ -3936,6 +3948,10 @@ self.clear_in_flight(&work.id);   // 成功、失败、panic 都要清，否则�
 ### 13.1 用 Tauri CLI
 
 `@tauri-apps/cli` 已在 `devDependencies`，`npm run tauri build` 是唯一打包入口；不另建 Makefile。前端资源编译期已嵌入。P6 若要固定产物名 / 签名，只改 `tauri.conf.json` 或增加 `package.json` script。
+
+图标源图是 `src-tauri/icons/source.png`（不在 `public/`，否则会被 Vite 拷进 `dist`、多背 1.1 MB）。换图标后重跑 `npx tauri icon src-tauri/icons/source.png`。
+
+**换图标后必须删 `src-tauri/target/<profile>/build/link-video-*/` 再打包**：`tauri-build` 把 `resource.rc`（含 `32512 ICON .../icon.ico`）缓存 在 build-script 的 `out/` 里，只改图标文件不会触发它重跑，`cargo clean -p link-video` 也不清这个目录；结果是 exe 内嵌图标仍是旧的。删目录后 `npm run tauri build` 才会重新编译资源。
 
 ### 13.2 改过 `src/` 必须重新构建 / 打包
 

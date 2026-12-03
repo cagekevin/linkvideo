@@ -4,9 +4,12 @@
 
 pub mod composer;
 pub mod drafts;
+pub mod library;
+pub mod presets;
 pub mod settings;
 pub mod state;
 pub mod tasks;
+pub mod transfer;
 
 use std::sync::Arc;
 

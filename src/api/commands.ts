@@ -1,7 +1,25 @@
 /** 命令封装：`invoke` 只出现在这个目录（plan §5.1）。 */
 
 import { invoke } from "@tauri-apps/api/core";
-import type { Defaults, DraftParams, Problem, Spec, UiState, Wish } from "./types";
+import type {
+  ApplyPresetResult,
+  Defaults,
+  DraftParams,
+  ExampleSeed,
+  ExportRequest,
+  FeedConfig,
+  ImportResult,
+  LibraryItem,
+  LibraryKind,
+  LibraryThumb,
+  PresetsView,
+  PreviewRequest,
+  Problem,
+  SettingsPatch,
+  Spec,
+  UiState,
+  Wish,
+} from "./types";
 
 export function getState(): Promise<UiState> {
   return invoke<UiState>("get_state");
@@ -109,4 +127,88 @@ export function refreshCatalog(): Promise<Record<string, never>> {
 /** 认证暂停后的继续。 */
 export function resumeQueue(): Promise<Record<string, never>> {
   return invoke("resume_queue");
+}
+
+// ---------- 素材库 ----------
+
+export function listLibrary(): Promise<{ items: LibraryItem[]; problems: Problem[] }> {
+  return invoke("list_library");
+}
+
+/** 一次最多 200 个（后端整批拒绝）。分批节奏见 `useLibrary`。 */
+export function libraryThumbs(names: string[]): Promise<{ thumbs: LibraryThumb[] }> {
+  return invoke("library_thumbs", { names });
+}
+
+export function addToLibrary(
+  paths: string[],
+): Promise<{ added: string[]; problems: Problem[] }> {
+  return invoke("add_to_library", { paths });
+}
+
+export function deleteLibraryItem(name: string): Promise<Record<string, never>> {
+  return invoke("delete_library_item", { name });
+}
+
+/** 存进素材库：归档产物（`Done` 时是 mp4），回复核 `canSaveToLibrary`。 */
+export function saveTaskToLibrary(
+  id: string,
+): Promise<{ name: string; kind: LibraryKind }> {
+  return invoke("save_task_to_library", { id });
+}
+
+export function clearThumbCache(): Promise<{ removed: number; bytes: number }> {
+  return invoke("clear_thumb_cache");
+}
+
+// ---------- 预设 ----------
+
+export function listPresets(): Promise<PresetsView> {
+  return invoke("list_presets");
+}
+
+/** 保存（新建或改）；`problems` 非空时 `id` 为 null，什么都没写。 */
+export function savePreset(
+  preset: { id?: string; name: string | null; text: string; images: Spec[] },
+): Promise<{ id: string | null; displayName: string; problems: Problem[] }> {
+  return invoke("save_preset", preset);
+}
+
+export function deletePreset(id: string): Promise<Record<string, never>> {
+  return invoke("delete_preset", { id });
+}
+
+export function applyPreset(id: string): Promise<ApplyPresetResult> {
+  return invoke("apply_preset", { id });
+}
+
+// ---------- 导入导出 ----------
+
+/** 导入：`params` 来自编辑区此刻的值（提示词清单用）；整份失败时 `ids` 为空。 */
+export function importDrafts(
+  path: string,
+  params: DraftParams,
+): Promise<ImportResult> {
+  return invoke("import_drafts", { path, params });
+}
+
+export function exportDrafts(payload: ExportRequest): Promise<{ count: number }> {
+  return invoke("export_drafts", payload);
+}
+
+// ---------- 设置 / 预览 / 示例 ----------
+
+/** 写配置：只含 PRD 暴露的字段，成功后返回新配置（与 `UiState.config` 同形状）。 */
+export function updateSettings(patch: SettingsPatch): Promise<FeedConfig> {
+  return invoke("update_settings", { patch });
+}
+
+/** 查看将发出的请求体：与提交共用 `create_body`，图片位置在 `unresolved` 里。 */
+export function previewRequest(id: string): Promise<PreviewRequest> {
+  return invoke("preview_request", { id });
+}
+
+/** 先看示例：复制示例图进库 + 建一条待发（不发布），返回预填内容。 */
+export function loadExample(): Promise<ExampleSeed> {
+  return invoke("load_example");
 }

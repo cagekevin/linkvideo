@@ -429,6 +429,34 @@ fn finish(
 
     let records = state.snapshot.load();
     runner.recover(records.as_slice(), now);
+
+    // 粘贴图清理：只删「没被任何记录引用」且超过 7 天的。快照已在手，纯 fs 删除。
+    let referenced = crate::app::paste::referenced_names(records.as_slice());
+    let (paste_removed, paste_kept) = crate::app::paste::gc(&root, &referenced, now);
+    if paste_removed > 0 {
+        log.line(
+            Level::Info,
+            "",
+            "cleanup",
+            &[
+                ("detail", "paste gc"),
+                ("removed", &paste_removed.to_string()),
+                ("kept", &paste_kept.to_string()),
+            ],
+        );
+    }
+
+    // 缩略图缓存启动清一次：只按容量淘汰，不阻塞 ready（目录扫描是毫秒级）。
+    let thumb_dir = crate::adapters::root::thumbs(&root);
+    if let Err(error) = crate::adapters::thumbs::evict(&thumb_dir) {
+        log.line(
+            Level::Warn,
+            "",
+            "cleanup",
+            &[("detail", &format!("缩略图淘汰失败: {error}"))],
+        );
+    }
+
     ready.store(true, Ordering::SeqCst);
     if start_runner {
         runner.start();

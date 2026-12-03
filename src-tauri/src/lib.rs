@@ -105,6 +105,7 @@ pub fn run() {
     let scope_service = Arc::clone(&boot.service);
     let marker_root = boot.root.clone();
     let marker_log = boot.state.log.clone();
+    let scope_root = boot.root.clone();
     let notifier = Arc::new(TauriNotifier::default());
     let sink_for_setup = Arc::clone(&sink);
 
@@ -135,32 +136,56 @@ pub fn run() {
             commands::settings::set_api_key,
             commands::settings::refresh_catalog,
             commands::settings::resume_queue,
+            commands::settings::update_settings,
+            commands::library::list_library,
+            commands::library::library_thumbs,
+            commands::library::add_to_library,
+            commands::library::delete_library_item,
+            commands::library::save_task_to_library,
+            commands::library::clear_thumb_cache,
+            commands::presets::list_presets,
+            commands::presets::save_preset,
+            commands::presets::delete_preset,
+            commands::presets::apply_preset,
+            commands::transfer::import_drafts,
+            commands::transfer::export_drafts,
+            commands::composer::preview_request,
+            commands::composer::load_example,
         ])
         .setup(move |app| {
             // 事件与通知都等窗口就绪后再装 handle：`boot` 阶段还没有 `AppHandle`。
             let _ = sink_for_setup.handle.set(app.handle().clone());
 
-            // 播放 scope 按真实输出根（plan §0.8）：静态配置表达不了便携/自定义目录。
-            let output = scope_service.output_dir();
-            match std::fs::create_dir_all(&output)
-                .and_then(|()| std::fs::canonicalize(&output))
-            {
-                Ok(dir) => {
-                    if let Err(error) = app.asset_protocol_scope().allow_directory(dir, true) {
-                        log.line(
-                            Level::Warn,
-                            "",
-                            "cleanup",
-                            &[("detail", &format!("播放 scope 授权失败: {error}"))],
-                        );
+            // 本地图片 / 视频的读取 scope 按真实目录授权（plan §0.8、§5.3）：
+            // 静态配置表达不了便携根与自定义输出目录。
+            let mut scope_dirs = vec![scope_service.output_dir()];
+            scope_dirs.push(adapters::root::library(&scope_root));
+            scope_dirs.push(adapters::root::thumbs(&scope_root));
+            // 粘贴图也要能被编辑区显示：P4 漏了这一条，P5 补上。
+            scope_dirs.push(adapters::root::paste(&scope_root));
+
+            for dir in scope_dirs {
+                match std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::canonicalize(&dir))
+                {
+                    Ok(resolved) => {
+                        if let Err(error) = app.asset_protocol_scope().allow_directory(resolved, true)
+                        {
+                            log.line(
+                                Level::Warn,
+                                "",
+                                "cleanup",
+                                &[("detail", &format!("scope 授权失败 {}: {error}", dir.display()))],
+                            );
+                        }
                     }
+                    Err(error) => log.line(
+                        Level::Warn,
+                        "",
+                        "cleanup",
+                        &[("detail", &format!("scope 目录不可用 {}: {error}", dir.display()))],
+                    ),
                 }
-                Err(error) => log.line(
-                    Level::Warn,
-                    "",
-                    "cleanup",
-                    &[("detail", &format!("播放 scope 目录不可用: {error}"))],
-                ),
             }
             // 通知只在队列从「忙」转到「闲」时发；这里把系统通道交给 Runner。
             if notifier.handle.set(app.handle().clone()).is_ok() {

@@ -119,6 +119,20 @@ pub fn remove_file_durable(path: &Path) -> io::Result<()> {
     sync_dir(path.parent())
 }
 
+/// 复制文件：先拷到目标目录的 tmp，再 rename。目标目录不存在就连它一起建。
+/// 不返回 `Problem`；失败由调用方映射（素材库把坏条目收进 `problems`）。
+pub fn copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
+    let src = long_path(src);
+    let dst = long_path(dst);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = long_path(&sibling_tmp(&dst));
+    let copied = fs::copy(&src, &tmp)?;
+    replace_file(&tmp, &dst)?;
+    Ok(copied)
+}
+
 /// 删除 `logs/` 与 `data/` 下的 `*.tmp`；锁已持有，无并发写者。
 /// 返回删除失败的路径与错误，由调用方记日志后继续。
 pub fn cleanup_orphan_tmp(root: &Path) -> Vec<(PathBuf, io::Error)> {
@@ -340,6 +354,26 @@ mod tests {
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!has_tmp, "rename 前失败应删掉 tmp");
+    }
+
+    #[test]
+    fn copy_file_creates_parent_and_leaves_no_tmp() {
+        let dir = TempDir::new("copy-file");
+        let source = dir.path().join("a.png");
+        fs::write(&source, b"png-bytes").unwrap();
+        let target = dir.path().join("library").join("a.png");
+
+        let copied = copy_file(&source, &target).unwrap();
+
+        assert_eq!(copied, 9);
+        assert_eq!(fs::read(&target).unwrap(), b"png-bytes");
+        assert!(source.exists(), "复制不搬走原文件");
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join("library"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "rename 成功后不留 tmp");
     }
 
     #[test]

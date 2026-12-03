@@ -19,6 +19,7 @@ const listeners = new Set<() => void>();
 let started = false;
 let refreshing = false;
 let dirty = false;
+let timer: number | null = null;
 
 function publish(next: StoreSnapshot): void {
   snapshot = next;
@@ -49,9 +50,23 @@ async function load(): Promise<void> {
   }
 }
 
-/** 手动重拉（重试按钮、事件回调都走这里）。 */
+/** 手动重拉（重试按钮、命令成功后的对齐都走这里）：立刻拉。 */
 export function refresh(): void {
   void load();
+}
+
+/**
+ * 事件触发的重拉：100 ms 尾随合并。
+ *
+ * 5000 条时一次 `get_state` 要序列化整表；发布一批会连着发几千条事件，
+ * 不合并就是把整表拉几千遍。合并只影响「什么时候拉」，快照仍只有一份。
+ */
+function scheduleRefresh(): void {
+  if (timer !== null) return;
+  timer = window.setTimeout(() => {
+    timer = null;
+    void load();
+  }, 100);
 }
 
 /** 挂载时调用一次；重复调用无副作用（StrictMode 双执行也只会订阅一次）。 */
@@ -59,7 +74,7 @@ export function startStore(): void {
   if (started) return;
   started = true;
   // 纯浏览器（`npm run dev` 不带 Tauri）里 listen 会失败：没有事件就算了，首屏仍靠 get_state。
-  void subscribeEvents(() => refresh()).catch(() => undefined);
+  void subscribeEvents(() => scheduleRefresh()).catch(() => undefined);
   refresh();
 }
 

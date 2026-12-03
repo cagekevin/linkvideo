@@ -165,12 +165,120 @@ export type FeedConfig = {
   defaults: Defaults;
   outputDir: string;
   dateSubdir: boolean;
+  /** 文件名格式：后端 `NameFormat` 的 wire（snake_case）。 */
+  nameFormat: "summary_id" | "id_only" | "custom";
+  nameTemplate: string | null;
   concurrency: number;
   maxAttempts: number;
   notifyOnFinish: boolean;
   clearEditorAfterQueue: boolean;
   confirmBeforePublish: boolean;
   confirmPresetOverwrite: boolean;
+};
+
+/** 设置写入：缺省 = 这一项不动；内部字段不许出现（后端 `deny_unknown_fields`）。 */
+export type SettingsPatch = {
+  defaults?: Defaults;
+  outputDir?: string;
+  dateSubdir?: boolean;
+  nameFormat?: "summary_id" | "id_only" | "custom";
+  nameTemplate?: string | null;
+  concurrency?: number;
+  maxAttempts?: number;
+  clearEditorAfterQueue?: boolean;
+  confirmBeforePublish?: boolean;
+  confirmPresetOverwrite?: boolean;
+};
+
+// ---------- 素材库 ----------
+
+export type LibraryKind = "image" | "video" | "audio" | "other";
+
+export type LibraryItem = {
+  name: string;
+  /** 库里的绝对路径；加进素材槽时交给 `inspectAsset` 校验。 */
+  absPath: string;
+  bytes: number;
+  modifiedAt: number;
+  /** 按扩展名派生，只决定占位图样式。 */
+  kind: LibraryKind;
+  /** 能不能进素材槽：本期只有图片。前端只读它，不写 `kind ===`。 */
+  usable: boolean;
+};
+
+export type LibraryThumb = {
+  name: string;
+  /** 生成失败（视频 / 坏图 / 超大）时为 null，界面给占位图。 */
+  absPath: string | null;
+};
+
+// ---------- 预设 ----------
+
+export type PresetAssetView = {
+  file: string;
+  present: boolean;
+};
+
+export type PresetView = {
+  id: string;
+  name: string | null;
+  /** Rust 算好：名字 → 正文首行前 16 字 → 「未命名」。 */
+  displayName: string;
+  text: string;
+  images: PresetAssetView[];
+  /** 已缺几个素材。 */
+  missing: number;
+  thumb: string | null;
+};
+
+export type BadPreset = { index: number; reason: string };
+
+export type PresetsView = {
+  presets: PresetView[];
+  bad: BadPreset[];
+  /** 清单整体坏掉时的备份文件名。 */
+  brokenBackup: string | null;
+  /** 「有 N 条预设读不出来」的那句话。 */
+  notice: string | null;
+};
+
+export type ApplyPresetResult = {
+  text: string;
+  specs: Spec[];
+  missing: string[];
+  /** 缺素材时的提示文案；没有缺就是空串。 */
+  message: string;
+};
+
+// ---------- 导入导出 ----------
+
+export type ImportFormat = "prompts" | "tasks";
+
+export type ImportResult = {
+  /** 为空 = 一条都没导（整份被拒）。 */
+  ids: string[];
+  format: ImportFormat;
+  problems: Problem[];
+};
+
+export type ExportRequest = {
+  ids: string[];
+  path: string;
+  format: "tasks" | "prompts";
+};
+
+// ---------- 请求体预览 / 示例 ----------
+
+export type PreviewRequest = {
+  request: unknown;
+  /** 提交时才解析的字段，例如 `["imageList, #1"]`。 */
+  unresolved: string[];
+};
+
+export type ExampleSeed = {
+  specs: Spec[];
+  prompt: string;
+  defaults: Defaults;
 };
 
 export type CatalogView = {
