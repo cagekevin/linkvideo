@@ -73,12 +73,17 @@ export type FileView = {
   absPath: string | null;
 };
 
+/** 任务分组：Rust `Stage` 的 wire，前端只读，不自己归类（plan 09 §0.3）。 */
+export type TaskStage = "draft" | "queued" | "running" | "finished";
+
 export type TaskView = {
   viewVersion: 1;
   id: string;
   batchId: string | null;
   status: string;
   statusLabel: string;
+  /** 在跑 / 排队 / 待发 / 已结束，与顶部 counts 同源。 */
+  stage: TaskStage;
   prompt: string;
   model: string;
   modelName: string;
@@ -217,6 +222,8 @@ export type LibraryThumb = {
 export type PresetAssetView = {
   file: string;
   present: boolean;
+  /** 素材副本的绝对路径；卡片缩略图直接用它。 */
+  absPath: string;
 };
 
 export type PresetView = {
@@ -228,7 +235,6 @@ export type PresetView = {
   images: PresetAssetView[];
   /** 已缺几个素材。 */
   missing: number;
-  thumb: string | null;
 };
 
 export type BadPreset = { index: number; reason: string };

@@ -131,7 +131,7 @@ export function resumeQueue(): Promise<Record<string, never>> {
 
 // ---------- 素材库 ----------
 
-export function listLibrary(): Promise<{ items: LibraryItem[]; problems: Problem[] }> {
+export function listLibrary(): Promise<{ items: LibraryItem[] }> {
   return invoke("list_library");
 }
 

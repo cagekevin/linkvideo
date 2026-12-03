@@ -1486,6 +1486,7 @@ Authorization: Bearer <token>
       "batchId": "b7d21f04",
       "status": "running",
       "statusLabel": "生成中",
+      "stage": "running",
       "prompt": "商品展示，镜头缓慢推进",
       "model": "SEED_MINI",
       "modelName": "Seedance 2.0 mini",
@@ -1522,6 +1523,7 @@ Authorization: Bearer <token>
 | `counts.spentTotal` | 所有尝试的点数之和（估算） |
 | `counts.ready` | 启动扫描完成没 |
 | `tasks[].status` | 机器名：`draft` / `pending` / `submitting` / `running` / `timeout` / `unresolved` / `download_failed` / `done` / `no_artifact` / `failed` / `expired` |
+| `tasks[].stage` | 分组：`draft` / `queued` / `running` / `finished`。与顶部 `counts` 同一来源；要分组就只看它，不按 `status` 自己归类 |
 | `tasks[].files[].path` | **相对输出目录**，如 `2026-12-01/a3f9c1e2.mp4` |
 | `tasks[].files[].present` | 文件现在还在不在 |
 | `tasks[].files[].absPath` | 绝对路径，供播放器与「打开文件夹」用；`path` 为空时为 `null` |

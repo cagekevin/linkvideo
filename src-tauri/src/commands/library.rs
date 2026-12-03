@@ -12,7 +12,8 @@ use crate::commands::{AppError, AppHandles, blocking};
 pub async fn list_library(handles: State<'_, AppHandles>) -> Result<Value, AppError> {
     blocking(&handles, |service| {
         let items = service.list_library().map_err(AppError::from)?;
-        Ok(json!({ "items": items, "problems": [] }))
+        // 不带 `problems`：扫描库没有「部分失败」这回事，有问题就是命令级错误。
+        Ok(json!({ "items": items }))
     })
     .await
 }

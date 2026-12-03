@@ -27,15 +27,16 @@ import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/Toast";
 import { estimateRemaining } from "../../lib/eta";
 import { formatElapsed } from "../../lib/format";
-import { stageOf, toneOf, type TaskStage } from "../../lib/status";
+import { toneOf } from "../../lib/status";
+import type { TaskStage } from "../../api";
 import { refresh } from "../../state/store";
 import { Player } from "./Player";
 
 /**
  * 任务中心：已发布记录的状态、耗时、花费、ETA 与动作。
  *
- * 动作资格只读后端给的 `actions`，不在这里按状态推；分组只读 `stageOf`，
- * 颜色只走 `toneOf`，文字一律用 `statusLabel`（plan §6.6）。
+ * 动作资格只读后端给的 `actions`，不在这里按状态推；分组只读 `task.stage`，
+ * 颜色只走 `toneOf`，文字一律用 `statusLabel`（plan 09 §0.3）。
  */
 
 export type TaskCenterProps = {
@@ -87,7 +88,7 @@ export function TaskCenter({
 
   const keyword = query.trim().toLowerCase();
   const visible = tasks.filter((task) => {
-    if (filter !== "all" && stageOf(task.status) !== filter) return false;
+    if (filter !== "all" && task.stage !== filter) return false;
     if (!keyword) return true;
     return (
       task.prompt.toLowerCase().includes(keyword) ||
@@ -178,8 +179,7 @@ export function TaskCenter({
         ) : (
           <div className="flex flex-col gap-1.5">
             {visible.map((task) => {
-              const stage = stageOf(task.status);
-              const elapsed = elapsedSeconds(task, now, stage === "finished");
+              const elapsed = elapsedSeconds(task, now, task.stage === "finished");
               const open = expanded.has(task.id);
               return (
                 <Card key={task.id} className="group px-2.5 py-2">

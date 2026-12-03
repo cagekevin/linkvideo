@@ -1,5 +1,5 @@
 import { useEffect, type RefObject } from "react";
-import { onFileDrop } from "../../api/window";
+import { onFileDrop } from "../api/window";
 
 /**
  * 窗口级拖入：只有 Tauri 的 drop 事件拿得到真实路径。

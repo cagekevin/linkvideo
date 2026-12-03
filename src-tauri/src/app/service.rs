@@ -799,8 +799,7 @@ impl Service {
         let record = self.state.load_one(id)?;
         let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
         for file in &record.files {
-            let path = output_dir.join(&file.path);
-            if path.is_file() {
+            if let Some(path) = view::present_path(file, &output_dir, now)? {
                 return Ok(path);
             }
         }
@@ -944,7 +943,7 @@ impl Service {
                 format!("一次最多取 {} 个缩略图", crate::app::thumbs::MAX_BATCH),
             ));
         }
-        Ok(thumbs::thumbs_for(&self.root, names))
+        Ok(thumbs::thumbs_for(&self.root, names, self.now()))
     }
 
     /// 手动加库：先 `admit::inspect` 再复制，只收图片。
@@ -967,11 +966,14 @@ impl Service {
         if !view::actions(&record, &output_dir, now)?.can_save_to_library {
             return Err(not_allowed(now, &record, "存进素材库"));
         }
-        let source = record
-            .files
-            .iter()
-            .map(|file| output_dir.join(&file.path))
-            .find(|path| path.is_file())
+        let mut source = None;
+        for file in &record.files {
+            if let Some(path) = view::present_path(file, &output_dir, now)? {
+                source = Some(path);
+                break;
+            }
+        }
+        let source = source
             .ok_or_else(|| with_task(Problem::not_found_at(now, "产物文件不在了"), id))?;
 
         let dir = library::ensure_dir(&self.root);
@@ -1007,16 +1009,11 @@ impl Service {
                         json!({
                             "file": asset.file,
                             "present": path.is_file(),
+                            // 卡片缩略图直接用它：不再另生成一份缩略图来「猜」是哪张。
+                            "absPath": path.to_string_lossy(),
                         })
                     })
                     .collect();
-                let thumb = preset
-                    .assets
-                    .first()
-                    .map(|asset| store.asset_path(asset))
-                    .filter(|path| path.is_file())
-                    .and_then(|path| thumbs::thumb(&self.root, &path))
-                    .map(|path| path.to_string_lossy().to_string());
                 let missing = preset
                     .assets
                     .iter()
@@ -1029,7 +1026,6 @@ impl Service {
                     "text": preset.text,
                     "images": images,
                     "missing": missing,
-                    "thumb": thumb,
                 })
             })
             .collect();

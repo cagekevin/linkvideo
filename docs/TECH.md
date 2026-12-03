@@ -325,6 +325,7 @@ pub struct StatusRow {
     pub label: &'static str,
     pub holds_slot: bool,
     pub terminal: bool,
+    pub stage: Stage,               // Draft | Queued | Running | Finished
     pub job: Option<Job>,
     pub priority: u32,
 }
@@ -346,12 +347,17 @@ pub fn actions(record: &TaskRecord, files_present: bool, now: u64) -> Actions { 
 
 pub enum Job { Submit, Recheck, RecheckFinal, Redownload }
 
+/// 任务分组：`counts` 的四个数与前端筛选同读它，前端不自己归类。
+pub enum Stage { Draft, Queued, Running, Finished }
+
 pub const TABLE: [StatusRow; 11] = [ ... ];
 
 pub fn row(status: TaskStatus) -> &'static StatusRow {
     TABLE.iter().find(|r| r.status == status)
         .expect("状态表漏了这个状态")
 }
+
+**分组是表里的一列，不是一条推导规则。** `unresolved` 与 `download_failed` 既不占槽、也不是终态，却必须算「已结束」—— 所以 `Stage` 只能显式写在 `StatusRow` 里。`view::counts` 按 `stage` 数三个数（running / queued / finished），前端筛选读投影的 `TaskView.stage`（`/state` 同字段），两边同一个来源。
 
 /// 迁移是否合法。合法迁移写在一张表里，不散在 if。
 pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
@@ -922,6 +928,17 @@ pub struct PresetAsset {
 
 **显示名由 Rust 给**：`PresetView.displayName` = 名字 → 正文首行前 16 个**字符** → 「未命名」。前端只渲染，不截字（与 `statusLabel` 同口径）。
 
+**视图（`list_presets`）**：每条 `images[]` 给 `{ file, present, absPath }` —— `present` 与 `absPath` 来自同一个 `asset_path`；卡片缩略图直接用第一个 `present` 的 `absPath`（`data/presets` 已在 asset scope 里），不再另生成一份缩略图。编辑态打开时用 `apply_preset` 拿回 `specs` 预填素材，前端不再传 `images: []`。
+
+**保存是「暂存目录 + 换名」，不是「先删后写」**（编辑态的素材源就是旧 `<id>/` 里的副本，顺序反了就是删源再复制）：
+
+1. 复制到 `<id>.tmp-<短码>/`；
+2. 全部校验通过（素材重验走 `admit::inspect`，不信任前端传的 `sizeAtAdmit`）；
+3. 删旧 `<id>/` → `fs::rename(tmp, <id>)`（Windows 上 `rename` 不能覆盖已存在目录，所以这一步不原子）；
+4. 最后写 manifest（原子写）。
+
+任何一步失败只删 `tmp`，不碰 `<id>/`。第 3 步「旧目录已删、tmp 未改名」之间断电，`load` 会收养 `<id>.tmp-*`（`<id>` 不存在就改名回去，存在就删临时目录），所以最多回到「已完成的旧版本」。`manifest.json` 写失败（第 4 步）是已知残余窗口：素材已换成新目录、清单仍是旧的，表现为「缺 N 个素材」；重存一次即恢复。
+
 ### 2.13.1 素材库与预设的异常边界
 
 这两个都是「用户能在文件管理器里随便动」的目录 —— 所以文件损坏、被删、被改名是**常态**，不是异常。
@@ -1184,6 +1201,7 @@ pub fn view(
   "batchId": "b7d21f04",
   "status": "running",
   "statusLabel": "生成中",
+  "stage": "running",
   "prompt": "商品展示，镜头缓慢推进",
   "model": "SEED_MINI",
   "modelName": "Seedance 2.0 mini",
@@ -1194,7 +1212,7 @@ pub fn view(
   "images": [{ "source": { "type": "local", "path": "D:/a.jpg" }, "kind": "image", "sizeAtAdmit": null }],
   "files": [
     { "path": "2026-12-01/a3f9c1e2.mp4", "name": "镜头推进_a3f9c1e2.mp4",
-      "bytes": 2025074, "present": true }
+      "bytes": 2025074, "present": true, "absPath": "D:/output/2026-12-01/a3f9c1e2.mp4" }
   ],
   "filesMissing": false,
   "lost": false,
@@ -1209,22 +1227,22 @@ pub fn view(
 }
 ```
 
-派生字段只有三个：`statusLabel`（查表）、`modelName`（查 catalog）、`files[].present`（stat）。
+派生字段只有四个：`statusLabel`（查表）、`stage`（查 `StatusRow.stage` 那一列）、`modelName`（查 catalog）、`files[].present` / `files[].absPath`（同一次 stat，同一个 `view::present_path`）。
 
 **`files[].name` 不是派生字段** —— 它直接取存好的 `FileEntry.name`（下载改名时写入），不在 `view()` 里按 `display_name` 重算。上面的对照表就是理由。
 
 `unitCost` 取 `attempts` 里**最后一个 `Some(points)`**（历史价，不是当前目录价）——查询失败追加的 `None` 不能把它冲掉。
 `spent` 取 `attempts` 全部 `points` 求和。
 
-#### `present` 的 stat 策略
+#### `present` / `absPath` 的 stat 策略
 
-P2 不做 2 秒缓存（记债），每次 `view` 都 `stat`：
+唯一入口是 `view::present_path(file, output_dir, now) -> Result<Option<PathBuf>, Problem>`：里面 `long_path(output_dir.join(file.path))` 拼一次、`metadata` 查一次，`present` 与 `absPath` 都从这一个返回值派生（`reveal_target` / `save_task_to_library` 也走它）。P2 不做 2 秒缓存（记债），每次 `view` 都 `stat`：
 
-- `Ok(metadata)` 且是文件 ⇒ `present: true`；
-- `NotFound` ⇒ `present: false`（正常态，不报错）；
+- `Ok(metadata)` 且是文件 ⇒ `present: true`，`absPath` 给绝对路径；
+- `NotFound` ⇒ `present: false`、`absPath: null`（正常态，不报错）；
 - 其他 IO 错误（权限、不是目录等）⇒ `view` 返回 `Err(Problem)`，`/state` 映射 500，不谎报丢失。
 
-**路径是 `output_dir` 拼 `FileEntry.path` 后的完整路径** —— 用相对路径 stat 会查错目录。
+**路径是 `output_dir` 拼 `FileEntry.path` 后的完整路径，且必须过 `long_path`** —— 用相对路径 stat 会查错目录；Windows 上超过 260 字符不包前缀会假阴性（「界面能播、打开文件夹说没有产物」）。`runner` 的新下载落点（`date_subdir`）拼的是「要写到哪」，不是「既有产物在不在」，不并进这里。
 
 `filesMissing` 由本次 `present` 派生：有任何一条 `present: false` 才是 `true`；没有产物时 `false`。`TaskRecord.files_missing` 是 v1 遗留字段，P2 起不再写、不再读；删除它要 bump `CURRENT_SCHEMA_VERSION` 并提供 v1→v2 迁移（见 `TD-03-8`）。
 
@@ -1656,6 +1674,8 @@ pub fn enqueue(state: &AppState, wish: Wish, catalog: &Catalog) -> Result<TaskRe
 **`attempts` 入队时是空数组。** 它记录「每次提交尝试」，不是「入队动作」。提前塞一条会让账本出现「从未提交却有一条尝试」，也会让 `attempt_count` 和 `attempts.len()` 对不上。
 
 ### 5.2 发布：纯状态迁移
+
+**发布前闸门（`quote_publish` / `publish_drafts`）复用同一个 `preflight`**：它按每条 `DraftInput` 调 `admit::inspect` —— 素材判据只有这一处（存在 / 格式 / 单张 20 MB / 合计 150 MB），`preflight` 自己不 stat。返回的 `Subject::SpecIndex` 换回 `preflight` 自己的 `Subject::RequestIndex` / `DraftOrder`（一个 `Subject` 表达不了「第 2 条的第 1 张」，所以逐张下标不保留），再并入 `problems`。价格算不出来只挡发布、不挡入队。
 
 ```rust
 pub fn publish(root: &Path, ids: &[String], catalog: &Catalog, config: &Config)
@@ -2700,7 +2720,7 @@ pub enum Action {
 启动流程：
 
 ```
-① 抢单实例锁（失败 ⇒ 激活已开窗口，退出 0）；建日志、生成 / 校验 `data/http-token`
+① 单实例判定（`instance`，失败 ⇒ 叫窗口 / 问一句 / 结束卡死实例，退出 0）；建日志（**先于 `data/lock`**）；抢 `data/lock`（目录保护）；生成 / 校验 `data/http-token`
 ② 清理残留：`logs/`、`data/` 下 `*.tmp` 全删（`.part` 清理 P2 不做）
 ③ 本机 HTTP 先起，`ready=false`
 ④ 扫 logs/ 全部记录，装 `AppState` / `CatalogStore` / `Runner` / `Service`
@@ -3355,18 +3375,30 @@ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 
 **它和 `replace_file` 是两种语义，不能混用：** `replace_file` 覆盖目标（原子写、同一任务的 `.part` 落盘）；`rename_noreplace` 目标存在就失败（显示名抢注，§5.5）。
 
-### 7.2 单实例锁
+### 7.2 单实例：两层
 
-```rust
-pub struct FileLock { _file: File, path: PathBuf }
-```
+| 层 | 管什么 | 实现 |
+| --- | --- | --- |
+| ① `adapters::instance` | **本 app 是否已有实例**（与 exe 放哪无关） | Windows `CreateMutexW` + `ERROR_ALREADY_EXISTS`；Unix `flock` 临时文件。`Guard` 活到进程退出 |
+| ② `adapters::lock::FileLock` | **这个 `data/` 是否被别的进程写着** | `data/lock`，Windows `share_mode(0)` 独占打开、Unix `libc::flock(LOCK_EX | LOCK_NB)` |
 
-- Windows：`share_mode(0)` 独占打开，第二个句柄拿到 `ERROR_SHARING_VIOLATION`
-- Unix：`libc::flock(LOCK_EX | LOCK_NB)`
+**为什么不是一层**：`FileLock` 锁的是 `<exe 目录>/data/lock`，把 exe 拷到两个目录就能起两个实例。单实例的粒度必须是「一个 app 一个实例」，所以 ① 用系统级互斥；② 降级为目录保护（同一目录、不同版本 exe 的极端情况）。
 
-**锁不存在残留问题** —— 句柄随进程销毁自动释放。磁盘上那个文件一直都在，它是锁的载体。
+**判定放在 `run()` 最前，早于建窗口** —— WebView2 在 `setup` 之前创建，两个实例撞上时 WebView2 先失败 ⇒ Tauri panic ⇒ 闪退。
 
-**抢锁必须在建窗口之前** —— WebView2 在 `setup` 之前创建，两个实例撞上时 WebView2 先失败 ⇒ Tauri panic ⇒ 闪退。
+**冲突处置**（`adapters::window`）：`FindWindowW` 找窗口 → `SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG, 1s)` 判响应：
+
+| 结果 | 动作 |
+| --- | --- |
+| `Responsive` | restore + `SetForegroundWindow` + `FlashWindowEx`（前台激活可能被系统拒绝，闪烁兜底）→ `exit(0)` |
+| `Hung` | MessageBox「无响应（PID x），结束它并继续？」→ 是：`TerminateProcess` → 重试 `instance::acquire` 一次 |
+| `Missing` | MessageBox「还在运行或正在退出，界面没出现请去任务管理器」→ `exit(0)` |
+
+**不误杀**：1 秒超时或 `SMTO_ABORTIFHUNG` 提前中止才判 `Hung`；`TerminateProcess` 之前必须用户点「是」。第二实例退出码 `0`（不是错误）；`exit(4)` 只给「`data/` 被占」。
+
+**两层都没有残留问题** —— 句柄 / mutex 随进程销毁自动释放。`data/lock` 文件一直都在，它是锁的载体。
+
+**日志必须先于 `data/lock`** —— 锁冲突是唯一「连 `run.log` 都没有」的启动失败，否则用户只看到「双击没反应」。
 
 ### 7.3 数据目录
 
@@ -3503,7 +3535,7 @@ const THUMB_CACHE_MAX_FILES: usize = 5000;
 
 | 触发时机 | 说明 |
 |---|---|
-| 每次生成新缩略图后 | 检查一次总量 |
+| 每批缩略图生成完之后 | 检查一次总量（`thumbs_for` 末尾调一次 `evict`，不是每张一次 —— 5000 缓存时 200 张 = 100 万次 stat） |
 | 启动时 | 扫一次目录 |
 | 用户点「清空缓存」 | 全删 |
 
@@ -4349,17 +4381,22 @@ npm run tauri build          # 打包
 `AppState`：`create_draft` / `create_drafts` / `patch` / `delete` / `reorder_drafts` / `copy_draft`。
 `reorder_drafts` 只置换 `Draft` 自己的 seq（号池 = 现有 draft seq 升序，不碰 `Pending`、不推进 `next_seq`）；`copy_draft` 插在原条之后、从队尾往前每条 +1。两者共用 `write_locked(SeqScope::BatchChecked)` + 一次 `finish_batch`。第七个入口必须证明前六个做不到，并同提交改 `architecture.md` 的这条。
 
-### 17.2 命令（21 条，全部 `snake_case`）
+### 17.2 命令（36 条，全部 `snake_case`）
 
 | 模块 | 命令 |
 |---|---|
 | `state` | `get_state` |
-| `composer` | `inspect_assets` / `paste_image` / `quote` / `converge_params` / `create_tasks` |
+| `composer` | `inspect_assets` / `paste_image` / `quote` / `converge_params` / `create_tasks` / `preview_request` / `load_example` |
 | `drafts` | `update_draft` / `copy_draft` / `reorder_drafts` / `apply_draft_params` / `delete_tasks` / `quote_publish` / `publish_drafts` |
 | `tasks` | `retry_task` / `download_task` / `mark_task_lost` / `reveal_task` / `open_output_dir` |
-| `settings` | `set_api_key` / `refresh_catalog` / `resume_queue` |
+| `settings` | `set_api_key` / `refresh_catalog` / `resume_queue` / `update_settings` |
+| `library` | `list_library` / `library_thumbs` / `add_to_library` / `delete_library_item` / `save_task_to_library` / `clear_thumb_cache` |
+| `presets` | `list_presets` / `save_preset` / `delete_preset` / `apply_preset` |
+| `transfer` | `import_drafts` / `export_drafts` |
 
 碰 fs / 网络 / opener 的命令体统一走 `commands::blocking`（`spawn_blocking`，返回契约不变）；`#[tauri::command(async)]` 只把函数丢给运行时 worker，阻塞调用照样占 worker，不许用。只有 `converge_params` / `resume_queue` 是纯内存同步。
+
+`preview_request` 与提交共用 `create_body`，但它**要目录**（模型能力决定 `videoType` 与分辨率），所以离线时返回 `catalog_missing` —— 这是边界，不是 bug，不伪装成本地动作。
 
 ### 17.3 事件（一个 variant 一条通道）
 
@@ -4386,6 +4423,6 @@ payload 按 plan §5.2 收窄；前端只当失效通知，收到即重拉 `get_
 
 ### 17.7 前端口径
 
-- 任务中心 = `tasks` − `drafts` 的 id 集合；分组只走 `stageOf`，颜色只走 `toneOf`，文字用 `statusLabel`。
+- 任务中心 = `tasks` − `drafts` 的 id 集合；分组只读 `TaskView.stage`（Rust `StatusRow.stage` 一列，前端不自己归类），颜色只走 `toneOf`，文字用 `statusLabel`。
 - 编辑区一份表单三种模式：新建 / 修改待发（`update_draft`）/ 批量改参数（`apply_draft_params`）/ 从任务载入（种子新建）。
 - 待发顺序只来自 `get_state.drafts`；拖拽提交完整 id 列表（后端要求集合相等）。

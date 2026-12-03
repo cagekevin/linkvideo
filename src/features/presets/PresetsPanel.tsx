@@ -39,6 +39,14 @@ type Editing = {
   images: Spec[];
 };
 
+/** 卡片缩略图：第一个还在的素材（判据是 Rust 给的 `present`，前端不自己判）。 */
+function firstPresentImage(preset: PresetView): string | null {
+  for (const image of preset.images) {
+    if (image.present) return image.absPath;
+  }
+  return null;
+}
+
 export function PresetsPanel({
   open,
   onClose,
@@ -49,24 +57,38 @@ export function PresetsPanel({
 }: PresetsPanelProps) {
   const toast = useToast();
   const presets = usePresets();
-  const [editing, setEditing] = useState<Editing | null>(null);
+  // 编辑态初值只在挂载那一刻取：外层用 `key` 重挂（打开 / 换种子都重挂），不用 effect 同步。
+  const [editing, setEditing] = useState<Editing | null>(
+    seed ? { name: "", text: seed.text, images: seed.images } : null,
+  );
   const [pendingApply, setPendingApply] = useState<PresetView | null>(null);
   const [pendingDelete, setPendingDelete] = useState<PresetView | null>(null);
   const [busy, setBusy] = useState(false);
+  const notice = presets.view?.notice;
 
+  // 打开时读一次清单。
   useEffect(() => {
     if (!open) return;
     void presets.reload();
-    setEditing(seed ? { name: "", text: seed.text, images: seed.images } : null);
-    // seed 只在打开那一刻用一次。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, presets.reload]);
 
+  // 坏条目提示每次打开说一次。
   useEffect(() => {
-    if (open && presets.view?.notice) toast.push(presets.view.notice, "error");
-    // 坏条目提示每次打开说一次。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, presets.view?.notice]);
+    if (!notice) return;
+    toast.push(notice, "error");
+  }, [notice, toast]);
+
+  // 编辑态要带回原素材：用 `apply_preset` 拿回规格（判据仍在 Rust 的 `admit`）。
+  const startEditing = async (preset: PresetView) => {
+    const result = await presets.apply(preset.id);
+    if (result.message) toast.push(result.message, "error");
+    setEditing({
+      id: preset.id,
+      name: preset.name ?? "",
+      text: result.text,
+      images: result.specs,
+    });
+  };
 
   const usePreset = async (preset: PresetView) => {
     const result = await presets.apply(preset.id);
@@ -214,7 +236,7 @@ export function PresetsPanel({
                 className="block w-full overflow-hidden rounded-[10px] border border-black/[0.08] text-left transition-colors hover:border-[var(--color-primary)]/40"
               >
                 <Thumb
-                  absPath={preset.thumb}
+                  absPath={firstPresentImage(preset)}
                   kind="image"
                   className="h-16 w-full"
                 />
@@ -233,14 +255,7 @@ export function PresetsPanel({
                   size="sm"
                   className="h-6 w-6 bg-black/55 text-white hover:bg-black/70"
                   icon={<Pencil size={11} />}
-                  onClick={() =>
-                    setEditing({
-                      id: preset.id,
-                      name: preset.name ?? "",
-                      text: preset.text,
-                      images: [],
-                    })
-                  }
+                  onClick={() => void startEditing(preset)}
                 >
                   修改
                 </Button>

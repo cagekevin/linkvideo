@@ -19,10 +19,10 @@ import { useToast } from "../../components/ui/Toast";
 import { ImageGrid } from "../../components/media/ImageGrid";
 import { insertReference, parse, removeImage } from "../../lib/prompt";
 import { formatBytes } from "../../lib/format";
+import { useWindowDrop } from "../../hooks/useWindowDrop";
 import { useAssetIntake } from "./useAssetIntake";
 import { initialParams, useParams } from "./useParams";
 import { useQuote } from "./useQuote";
-import { useWindowDrop } from "./useWindowDrop";
 
 /**
  * 编辑区：素材槽 + 提示词 + 参数 + 单价 + 加入待发。

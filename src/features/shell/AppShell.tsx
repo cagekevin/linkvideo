@@ -6,19 +6,9 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { KeyRound, ListChecks, RefreshCw, Settings, X } from "lucide-react";
-import {
-  exportDrafts,
-  importDrafts,
-  loadExample,
-  pickJsonl,
-  resumeQueue,
-  saveJsonl,
-  type Spec,
-  type UiState,
-} from "../../api";
+import { resumeQueue, type DraftParams, type Spec, type UiState } from "../../api";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { useToast } from "../../components/ui/Toast";
 import { pauseText } from "../../lib/status";
 import { startStore, refresh, useUiSnapshot } from "../../state/store";
 import { Composer, type EditorParams } from "../composer/Composer";
@@ -27,6 +17,7 @@ import { LibraryPanel } from "../library/LibraryPanel";
 import { PresetsPanel } from "../presets/PresetsPanel";
 import { SettingsPanel } from "../settings/SettingsPanel";
 import { TaskCenter } from "../tasks/TaskCenter";
+import { useTransfer } from "../transfer/useTransfer";
 
 /**
  * 窗口骨架：顶栏 + 三块区域（左任务中心 / 右上编辑区 / 右下待发，PRD §界面）。
@@ -81,16 +72,15 @@ export function AppShell() {
   const resizingWidth = useRef(false);
   const resizingHeight = useRef(false);
   const rightRef = useRef<HTMLDivElement>(null);
-  const toast = useToast();
   const { state, error, loading } = useUiSnapshot();
 
   // 编辑区仍是参数的唯一持有者：这两个 ref 只是让「导入 / 存预设 / 覆盖确认」
   // 在点击那一刻读到最新值，不参与渲染，也不是第二份真值。
-  const editorParams = useRef<EditorParams | null>(null);
+  const editorParams = useRef<DraftParams | null>(null);
   const editorContent = useRef<{ text: string; images: Spec[] }>({ text: "", images: [] });
 
   const onParamsChange = useCallback((params: EditorParams) => {
-    editorParams.current = params;
+    editorParams.current = { ...params, ratio: params.ratio ?? undefined };
   }, []);
   const onContentChange = useCallback((content: { text: string; images: Spec[] }) => {
     editorContent.current = content;
@@ -102,62 +92,11 @@ export function AppShell() {
     [],
   );
 
-  const importPath = useCallback(
-    async (path: string) => {
-      const params = editorParams.current;
-      try {
-        const result = await importDrafts(path, {
-          model: params?.model,
-          resolution: params?.resolution,
-          ratio: params?.ratio ?? undefined,
-          duration: params?.duration,
-          voice: params?.voice,
-        });
-        if (result.problems.length > 0) {
-          for (const problem of result.problems.slice(0, 6)) toast.push(problem.message, "error");
-          toast.push("整份被拒绝，一条都没导入", "error");
-          return;
-        }
-        toast.push(`已导入 ${result.ids.length} 条（${result.format}）`, "success");
-        refresh();
-      } catch (failure) {
-        toast.push((failure as { message?: string }).message ?? String(failure), "error");
-      }
-    },
-    [toast],
+  // 导入 / 导出 / 示例三段在 `features/transfer`，这里只给参数与回调。
+  const transfer = useTransfer(
+    useCallback(() => editorParams.current ?? {}, []),
+    useCallback((seed: { text: string; specs: Spec[] }) => setPresetApply(seed), []),
   );
-
-  const pickImport = useCallback(async () => {
-    const path = await pickJsonl();
-    if (path) await importPath(path);
-  }, [importPath]);
-
-  const exportIds = useCallback(
-    async (ids: string[]) => {
-      if (ids.length === 0) return;
-      const path = await saveJsonl("queue.jsonl");
-      if (!path) return;
-      try {
-        const result = await exportDrafts({ ids, path, format: "tasks" });
-        toast.push(`已导出 ${result.count} 条`, "success");
-      } catch (failure) {
-        toast.push((failure as { message?: string }).message ?? String(failure), "error");
-      }
-    },
-    [toast],
-  );
-
-  const loadExampleIntoEditor = useCallback(async () => {
-    try {
-      const seed = await loadExample();
-      // 后端已经建好待发；这里只是把同一份内容填进编辑区给人看（不发布）。
-      setPresetApply({ text: seed.prompt, specs: seed.specs });
-      refresh();
-      toast.push("示例已加进待发，可以改完再发布", "success");
-    } catch (failure) {
-      toast.push((failure as { message?: string }).message ?? String(failure), "error");
-    }
-  }, [toast]);
 
   useEffect(() => {
     startStore();
@@ -356,7 +295,7 @@ export function AppShell() {
             spentTotal={state?.counts.spentTotal ?? 0}
             concurrency={state?.config.concurrency ?? 1}
             onLoadIntoEditor={loadIntoEditor}
-            onLoadExample={() => void loadExampleIntoEditor()}
+            onLoadExample={() => void transfer.loadExample()}
           />
         </aside>
 
@@ -486,9 +425,9 @@ export function AppShell() {
               confirmBeforePublish={state?.config.confirmBeforePublish ?? true}
               onEdit={startEdit}
               onApplyParams={startBatch}
-              onImport={() => void pickImport()}
-              onImportPath={(path) => void importPath(path)}
-              onExport={(ids) => void exportIds(ids)}
+              onImport={() => void transfer.pickImport()}
+              onImportPath={(path) => void transfer.importPath(path)}
+              onExport={(ids) => void transfer.exportIds(ids)}
             />
           </section>
         </div>
@@ -509,6 +448,8 @@ export function AppShell() {
       />
 
       <PresetsPanel
+        // 打开时重挂：编辑态初值（种子）只在挂载那一刻取，不靠 effect 同步。
+        key={presetsOpen ? "open" : "closed"}
         open={presetsOpen}
         onClose={() => {
           setPresetsOpen(false);

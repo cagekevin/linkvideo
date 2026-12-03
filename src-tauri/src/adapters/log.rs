@@ -147,6 +147,8 @@ fn allowed_fields(event: &str) -> &'static [&'static str] {
         "parse_failed" => &["detail"],
         "cleanup" => &["detail"],
         "cache" => &["detail"],
+        // 启动阶段的失败（锁冲突、数据目录被占）必须带原因，否则日志等于没写。
+        "startup" => &["detail"],
         _ => &[],
     }
 }

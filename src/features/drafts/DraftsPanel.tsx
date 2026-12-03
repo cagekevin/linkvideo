@@ -27,7 +27,7 @@ import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/Toast";
 import { toneOf } from "../../lib/status";
 import { refresh } from "../../state/store";
-import { useWindowDrop } from "../composer/useWindowDrop";
+import { useWindowDrop } from "../../hooks/useWindowDrop";
 import { isSameOrder, moveId, moveToTop } from "./order";
 
 /**

@@ -85,7 +85,30 @@ impl NotifySink for TauriNotifier {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// 单实例名。与 `tauri.conf.json` 的 `productName`、窗口标题同一个值：
+/// mutex 名、`FindWindowW` 找的窗口名、用户看到的名字三处必须一致。
+const APP_NAME: &str = "link-video";
+
 pub fn run() {
+    // 单实例判定放在最前（plan 10 §0.3 ①）：判的是「本 app 有没有实例」，与 exe 放哪无关。
+    // 第二实例不是错误 —— 把已有窗口叫到前面（必要时问一句结束卡死的），然后 exit(0)。
+    let _instance = match adapters::instance::acquire(APP_NAME) {
+        Ok(guard) => guard,
+        Err(_) => match adapters::window::resolve_conflict(APP_NAME) {
+            adapters::window::Conflict::Killed => {
+                // 旧实例已结束，重试一次；仍抢不到说明是别的进程占着同名 mutex。
+                match adapters::instance::acquire(APP_NAME) {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        eprintln!("link-video: 结束旧实例后仍抢不到单实例锁，退出");
+                        std::process::exit(0);
+                    }
+                }
+            }
+            _ => std::process::exit(0),
+        },
+    };
+
     // 事件 sink 先建，`boot` 里的事件从第一刻起就有落点；窗口 `setup` 后补 handle。
     let sink = Arc::new(TauriSink::default());
     let boot = match app::startup::boot_with_events(sink.clone()) {
@@ -158,11 +181,8 @@ pub fn run() {
 
             // 本地图片 / 视频的读取 scope 按真实目录授权（plan §0.8、§5.3）：
             // 静态配置表达不了便携根与自定义输出目录。
-            let mut scope_dirs = vec![scope_service.output_dir()];
-            scope_dirs.push(adapters::root::library(&scope_root));
-            scope_dirs.push(adapters::root::thumbs(&scope_root));
-            // 粘贴图也要能被编辑区显示：P4 漏了这一条，P5 补上。
-            scope_dirs.push(adapters::root::paste(&scope_root));
+            // 目录清单只在 `root::asset_roots` 一处（plan 09 §0.4）：漏一个就是整片破图。
+            let scope_dirs = adapters::root::asset_roots(&scope_root, &scope_service.output_dir());
 
             for dir in scope_dirs {
                 match std::fs::create_dir_all(&dir)

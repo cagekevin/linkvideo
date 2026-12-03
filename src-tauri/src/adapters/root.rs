@@ -61,6 +61,19 @@ pub fn paste(root: &Path) -> PathBuf {
     root.join("data").join("paste")
 }
 
+/// 要给 `asset://` 授权的目录：界面能显示的本地文件都从这里出。
+///
+/// 只在这一处列目录清单 —— 以前是 `lib.rs` 里一个个 `push`，漏一个就是「面板整片破图」。
+pub fn asset_roots(root: &Path, output_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        output_dir.to_path_buf(),
+        library(root),
+        thumbs(root),
+        paste(root),
+        presets(root),
+    ]
+}
+
 /// 按日期分目录；调用方只在 `config.date_subdir` 为真时用它。
 pub fn date_subdir(output: &Path, date: &str) -> PathBuf {
     output.join(date)
@@ -165,6 +178,20 @@ mod tests {
         assert_eq!(presets(root), Path::new("/workspace/data/presets"));
         assert_eq!(thumbs(root), Path::new("/workspace/data/cache/thumbs"));
         assert_eq!(paste(root), Path::new("/workspace/data/paste"));
+    }
+
+    #[test]
+    fn asset_roots_covers_every_shown_dir() {
+        let root = Path::new("/workspace");
+        let output = Path::new("/workspace/output");
+
+        let roots = asset_roots(root, output);
+
+        assert!(roots.contains(&output.to_path_buf()), "产物目录");
+        assert!(roots.contains(&library(root)), "素材库");
+        assert!(roots.contains(&thumbs(root)), "缩略图缓存");
+        assert!(roots.contains(&paste(root)), "粘贴落盘");
+        assert!(roots.contains(&presets(root)), "预设卡片（漏了就是整片破图）");
     }
 
     #[test]

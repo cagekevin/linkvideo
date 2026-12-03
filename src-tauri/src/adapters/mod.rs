@@ -3,6 +3,7 @@
 pub mod clock;
 pub mod fs;
 pub mod http;
+pub mod instance;
 pub mod local_http;
 pub mod lock;
 pub mod log;
@@ -10,6 +11,7 @@ pub mod memory;
 pub mod root;
 pub mod thumbs;
 pub mod transfer;
+pub mod window;
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -10,6 +10,8 @@ function task(status: string, submittedAt: number | null, stateSinceWall = 0): T
     batchId: null,
     status,
     statusLabel: status,
+    // eta 不读分组；给个合法值，映射本身由 Rust 的 11 行表负责。
+    stage: "running",
     prompt: "",
     model: "SEED_MINI",
     modelName: "Seedance",

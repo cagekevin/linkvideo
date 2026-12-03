@@ -27,6 +27,29 @@ pub enum Job {
     Redownload,
 }
 
+/// 任务中心的分组：`counts` 的四个数与前端筛选同读它（plan 09 §0.3）。
+///
+/// 不能从 `holds_slot` / `terminal` 推出来：`unresolved` 与 `download_failed` 两列都不是，
+/// 但它们属于「已结束」。所以它是表里的一列，不是一条规则。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Draft,
+    Queued,
+    Running,
+    Finished,
+}
+
+impl Stage {
+    pub fn wire(self) -> &'static str {
+        match self {
+            Stage::Draft => "draft",
+            Stage::Queued => "queued",
+            Stage::Running => "running",
+            Stage::Finished => "finished",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StatusRow {
     pub status: TaskStatus,
@@ -34,6 +57,7 @@ pub struct StatusRow {
     pub label: &'static str,
     pub holds_slot: bool,
     pub terminal: bool,
+    pub stage: Stage,
     pub job: Option<Job>,
     pub priority: u32,
 }
@@ -93,6 +117,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "待发",
         holds_slot: false,
         terminal: false,
+        stage: Stage::Draft,
         job: None,
         priority: 0,
     },
@@ -102,6 +127,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "排队中",
         holds_slot: false,
         terminal: false,
+        stage: Stage::Queued,
         job: Some(Job::Submit),
         priority: 2,
     },
@@ -111,6 +137,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "提交中",
         holds_slot: true,
         terminal: false,
+        stage: Stage::Running,
         job: None,
         priority: 99,
     },
@@ -120,6 +147,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "生成中",
         holds_slot: true,
         terminal: false,
+        stage: Stage::Running,
         job: Some(Job::Recheck),
         priority: 1,
     },
@@ -129,6 +157,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "超时",
         holds_slot: true,
         terminal: false,
+        stage: Stage::Running,
         job: Some(Job::Recheck),
         priority: 0,
     },
@@ -138,6 +167,8 @@ pub const TABLE: [StatusRow; 11] = [
         label: "未解决",
         holds_slot: false,
         terminal: false,
+        // 不占槽、也不是终态，但「这一轮已经结束」—— 只能由这一列说清。
+        stage: Stage::Finished,
         job: Some(Job::RecheckFinal),
         priority: 3,
     },
@@ -147,6 +178,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "下载失败",
         holds_slot: false,
         terminal: false,
+        stage: Stage::Finished,
         job: Some(Job::Redownload),
         priority: 4,
     },
@@ -156,6 +188,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "已完成",
         holds_slot: false,
         terminal: true,
+        stage: Stage::Finished,
         job: None,
         priority: 99,
     },
@@ -165,6 +198,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "无产物",
         holds_slot: false,
         terminal: true,
+        stage: Stage::Finished,
         job: None,
         priority: 99,
     },
@@ -174,6 +208,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "失败",
         holds_slot: false,
         terminal: true,
+        stage: Stage::Finished,
         job: None,
         priority: 99,
     },
@@ -183,6 +218,7 @@ pub const TABLE: [StatusRow; 11] = [
         label: "已失效",
         holds_slot: false,
         terminal: true,
+        stage: Stage::Finished,
         job: None,
         priority: 99,
     },
@@ -193,6 +229,11 @@ pub fn row(status: TaskStatus) -> &'static StatusRow {
         .iter()
         .find(|r| r.status == status)
         .expect("状态表漏了这个状态")
+}
+
+/// 分组唯一读法：查表的一列，不写第二套 if/else。
+pub fn stage(status: TaskStatus) -> Stage {
+    row(status).stage
 }
 
 impl TaskStatus {
@@ -302,6 +343,23 @@ mod tests {
         }
         assert_eq!(TABLE.iter().filter(|r| r.holds_slot).count(), 3);
         assert_eq!(TABLE.iter().filter(|r| r.terminal).count(), 4);
+    }
+
+    #[test]
+    fn stage_mapping_covers_all_eleven() {
+        // 11 行逐一断言：分组只由表里这一列说了算（plan 09 §0.3）。
+        assert_eq!(stage(TaskStatus::Draft).wire(), "draft");
+        assert_eq!(stage(TaskStatus::Pending).wire(), "queued");
+        assert_eq!(stage(TaskStatus::Submitting).wire(), "running");
+        assert_eq!(stage(TaskStatus::Running).wire(), "running");
+        assert_eq!(stage(TaskStatus::Timeout).wire(), "running");
+        // 不占槽、也不是终态，但这一轮已经结束 —— 只有这一列说得出。
+        assert_eq!(stage(TaskStatus::Unresolved).wire(), "finished");
+        assert_eq!(stage(TaskStatus::DownloadFailed).wire(), "finished");
+        assert_eq!(stage(TaskStatus::Done).wire(), "finished");
+        assert_eq!(stage(TaskStatus::NoArtifact).wire(), "finished");
+        assert_eq!(stage(TaskStatus::Failed).wire(), "finished");
+        assert_eq!(stage(TaskStatus::Expired).wire(), "finished");
     }
 
     #[test]

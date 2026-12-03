@@ -18,6 +18,9 @@
 | 快照            | 进程内只读全量视图（索引 + 指针级读视图）     | `Snapshot` 的 `load` / `get` / `upsert` / `merge` / `remove` / `replace_all`；`AppState::load_all` 只从 `logs/` 重读出报告（不装快照、不动水位） | 绕过 `Snapshot` 直接改内存；另建第二份任务表；在 `snapshot.rs` 之外持有 `Arc<Vec<Arc<TaskRecord>>>` | 出现第二个顺序视图或第二个 `by_id`/`order`；直接改内部 `RwLock`；写路径不经过 `upsert`/`merge`/`remove` |
 | 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `records::write_locked` 落盘前校验 | 直接给 `status` 赋值                                    | `write_locked` 之外出现状态赋值；日志里出现非法迁移或回退 |
 | 定价            | 一次发布或一条任务花多少点                   | P1 起：`price()`                                     | UI 和命令层算价                                         | `price()` 之外出现价格计算；报价与 `spent` 不一致          |
+| 素材判据        | 一张图 / 一批图能不能用（存在、格式、单张 20 MB、合计 150 MB、张数） | `app::admit::inspect`（批量、给 `SpecIndex`）+ `app::admit::admit`（带模型张数）：唯一读 fs 的校验入口 | 别处 `fs::metadata` 判素材大小 / 格式；前端自己列扩展名白名单去过滤拖入 | `MAX_IMAGE_BYTES` / `MAX_TOTAL_BYTES` 出现在 `admit.rs` 之外；`src/` 里出现 `IMAGE_EXTENSIONS` / `isImagePath` |
+| 产物路径        | 一条记录的产物绝对路径与「在不在」           | `app::view::present_path`（内部唯一 `long_path` + 唯一 stat） | 别处拼输出目录、别处 `is_file()` 判既有产物；`runner` 的**新下载落点**（`date_subdir`）不并进来 —— 它拼的是「要写到哪」 | `grep "\.join(relative)\|\.join(&file\.path)"` 在 `view.rs` 之外命中；命令层自己包 `long_path` |
+| 状态分组        | 一个状态属于待发 / 排队 / 在跑 / 已结束       | `domain::status` 的 `StatusRow.stage` 一列（11 行表）；`stage(status)` 只读这一列 | 另写一张映射表；前端 `switch` 归类；`counts` 用「不占槽就算结束」的否定式 | `src/` 里出现状态归类 `switch` / `stageOf`；`view::counts` 直接读 `holds_slot` |
 | 出网            | 一切上游 HTTP 请求                           | `adapters::http::Http`（实现 `CatalogTransport`，唯一 `reqwest::blocking::Client`） | 其他代码建 client、直接 `reqwest`、加第二个端点          | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 只命中 `adapters/http.rs` |
 | 目录            | 上游能力的带过期缓存与白名单视图             | `CatalogStore::new` / `snapshot` / `refresh`；解析是纯函数 `parse_catalog` | 其他代码发目录 GET、读写 `data/cache/catalog.json`、硬编码模型能力或价格；把目录当任务真值 | `reqwest::` 在 `adapters/http.rs` 之外；`catalog.json` 在 `app/catalog.rs` 之外被打开；出现第二份模型能力表 |
 | 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
@@ -127,11 +130,15 @@ domain ◀── app ──▶ adapters
 - 动作只有一个计算点：`app::view::actions`。违反时：`app` / `commands` 里出现 `can_*` 组合判断（允许 `view::actions(...)?.can_x` 单字段读），或 `domain::status::actions` 在 `view.rs` 之外被调用。
 - API Key 真源是 `data/.env`：`Http` 只存根、每次请求现读；唯一写入口是 `adapters::http::write_api_key`（原子写、保留其它行、Unix 0600）；任何投影、日志、事件只出 `hasApiKey`。违反时：`Http` 里出现 key 字段、出现第二处写 `.env`、或投影/日志里出现 `LINKFOX_API_KEY`。
 - 异常退出只有一份：`.running` 由生产入口 `boot_with_events` 先读后写，正常退出（`ExitRequested`）删；`abnormalExit` 由 `finish` 在 `recover` **之前**数 `Submitting` 得到，只由 `Service` 持有并投影。违反时：`boot_at` 写标记、或除 `Service` 之外第二次产出这两个数。
-- 播放只有一条路：`<video>` / `<img>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；`setup` 里 `allow_directory` 四个目录（真实输出根、`data/library`、`data/cache/thumbs`、`data/paste`）。违反时：组件里出现 `convertFileSrc`，或出现第二种本地文件加载方式。
-- 任务中心只读派生：`tasks` 减去 `drafts` 的 id，分组只走 `lib/status.ts` 的 `stageOf`，颜色只走 `toneOf`。违反时：`src/features` 里出现 `status ===`，或前端自己维护第二份任务列表。
+- 播放只有一条路：`<video>` / `<img>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；`setup` 里 `allow_directory` 的目录清单只由 `root::asset_roots(root, output_dir)` 一处给出（输出根、`data/library`、`data/cache/thumbs`、`data/paste`、`data/presets`）。违反时：组件里出现 `convertFileSrc`，或出现第二种本地文件加载方式；`lib.rs` 里出现第二个手写目录清单。
+- 任务中心只读派生：`tasks` 减去 `drafts` 的 id，分组只读后端 `TaskView.stage`（Rust `StatusRow.stage` 一列），颜色只走 `toneOf`。违反时：`src/features` 里出现 `status ===` 或状态归类 `switch`，或前端自己维护第二份任务列表。
 - 素材库不建索引：`data/library/` 只在 `app/library.rs` 被枚举，目录里只有素材文件（`add` / `save_task` 复制进来的、用户丢进来的），没有任何程序生成的清单。违反时：`app/library.rs` 出现 `write_atomic` / `fs::write`；库目录出现 `.json` 清单。
 - 库条目能不能用只读 `usable`：`kind` 只决定占位图，`usable = kind == image` 由 Rust 给；前端不写 `kind === "image"` 判断可用性。违反时：`src/` 里出现 `kind ===` 的可用性判断（占位图 `switch` 不算）。
 - 缩略图一个生成点、一套容量判据：`app::thumbs::thumb` 是唯一生成者，`THUMB_CACHE_MAX_BYTES` / `THUMB_CACHE_MAX_FILES` / `THUMB_MAX_DECODE_PIXELS` 只在 `domain/cache.rs`。违反时：出现第二个生成函数或第二处常量；解码前没有像素上限。
+- 单实例与目录保护分两层：`adapters::instance` 判「本 app 有没有实例」（与 exe 放哪无关），`adapters::lock::FileLock` 只保 `data/` 不被两个进程同时写；冲突处置（叫窗口 / 结束卡死实例）只在 `adapters::window`。违反时：出现第二处 `CreateMutexW` / `share_mode`，或 `startup` / `lib` 里直接调 Win32。
+- 素材判据只有一处：`preflight` 不自己 stat 素材；`MAX_IMAGE_BYTES` / `MAX_TOTAL_BYTES` 只在 `app/admit.rs`。违反时：`grep MAX_IMAGE_BYTES` 命中第二处，或 `preflight.rs` 出现 `fs::metadata`。
+- 产物路径只有一处：`app` 里不存在第二处 `.join(relative)` / `.join(&file.path)`，绝对路径与存在性都从 `view::present_path` 来。违反时：`service.rs` 手拼产物路径，或命令层自己包 `long_path`。
+- 状态分组只有一处：只在 Rust 的 `StatusRow.stage`；TS 不得出现状态归类。违反时：`grep stageOf src/` 有命中，或 `view::counts` 退回「不占槽就算结束」的否定式。
 
 ### 地基不变量（2026-12-02 加固后）
 

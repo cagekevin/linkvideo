@@ -61,20 +61,39 @@ pub fn thumb(root: &Path, source: &Path) -> Option<PathBuf> {
     scaled.write_to(&mut buffer, image::ImageFormat::Png).ok()?;
 
     let path = store::write(&dir, &key, buffer.get_ref()).ok()?;
-    let _ = store::evict(&dir);
     Some(path)
 }
 
-/// 批量取缩略图：超过上限整批拒绝，不静默截断。
-pub fn thumbs_for(root: &Path, names: &[String]) -> Vec<(String, Option<PathBuf>)> {
+/// 批量取缩略图；名字非法 / 不是图片 / 解不出来都给 `None`，界面用占位图。
+///
+/// 名字先过 `library::item_path`（拒绝 `../`）：同一条「库内名字」判据只写一处。
+/// 淘汰在整批结束后做**一次** —— 放在 `thumb()` 里就是每张扫一遍目录（5000 缓存时 200 张 = 100 万次 stat）。
+pub fn thumbs_for(root: &Path, names: &[String], now: u64) -> Vec<(String, Option<PathBuf>)> {
+    thumbs_for_with(root, names, now, |dir| {
+        let _ = store::evict(dir);
+    })
+}
+
+/// 同上，但淘汰动作由调用方注入：测试要数「淘汰了几次」，生产用真的 `evict`。
+fn thumbs_for_with<F>(
+    root: &Path,
+    names: &[String],
+    now: u64,
+    evict: F,
+) -> Vec<(String, Option<PathBuf>)>
+where
+    F: FnOnce(&Path),
+{
     let dir = root::library(root);
-    names
+    let results: Vec<(String, Option<PathBuf>)> = names
         .iter()
-        .map(|name| {
-            let source = dir.join(name);
-            (name.clone(), thumb(root, &source))
+        .map(|name| match crate::app::library::item_path(&dir, name, now) {
+            Ok(source) => (name.clone(), thumb(root, &source)),
+            Err(_) => (name.clone(), None),
         })
-        .collect()
+        .collect();
+    evict(&root::thumbs(root));
+    results
 }
 
 pub fn is_image(path: &Path) -> bool {
@@ -138,11 +157,42 @@ mod tests {
         std::fs::write(library.join("b.mp4"), b"mp4").unwrap();
 
         let names = vec!["a.png".to_string(), "b.mp4".to_string()];
-        let result = thumbs_for(root, &names);
+        let result = thumbs_for(root, &names, 0);
 
         assert_eq!(result[0].0, "a.png");
         assert!(result[0].1.is_some());
         assert_eq!(result[1].0, "b.mp4");
         assert!(result[1].1.is_none());
+    }
+
+    #[test]
+    fn bad_name_returns_none() {
+        let dir = TempDir::new("thumbs-bad-name");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("data/library")).unwrap();
+        // 库外放一张真图：只有 `item_path` 拦住 `../`，这张才会被当库内文件读出来。
+        // 放一张不存在的名字，测试就证不了「拦住了」——任何实现都返回 None。
+        std::fs::write(root.join("data/secret.png"), png_bytes()).unwrap();
+        let names = vec!["../secret.png".to_string()];
+
+        let result = thumbs_for(root, &names, 0);
+
+        assert!(result[0].1.is_none(), "越界的名字不给路径");
+    }
+
+    #[test]
+    fn evict_runs_once_per_batch() {
+        let dir = TempDir::new("thumbs-evict-once");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("data/library")).unwrap();
+        let names = vec!["a.png".to_string(), "b.png".to_string(), "c.png".to_string()];
+        let calls = std::cell::Cell::new(0usize);
+
+        let result = thumbs_for_with(root, &names, 0, |_| {
+            calls.set(calls.get() + 1);
+        });
+
+        assert_eq!(calls.get(), 1, "一批只淘汰一次（不是每张一次）");
+        assert_eq!(result.len(), 3);
     }
 }

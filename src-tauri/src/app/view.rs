@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::adapters::fs::long_path;
 use crate::domain::catalog::{Catalog, ModelEntry};
 use crate::domain::problem::Problem;
-use crate::domain::record::TaskRecord;
-use crate::domain::status::{Actions, TaskStatus, actions as status_actions, row};
+use crate::domain::record::{FileEntry, TaskRecord};
+use crate::domain::status::{Actions, Stage, TaskStatus, actions as status_actions, row, stage};
 
 pub const VIEW_VERSION: u32 = 1;
 
@@ -24,14 +24,15 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> Result
     let mut files = Vec::with_capacity(record.files.len());
     let mut any_missing = false;
     for file in &record.files {
-        let present = present(output_dir, &file.path, now)?;
-        any_missing |= !present;
+        // 一次 stat 同时给出「在不在」与绝对路径（plan 09 §0.2）。
+        let resolved = present_path(file, output_dir, now)?;
+        any_missing |= resolved.is_none();
         files.push(json!({
             "path": file.path,
             "name": file.name,
             "bytes": file.bytes,
-            "present": present,
-            "absPath": absolute_path(output_dir, &file.path),
+            "present": resolved.is_some(),
+            "absPath": resolved.map(|path| path.to_string_lossy().to_string()),
         }));
     }
     // 动作只有一个计算点（plan §0.13）：这里用已经算出的 present 结果，不再 stat 第二遍。
@@ -56,6 +57,8 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> Result
         "batchId": record.batch_id,
         "status": record.status.wire(),
         "statusLabel": row(record.status).label,
+        // 分组只在这里算一次（plan 09 §0.3）：前端筛选与 counts 同读它。
+        "stage": stage(record.status).wire(),
         "prompt": record.prompt,
         "model": record.model,
         "modelName": model_name(catalog, &record.model),
@@ -118,19 +121,15 @@ pub fn counts(records: &[Arc<TaskRecord>], include_drafts: bool, ready: bool) ->
         .collect();
     let running = all
         .iter()
-        .filter(|record| row(record.status).holds_slot)
+        .filter(|record| stage(record.status) == Stage::Running)
         .count();
     let queued = all
         .iter()
-        .filter(|record| record.status == TaskStatus::Pending)
+        .filter(|record| stage(record.status) == Stage::Queued)
         .count();
     let finished = all
         .iter()
-        .filter(|record| {
-            record.status != TaskStatus::Draft
-                && record.status != TaskStatus::Pending
-                && !row(record.status).holds_slot
-        })
+        .filter(|record| stage(record.status) == Stage::Finished)
         .count();
     let spent_total: u64 = all
         .iter()
@@ -170,7 +169,8 @@ pub fn actions(
     let mut files_present = !record.files.is_empty();
     if files_present {
         for file in &record.files {
-            if !present(output_dir, &file.path, now)? {
+            // 同一个判据：路径拼法与 stat 都只走 `present_path`。
+            if present_path(file, output_dir, now)?.is_none() {
                 files_present = false;
                 break;
             }
@@ -198,19 +198,24 @@ fn actions_json(actions: &Actions) -> Value {
     })
 }
 
-/// 播放 / 打开文件夹要的绝对路径；空路径返回 `null`，由界面按不可播处理。
-fn absolute_path(output_dir: &Path, relative: &str) -> Option<String> {
-    if relative.trim().is_empty() {
-        return None;
+/// 产物的绝对路径与「在不在」：全仓唯一的拼法 + 唯一的 stat（plan 09 §0.2）。
+///
+/// `Ok(None)` = 没有路径 / 文件不在；`Err` = stat 本身失败（权限、盘掉线）。
+/// 拼路径一定走 `long_path`：Windows 上超过 260 字符时，不包前缀的 `is_file()` 会假阴性，
+/// 那就是「界面能播、打开文件夹说没有产物」的来源。
+pub fn present_path(
+    file: &FileEntry,
+    output_dir: &Path,
+    now: u64,
+) -> Result<Option<PathBuf>, Problem> {
+    if file.path.trim().is_empty() {
+        return Ok(None);
     }
-    Some(output_dir.join(relative).to_string_lossy().to_string())
-}
-
-fn present(output_dir: &Path, relative: &str, now: u64) -> Result<bool, Problem> {
-    let path = long_path(&output_dir.join(relative));
+    let path = long_path(&output_dir.join(&file.path));
     match fs::metadata(&path) {
-        Ok(metadata) => Ok(metadata.is_file()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Ok(metadata) if metadata.is_file() => Ok(Some(path)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(Problem::storage_at(
             now,
             format!("检查产物失败 {}", path.display()),
@@ -399,12 +404,39 @@ mod tests {
         assert_eq!(value["filesMissing"], true);
     }
 
+    /// 超长路径（绝对路径 > 260 字符）：不包 `long_path` 前缀时 `metadata` 在 Windows 上会假阴性，
+    /// 表现为「界面能播、打开文件夹说没有产物」。
+    #[test]
+    fn present_path_finds_file_behind_a_long_path() {
+        let dir = TempDir::new("view-long-path");
+        // 造一条 250+ 字符的相对目录链，让绝对路径越过 260。
+        let mut relative = PathBuf::new();
+        while relative.as_os_str().len() < 250 {
+            relative.push("0123456789012345678901234567890123456789");
+        }
+        let folder = dir.path().join(&relative);
+        // 夹具自己也要走 `long_path`：否则在 Windows 上根本建不出来。
+        fs::create_dir_all(long_path(&folder)).unwrap();
+        fs::write(long_path(&folder.join("a.mp4")), b"x").unwrap();
+
+        let file = FileEntry {
+            path: relative.join("a.mp4").to_string_lossy().to_string(),
+            name: "a.mp4".into(),
+            bytes: 1,
+        };
+
+        let resolved = present_path(&file, dir.path(), 0).unwrap();
+
+        assert!(resolved.is_some(), "超长路径也必须能定位");
+        assert_eq!(resolved.unwrap(), long_path(&folder.join("a.mp4")));
+    }
+
     /// 只在 Unix 跑：本用例靠「路径中间一段是文件」触发 ENOTDIR。
     ///
     /// - macOS / Linux：`ENOTDIR` 映射成 `ErrorKind::NotADirectory`（≠ `NotFound`），
-    ///   `present()` 返回 `Err`，断言成立。
+    ///   `present_path()` 返回 `Err`，断言成立。
     /// - Windows：`GetFileAttributes` 报 `ERROR_PATH_NOT_FOUND`，`std` 映射成 `NotFound`，
-    ///   `present()` 返回「文件不在」——平台语义差异，不是逻辑回归，所以这里不跑。
+    ///   `present_path()` 返回「文件不在」——平台语义差异，不是逻辑回归，所以这里不跑。
     #[cfg(unix)]
     #[test]
     fn other_io_error_is_not_reported_as_missing() {

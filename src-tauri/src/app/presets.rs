@@ -82,6 +82,8 @@ impl PresetStore {
 
     /// 读清单。整体坏 ⇒ 备份成 `.broken-<时间>` 并用空列表启动；单条坏 ⇒ 跳过并计数。
     pub fn load(&self, now: u64) -> Loaded {
+        // 先收养上次断电留下的暂存目录，再读清单。
+        self.adopt_orphans();
         let path = self.manifest();
         let Ok(text) = fs::read_to_string(&path) else {
             return Loaded::default();
@@ -121,9 +123,10 @@ impl PresetStore {
         }
     }
 
-    /// 保存（新建或改）。先重验素材，再复制，最后原子写清单。
+    /// 保存（新建或改）：复制到暂存目录 → 校验 → 换目录 → 写清单。
     ///
-    /// 任何一步失败 ⇒ 清单不动；已复制的副本留着无害（清单没指向它，下次保存会覆盖同名文件）。
+    /// 为什么不是「先删后写」：编辑已有预设时 `<id>/` 里是**旧素材**，失败回滚一不小心删的就是它。
+    /// 现在的顺序保证任何失败都只删暂存目录；第 3 步（删旧 → rename）之间断电由 `load` 的收养兜住。
     pub fn save(&self, draft: PresetDraft, now: u64) -> Result<Preset, Vec<Problem>> {
         let text = draft.text.trim().to_string();
         if text.is_empty() {
@@ -148,32 +151,36 @@ impl PresetStore {
 
         // 素材重验：不信任前端传的 size_at_admit（plan §0.17）。
         let mut problems = Vec::new();
-        let local: Vec<Spec> = draft
+        let paths: Vec<PathBuf> = draft
             .images
             .iter()
-            .filter(|spec| match &spec.source {
-                Source::Local(_) => true,
+            .filter_map(|spec| match &spec.source {
+                Source::Local(path) => Some(path.clone()),
                 Source::Url(url) => {
                     problems.push(Problem::invalid_at(
                         now,
                         format!("预设只存本地图片，已跳过 {url}"),
                     ));
-                    false
+                    None
                 }
-            })
-            .cloned()
-            .collect();
-        let paths: Vec<PathBuf> = local
-            .iter()
-            .filter_map(|spec| match &spec.source {
-                Source::Local(path) => Some(path.clone()),
-                Source::Url(_) => None,
             })
             .collect();
         let (verified, media_problems) = admit::inspect(&paths, now);
         problems.extend(media_problems);
 
         let folder = self.dir.join(&id);
+        // 暂存目录：源可能是旧 `<id>/` 里的副本，所以先复制到别处，最后才动 `<id>/`。
+        let staging = self
+            .dir
+            .join(format!("{id}.tmp-{}", ids::random_hex8(rand::random::<u32>())));
+        // 先建空目录：一条没有素材的预设也要有个目录可以换名过去。
+        if let Err(error) = fs::create_dir_all(&staging) {
+            return Err(vec![Problem::storage_at(
+                now,
+                format!("创建预设暂存目录失败：{}", staging.display()),
+                Some(error.to_string()),
+            )]);
+        }
         let mut assets = Vec::with_capacity(verified.len());
         for (index, spec) in verified.iter().enumerate() {
             let Source::Local(source) = &spec.source else {
@@ -185,7 +192,7 @@ impl PresetStore {
                 .map(|value| value.to_ascii_lowercase())
                 .unwrap_or_else(|| "png".to_string());
             let relative = format!("{id}/{}.{extension}", index + 1);
-            let target = self.dir.join(&relative);
+            let target = staging.join(format!("{}.{extension}", index + 1));
             if let Err(error) = afs::copy_file(source, &target) {
                 problems.push(Problem::storage_at(
                     now,
@@ -201,7 +208,8 @@ impl PresetStore {
         }
 
         if !problems.is_empty() {
-            let _ = fs::remove_dir_all(&folder);
+            // 只删暂存：旧 `<id>/` 与清单一个字节都不动。
+            let _ = fs::remove_dir_all(&staging);
             return Err(problems);
         }
 
@@ -216,6 +224,11 @@ impl PresetStore {
             assets,
         };
 
+        if let Err(problem) = self.swap_dir(&folder, &staging, now) {
+            // 删的仍是暂存目录：换名失败时旧 `<id>/` 还在，不能碰。
+            let _ = fs::remove_dir_all(&staging);
+            return Err(vec![problem]);
+        }
         match all.iter_mut().find(|existing| existing.id == id) {
             Some(existing) => *existing = preset.clone(),
             None => all.push(preset.clone()),
@@ -223,8 +236,53 @@ impl PresetStore {
         if let Err(problem) = self.write_all(&all, now) {
             return Err(vec![problem]);
         }
-        let _ = fs::create_dir_all(&folder);
         Ok(preset)
+    }
+
+    /// 换目录：Windows 上 `rename` 不能覆盖已存在目录，所以先删旧再改名。
+    /// 这两步之间断电 → `<id>` 不在、`<id>.tmp-*` 在 → 由 `load` 的收养救回来。
+    fn swap_dir(&self, folder: &Path, staging: &Path, now: u64) -> Result<(), Problem> {
+        if folder.exists() {
+            // 删的是旧 `<id>/`：新素材已经在暂存目录里，这里是唯一一处「先删后换名」。
+            fs::remove_dir_all(folder).map_err(|error| {
+                Problem::storage_at(
+                    now,
+                    format!("替换预设目录失败：{}", folder.display()),
+                    Some(error.to_string()),
+                )
+            })?;
+        }
+        fs::rename(staging, folder).map_err(|error| {
+            Problem::storage_at(
+                now,
+                format!("启用预设目录失败：{}", staging.display()),
+                Some(error.to_string()),
+            )
+        })
+    }
+
+    /// 收养上次断电留下的 `<id>.tmp-*`：`<id>` 不存在就改名回去，存在就删掉临时目录。
+    ///
+    /// 没有这一步，`swap_dir` 的中间态会把整条预设的素材判成「已丢失」。
+    fn adopt_orphans(&self) {
+        let Ok(reader) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in reader.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some((id, _stamp)) = name.split_once(".tmp-") else {
+                continue;
+            };
+            if !ids::is_valid_id(id) {
+                continue;
+            }
+            let folder = self.dir.join(id);
+            if folder.exists() {
+                let _ = fs::remove_dir_all(entry.path());
+            } else {
+                let _ = fs::rename(entry.path(), &folder);
+            }
+        }
     }
 
     pub fn delete(&self, id: &str, now: u64) -> Result<(), Problem> {
@@ -483,6 +541,86 @@ mod tests {
         assert!(store.load(2).presets.is_empty());
         assert!(!store.dir().join(&saved.id).exists(), "只删自己的子目录");
         assert!(store.delete(&saved.id, 3).is_err());
+    }
+
+    #[test]
+    fn edit_keeps_assets_when_text_only() {
+        // H2：编辑态只改正文时，前端把原素材的 spec 传回来；保存后素材必须还在。
+        let dir = TempDir::new("presets-edit-keep");
+        let store = store(&dir);
+        let saved = store.save(draft("第一版", vec![image(&dir, "a.png")]), 1).unwrap();
+
+        // 源就是预设自己那份副本（前端 `apply_preset` 拿到的就是它）。
+        let copy = store.asset_path(&saved.assets[0]);
+        let again = Spec {
+            source: Source::Local(copy),
+            kind: MediaKind::Image,
+            size_at_admit: None,
+        };
+        let edited = store
+            .save(
+                PresetDraft {
+                    id: Some(saved.id.clone()),
+                    name: None,
+                    text: "第二版".into(),
+                    images: vec![again],
+                },
+                2,
+            )
+            .unwrap();
+
+        assert_eq!(edited.assets.len(), 1, "只改正文不该把素材弄丢");
+        let loaded = store.load(2);
+        assert_eq!(loaded.presets[0].text, "第二版");
+        assert!(store.asset_path(&loaded.presets[0].assets[0]).is_file());
+    }
+
+    #[test]
+    fn failed_save_keeps_old_assets() {
+        // H3：保存失败只删暂存，旧 `<id>/` 一个字节都不动。
+        let dir = TempDir::new("presets-fail-keep");
+        let store = store(&dir);
+        let saved = store.save(draft("第一版", vec![image(&dir, "a.png")]), 1).unwrap();
+        let old_asset = store.asset_path(&saved.assets[0]);
+        let old_bytes = fs::read(&old_asset).unwrap();
+
+        let problems = store
+            .save(
+                PresetDraft {
+                    id: Some(saved.id.clone()),
+                    name: None,
+                    text: "第二版".into(),
+                    images: vec![Spec {
+                        source: Source::Local(dir.path().join("missing.png")),
+                        kind: MediaKind::Image,
+                        size_at_admit: None,
+                    }],
+                },
+                2,
+            )
+            .unwrap_err();
+
+        assert!(!problems.is_empty());
+        assert!(old_asset.is_file(), "旧素材必须还在");
+        assert_eq!(fs::read(&old_asset).unwrap(), old_bytes, "旧素材内容不能被改");
+        assert_eq!(store.load(2).presets[0].text, "第一版", "清单不动");
+    }
+
+    #[test]
+    fn load_adopts_orphan_tmp_dir() {
+        // 换目录的第 3 步断电：旧 `<id>` 已删、tmp 还在 → 下一次 `load` 要把它收养回来。
+        let dir = TempDir::new("presets-orphan");
+        let store = store(&dir);
+        let saved = store.save(draft("正文", vec![]), 1).unwrap();
+        let folder = store.dir().join(&saved.id);
+        let orphan = store.dir().join(format!("{}.tmp-deadbeef", saved.id));
+        fs::rename(&folder, &orphan).unwrap();
+
+        let loaded = store.load(2);
+
+        assert_eq!(loaded.presets.len(), 1);
+        assert!(store.dir().join(&saved.id).exists(), "孤儿目录被改名回去");
+        assert!(!orphan.exists());
     }
 
     #[test]

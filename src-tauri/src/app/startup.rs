@@ -257,15 +257,7 @@ pub fn prepare(root: &Path) -> Result<Prepared, BootFailure> {
         })?;
     }
 
-    let lock_path = long_path(&data_dir.join("lock"));
-    let lock = FileLock::acquire(&lock_path).map_err(|error| {
-        BootFailure::new(
-            "lock",
-            Problem::storage_at(now, "已有另一个 link-video 在运行", Some(error.to_string())),
-            4,
-        )
-    })?;
-
+    // 日志先于锁：锁冲突是唯一「连 run.log 都没有」的启动失败（plan 10 §0.3 ②）。
     let log_path = logs_dir.join("run.log");
     let log = match std::fs::OpenOptions::new()
         .create(true)
@@ -279,6 +271,24 @@ pub fn prepare(root: &Path) -> Result<Prepared, BootFailure> {
                 log_path.display()
             );
             LogSink::disabled()
+        }
+    };
+
+    let lock_path = long_path(&data_dir.join("lock"));
+    let lock = match FileLock::acquire(&lock_path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            log.line(
+                Level::Warn,
+                "",
+                "startup",
+                &[("detail", "数据目录被另一个进程占用，本次退出")],
+            );
+            return Err(BootFailure::new(
+                "lock",
+                Problem::storage_at(now, "数据目录被另一个进程占用", Some(error.to_string())),
+                4,
+            ));
         }
     };
 
@@ -762,6 +772,28 @@ mod tests {
         fs::write(root.join("logs").join(format!("{}.json", record.id)), bytes).unwrap();
     }
 
+    /// 锁冲突必须留痕：这是唯一「连 run.log 都没有」的启动失败（plan 10 §0.3 ②）。
+    #[test]
+    fn lock_conflict_writes_log_before_exit() {
+        let dir = TempDir::new("boot-lock-conflict");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let held = FileLock::acquire(&dir.path().join("data").join("lock")).unwrap();
+
+        let failure = match prepare(dir.path()) {
+            Ok(_) => panic!("锁被占时必须失败"),
+            Err(failure) => failure,
+        };
+
+        assert_eq!((failure.step, failure.exit_code), ("lock", 4));
+        let log = fs::read_to_string(dir.path().join("logs/run.log")).unwrap();
+        assert!(
+            log.contains("数据目录被另一个进程占用"),
+            "锁冲突必须留痕，实际: {log}"
+        );
+        drop(held);
+    }
+
     #[test]
     fn prepare_generates_and_reuses_http_token() {
         let dir = TempDir::new("boot-token");
@@ -1041,7 +1073,8 @@ mod tests {
         let _held = FileLock::acquire(&dir.path().join("data/lock")).unwrap();
         let failure = boot_at(dir.path()).err().unwrap();
         assert_eq!((failure.step, failure.exit_code), ("lock", 4));
-        assert!(failure.report().contains("已有另一个 link-video 在运行"));
+        // 文案改了：锁管的是「这个 data/ 被占」，不是「已有实例」（实例由 `adapters::instance` 判）。
+        assert!(failure.report().contains("数据目录被另一个进程占用"));
         drop(_held);
 
         // load_all: logs 目录不可读。root 不受 chmod 000 限制，跳过该分支。

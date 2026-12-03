@@ -283,16 +283,18 @@ mod tests {
         file.set_len(19 * 1024 * 1024).unwrap();
         drop(file);
 
-        let same = path.clone();
-        let inputs: Vec<DraftInput> = (0..9).map(|_| input(Some(same.clone()))).collect();
-        let problems = preflight(
-            &inputs,
-            &catalog(),
-            dir.path(),
-            Subject::RequestIndex(0),
-            1,
-        )
-        .unwrap_err();
+        // 合计是**一条任务**的口径（PRD §1），所以 9 张要塞进同一个 input；
+        // 9 条各 19 MB 是合法的，测不到这条规则。
+        let mut big = input(None);
+        big.images = (0..9)
+            .map(|_| Spec {
+                source: Source::Local(path.clone()),
+                kind: MediaKind::Image,
+                size_at_admit: None,
+            })
+            .collect();
+        let problems = preflight(&[big], &catalog(), dir.path(), Subject::RequestIndex(0), 1)
+            .unwrap_err();
 
         assert!(
             problems.iter().any(|problem| problem.message.contains("150 MB")),

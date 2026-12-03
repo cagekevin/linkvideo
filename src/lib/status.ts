@@ -32,25 +32,6 @@ export function toneOf(status: string): StatusTone {
   return TONES[status] ?? "neutral";
 }
 
-/** 任务中心分组：在跑 / 排队 / 已结束 / 待发。页面只读这一个函数，不写 `status ===`。 */
-export type TaskStage = "draft" | "running" | "queued" | "finished";
-
-export function stageOf(status: string): TaskStage {
-  switch (status) {
-    case "draft":
-      return "draft";
-    case "pending":
-      return "queued";
-    case "submitting":
-    case "running":
-    case "timeout":
-      return "running";
-    default:
-      // 与 `view::counts` 同口径：finished = total - running - queued，含 unresolved / download_failed。
-      return "finished";
-  }
-}
-
 /** 暂停原因 → 一句话；横幅与设置页共用这一份文案。 */
 export function pauseText(reason: PauseReason): string {
   if (reason.type === "user_requested") return "已手动暂停";
