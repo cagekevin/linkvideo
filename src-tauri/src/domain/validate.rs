@@ -41,15 +41,72 @@ pub struct Plan {
     pub voice: bool,
 }
 
-/// 顺序固定：prompt -> resolution -> ratio -> duration -> voice；全部收集完再返回。
+/// 顺序固定：prompt -> 图片引用 -> resolution -> ratio -> duration -> voice；全部收集完再返回。
 pub fn collect(model: &Model, wish: &Wish, now: u64) -> Vec<Problem> {
     let mut problems = Vec::new();
     filter_prompt(wish, now, &mut problems);
+    filter_image_refs(wish, now, &mut problems);
     filter_resolution(model, wish, now, &mut problems);
     filter_ratio(model, wish, now, &mut problems);
     filter_duration(model, wish, now, &mut problems);
     filter_voice(model, wish, now, &mut problems);
     problems
+}
+
+/// 提示词里 `[img=N]` 的越界编号（出现顺序、去重）。
+///
+/// 只认 `[img=N]`：N 为十进制、无空格、无符号，大小写不敏感；`N == 0` 也算越界。
+/// 张数是**实际图片数**，不是模型上限 —— 上限由 `admit` 判，两处不重叠（plan §0.15）。
+pub fn image_refs(prompt: &str, image_count: usize) -> Vec<u32> {
+    let lower = prompt.to_ascii_lowercase();
+    let bytes = prompt.as_bytes();
+    let limit = u64::try_from(image_count).unwrap_or(u64::MAX);
+    let mut out: Vec<u32> = Vec::new();
+    let mut from = 0;
+
+    while let Some(offset) = lower[from..].find("[img=") {
+        let digits_start = from + offset + "[img=".len();
+        let mut digits_end = digits_start;
+        while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+            digits_end += 1;
+        }
+        let digits = &prompt[digits_start..digits_end];
+        let closed = bytes.get(digits_end) == Some(&b']');
+        if !digits.is_empty() && closed {
+            let value: u64 = digits.parse().unwrap_or(u64::MAX);
+            if value == 0 || value > limit {
+                let index = u32::try_from(value).unwrap_or(u32::MAX);
+                if !out.contains(&index) {
+                    out.push(index);
+                }
+            }
+        }
+        from = digits_start;
+    }
+    out
+}
+
+fn filter_image_refs(wish: &Wish, now: u64, problems: &mut Vec<Problem>) {
+    let Some(prompt) = wish.prompt.as_deref() else {
+        return;
+    };
+    if prompt.trim().is_empty() {
+        return;
+    }
+    let count = wish.images.len();
+    for index in image_refs(prompt, count) {
+        let mut problem = Problem::invalid_field_at(
+            now,
+            FIELD_PROMPT,
+            format!("提示词引用了 [img={index}]，但只有 {count} 张图"),
+            Vec::new(),
+        );
+        // 与界面高亮对齐：`[img=1]` 指第 0 张。
+        problem.subject = Some(crate::domain::problem::Subject::SpecIndex(
+            usize::try_from(index.saturating_sub(1)).unwrap_or(usize::MAX),
+        ));
+        problems.push(problem);
+    }
 }
 
 fn filter_prompt(wish: &Wish, now: u64, problems: &mut Vec<Problem>) {

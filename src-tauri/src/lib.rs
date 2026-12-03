@@ -110,7 +110,14 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::AppHandles::new(service))
-        .invoke_handler(tauri::generate_handler![commands::state::get_state])
+        .invoke_handler(tauri::generate_handler![
+            commands::state::get_state,
+            commands::composer::inspect_assets,
+            commands::composer::paste_image,
+            commands::composer::quote,
+            commands::composer::converge_params,
+            commands::composer::create_tasks,
+        ])
         .setup(move |app| {
             // 事件与通知都等窗口就绪后再装 handle：`boot` 阶段还没有 `AppHandle`。
             let _ = sink_for_setup.handle.set(app.handle().clone());

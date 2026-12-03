@@ -11,6 +11,7 @@ import { Card } from "../../components/ui/Card";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { StatusBadge } from "../../components/ui/StatusBadge";
 import { startStore, refresh, useUiSnapshot } from "../../state/store";
+import { Composer } from "../composer/Composer";
 import type { UiState } from "../../api";
 
 /**
@@ -181,11 +182,19 @@ export function AppShell() {
                 title="先填 API Key"
                 description="填好之后就能拉取模型目录、开始生成；历史记录仍然可以看。"
               />
-            ) : (
+            ) : state.catalog.models.length === 0 ? (
               <EmptyState
-                title="还没有任务"
-                description="发布后，生成进度和结果会出现在这里；断网时也能看历史记录。"
+                icon={<ListChecks size={18} />}
+                title="目录还没拉到"
+                description="模型列表来自上游，稍等自动刷新，或点右上角重试。"
+                action={
+                  <Button variant="secondary" onClick={refresh} icon={<RefreshCw size={13} />}>
+                    重试
+                  </Button>
+                }
               />
+            ) : (
+              <Composer state={state} onQueued={refresh} />
             )}
           </div>
         </main>

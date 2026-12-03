@@ -19,11 +19,12 @@ use crate::app::preflight::preflight;
 use crate::app::records::{AppState, BulkWriteError, DraftInput};
 use crate::app::runner::Runner;
 use crate::app::view;
-use crate::domain::catalog::{Catalog, ModelEntry};
+use crate::domain::catalog::{Catalog, Model, ModelEntry};
+use crate::domain::config::Defaults;
 use crate::domain::problem::{Problem, ProblemKind, Subject};
 use crate::domain::spec::{MediaKind, Source, Spec};
 use crate::domain::status::{TaskStatus, row};
-use crate::domain::validate::{Ratio, Wish};
+use crate::domain::validate::{Plan, Ratio, Wish, canonical_ratio};
 
 pub struct Service {
     state: Arc<AppState>,
@@ -84,6 +85,114 @@ impl Service {
                 body: value.to_string(),
             },
             Err(problem) => self.server_error(problem),
+        }
+    }
+
+    /// 编辑区素材入口：只探测，不写盘、不判模型张数上限（那是 `admit`）。
+    pub fn inspect_assets(&self, paths: Vec<String>) -> (Vec<Spec>, Vec<Problem>) {
+        let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        crate::app::admit::inspect(&paths, self.now())
+    }
+
+    /// 粘贴图片：Rust 读剪贴板、落成 PNG，再走同一个 `admit`。
+    pub fn paste_image(&self) -> (Vec<Spec>, Vec<Problem>) {
+        match crate::app::paste::save_clipboard_png(&self.root, self.now()) {
+            Ok(spec) => (vec![spec], Vec::new()),
+            Err(problems) => (Vec::new(), problems),
+        }
+    }
+
+    /// 单条报价：与入队同一条链路（`prepare` + `price`），不写盘。
+    pub fn quote(&self, wish: Wish) -> (Option<u32>, Vec<Problem>) {
+        let now = self.now();
+        let Some(catalog) = self.catalog() else {
+            return (
+                None,
+                vec![catalog_problem(now, "目录不可用，算不出价格")],
+            );
+        };
+        let input = match prepare(&self.state, wish, &catalog) {
+            Ok(input) => input,
+            Err(problems) => return (None, problems),
+        };
+        let Some(model) = find_model(&catalog, &input.model) else {
+            return (
+                None,
+                vec![Problem::not_found_at(
+                    now,
+                    format!("模型 {} 不在目录里", input.model),
+                )],
+            );
+        };
+        let plan = Plan {
+            ratio: canonical_ratio(&model, input.ratio.as_deref()),
+            model,
+            resolution: input.resolution,
+            duration: input.duration,
+            prompt: input.prompt,
+            voice: input.voice,
+        };
+        match crate::domain::pricing::price(&plan, &catalog, now) {
+            Ok(points) => (Some(points), Vec::new()),
+            Err(problems) => (None, problems),
+        }
+    }
+
+    /// 换模型时收敛参数；模型不可用原样报错，不悄悄换成别的模型。
+    pub fn converge_params(
+        &self,
+        model: &str,
+        defaults: &Defaults,
+    ) -> Result<(Defaults, Vec<String>), Problem> {
+        let now = self.now();
+        let catalog = self
+            .catalog()
+            .ok_or_else(|| catalog_problem(now, "目录不可用，无法收敛参数"))?;
+        let requested = model.to_uppercase();
+        match catalog.entries.iter().find(|entry| entry.code() == requested) {
+            Some(ModelEntry::Available(found)) => {
+                Ok(crate::domain::config::converge_defaults(defaults, found))
+            }
+            Some(ModelEntry::Unavailable { reason, .. }) => Err(Problem::invalid_at(
+                now,
+                format!("模型 {requested} 不可用：{reason}"),
+            )),
+            None => Err(Problem::invalid_at(
+                now,
+                format!("模型 {requested} 不在目录里"),
+            )),
+        }
+    }
+
+    /// GUI 入队：与 HTTP `/tasks` 共用 `prepare` 与 `create_drafts`，不另写校验。
+    pub fn create_tasks(&self, wishes: Vec<Wish>) -> (Vec<String>, Vec<Problem>) {
+        let now = self.now();
+        let Some(catalog) = self.catalog() else {
+            return (
+                Vec::new(),
+                vec![catalog_problem(now, "目录不可用，不能入队")],
+            );
+        };
+        let parsed: Vec<Parsed> = wishes
+            .into_iter()
+            .enumerate()
+            .map(|(index, wish)| Parsed {
+                index,
+                wish,
+                problems: Vec::new(),
+            })
+            .collect();
+        let (inputs, problems) = prepare_all(&self.state, parsed, &catalog);
+        if !problems.is_empty() {
+            return (Vec::new(), problems);
+        }
+
+        match self.state.create_drafts(inputs) {
+            Ok(records) => (records.into_iter().map(|record| record.id).collect(), Vec::new()),
+            Err(error) => {
+                let ids = error.written.into_iter().map(|record| record.id).collect();
+                (ids, vec![error.problem])
+            }
         }
     }
 
@@ -338,6 +447,21 @@ impl Handler for Service {
             Endpoint::Tasks => self.tasks(&request.body),
         }
     }
+}
+
+/// 「目录没准备好」：可重试，`detail` 与 HTTP 的 `catalog_missing` 对齐。
+fn catalog_problem(now: u64, message: &str) -> Problem {
+    let mut problem = Problem::invalid_at(now, message);
+    problem.detail = Some("catalog_missing".into());
+    problem.retryable = true;
+    problem
+}
+
+fn find_model(catalog: &Catalog, code: &str) -> Option<Model> {
+    catalog.entries.iter().find_map(|entry| match entry {
+        ModelEntry::Available(model) if model.code == code => Some(model.clone()),
+        _ => None,
+    })
 }
 
 /// 目录里的一项 → GUI 模型卡；不可用也列出，带原因（plan §6.3）。
@@ -769,6 +893,96 @@ mod tests {
         let text = state.to_string();
         assert!(!text.contains("LINKFOX_API_KEY"), "任何投影都不回显 key");
         assert!(!text.contains("schemaVersion"), "不暴露持久形状");
+    }
+
+    fn wish_from(body: &str) -> Wish {
+        parse_tasks(body.as_bytes(), 1_000)
+            .unwrap()
+            .remove(0)
+            .wish
+    }
+
+    #[test]
+    fn quote_returns_points_and_shares_the_image_ref_rule() {
+        let harness = harness();
+        let wish = wish_from(&valid_body(&harness, 1));
+
+        let (points, problems) = harness.service.quote(wish);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(points.is_some(), "能算价就要给出点数");
+
+        let mut out_of_range = wish_from(&valid_body(&harness, 1));
+        out_of_range.prompt = Some("主体 [img=2]".into());
+        let (points, problems) = harness.service.quote(out_of_range);
+        assert!(points.is_none(), "越界的提示词不给价");
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.message.contains("[img=2]")),
+            "与 collect 同一条规则"
+        );
+    }
+
+    #[test]
+    fn create_tasks_writes_drafts_through_the_same_prepare() {
+        let harness = harness();
+        let wish = wish_from(&valid_body(&harness, 1));
+
+        let (ids, problems) = harness.service.create_tasks(vec![wish]);
+
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(ids.len(), 1);
+        let records = harness.state.snapshot.load();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, ids[0]);
+        assert_eq!(records[0].status, TaskStatus::Draft);
+    }
+
+    #[test]
+    fn converge_params_falls_back_and_reports_hints() {
+        let harness = harness();
+        let defaults = Defaults {
+            model: "OLD".into(),
+            resolution: "4K".into(),
+            ratio: Some("4:3".into()),
+            duration: 30,
+        };
+
+        let (next, hints) = harness.service.converge_params("SEED_MINI", &defaults).unwrap();
+
+        assert_eq!(next.model, "SEED_MINI");
+        assert!(!hints.is_empty(), "换掉的每一项都要有提示");
+        assert!(next.resolution != "4K");
+    }
+
+    #[test]
+    fn converge_params_rejects_unknown_model() {
+        let harness = harness();
+        let defaults = Defaults {
+            model: "OLD".into(),
+            resolution: "4K".into(),
+            ratio: None,
+            duration: 30,
+        };
+
+        let error = harness
+            .service
+            .converge_params("NOT_A_MODEL", &defaults)
+            .unwrap_err();
+
+        assert_eq!(error.kind, ProblemKind::Invalid);
+    }
+
+    #[test]
+    fn inspect_assets_reports_missing_file() {
+        let harness = harness();
+        let (specs, problems) = harness
+            .service
+            .inspect_assets(vec!["/definitely/not/here.png".into()]);
+
+        assert!(specs.is_empty());
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].kind, ProblemKind::Storage);
     }
 
     fn post(service: &Service, endpoint: Endpoint, body: &str) -> LocalResponse {

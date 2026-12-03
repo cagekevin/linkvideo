@@ -14,6 +14,41 @@ use crate::domain::validate::image_kind;
 pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: u64 = 150 * 1024 * 1024;
 
+/// 编辑区入口：只看素材本身（存在 / 格式 / 单张 / 合计），不看模型上限。
+///
+/// 张数上限属于 `admit`（要模型），这里不重复判；坏的条目跳过但仍返回已探到的 `Spec`，
+/// 界面能按 `SpecIndex` 标红对应槽位。
+pub fn inspect(paths: &[std::path::PathBuf], now: u64) -> (Vec<Spec>, Vec<Problem>) {
+    let mut specs = Vec::with_capacity(paths.len());
+    let mut problems = Vec::new();
+    let mut total: u64 = 0;
+
+    for (index, path) in paths.iter().enumerate() {
+        match admit_local(path, index, now) {
+            Ok(size) => {
+                total += size;
+                specs.push(Spec {
+                    source: Source::Local(path.clone()),
+                    kind: MediaKind::Image,
+                    size_at_admit: Some(size),
+                });
+            }
+            Err(problem) => problems.push(problem),
+        }
+    }
+
+    if total > MAX_TOTAL_BYTES {
+        problems.push(media_problem(
+            now,
+            None,
+            ProblemKind::TooLarge,
+            format!("素材合计 {} MB，超过 150 MB 上限", total / 1024 / 1024),
+        ));
+    }
+
+    (specs, problems)
+}
+
 /// 校验一批素材；通过时返回带 `size_at_admit` 的副本。
 pub fn admit(images: &[Spec], model: &Model, now: u64) -> Result<Vec<Spec>, Vec<Problem>> {
     if images.is_empty() {
@@ -328,5 +363,60 @@ mod tests {
         let admitted = admit(&[spec], &model(), 1).unwrap();
 
         assert_eq!(admitted[0].size_at_admit, None);
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use std::fs;
+
+    use super::*;
+    use crate::adapters::test_support::TempDir;
+
+    const PNG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    #[test]
+    fn inspect_keeps_good_files_and_reports_bad_ones() {
+        let dir = TempDir::new("admit-inspect");
+        let good = dir.path().join("a.png");
+        fs::write(&good, PNG).unwrap();
+        let wrong_magic = dir.path().join("b.png");
+        fs::write(&wrong_magic, b"not a png").unwrap();
+        let missing = dir.path().join("missing.png");
+
+        let (specs, problems) = inspect(&[good, wrong_magic, missing], 1);
+
+        assert_eq!(specs.len(), 1, "好的那张仍要返回，界面能显示槽位");
+        assert_eq!(specs[0].size_at_admit, Some(PNG.len() as u64));
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().any(|p| p.kind == ProblemKind::Invalid));
+        assert!(problems.iter().any(|p| p.kind == ProblemKind::Storage));
+        assert!(
+            problems
+                .iter()
+                .filter_map(|p| match &p.subject {
+                    Some(Subject::SpecIndex(index)) => Some(*index),
+                    _ => None,
+                })
+                .eq([1, 2]),
+            "坏条目的下标要与传入顺序一致"
+        );
+    }
+
+    #[test]
+    fn inspect_does_not_enforce_model_image_limit() {
+        let dir = TempDir::new("admit-inspect-count");
+        let mut paths = Vec::new();
+        for index in 0..3 {
+            let path = dir.path().join(format!("{index}.png"));
+            fs::write(&path, PNG).unwrap();
+            paths.push(path);
+        }
+
+        // 模型只允许 1 张，但 inspect 不判上限（那是 admit 的事）。
+        let (specs, problems) = inspect(&paths, 1);
+
+        assert_eq!(specs.len(), 3);
+        assert!(problems.is_empty());
     }
 }

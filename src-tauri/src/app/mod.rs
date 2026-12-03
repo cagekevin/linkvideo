@@ -6,6 +6,7 @@ pub mod config;
 pub mod enqueue;
 pub mod events;
 pub mod notify;
+pub mod paste;
 pub mod preflight;
 pub mod records;
 pub mod runner;

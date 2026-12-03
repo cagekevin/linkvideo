@@ -2,9 +2,17 @@
 
 use tauri_app_lib::domain::catalog::Model;
 use tauri_app_lib::domain::pricing::Pricing;
-use tauri_app_lib::domain::problem::ProblemKind;
-use tauri_app_lib::domain::spec::MediaKind;
-use tauri_app_lib::domain::validate::{Ratio, Wish, collect, image_kind, plan};
+use tauri_app_lib::domain::problem::{ProblemKind, Subject};
+use tauri_app_lib::domain::spec::{MediaKind, Source, Spec};
+use tauri_app_lib::domain::validate::{Ratio, Wish, collect, image_kind, image_refs, plan};
+
+fn image() -> Spec {
+    Spec {
+        source: Source::Url("https://example.test/a.png".into()),
+        kind: MediaKind::Image,
+        size_at_admit: None,
+    }
+}
 
 fn model() -> Model {
     Model {
@@ -141,4 +149,53 @@ fn image_kind_requires_extension_and_magic_to_agree() {
         None,
         "PNG 第 4 字节不对"
     );
+}
+#[test]
+fn image_refs_reports_out_of_range_only() {
+    assert_eq!(image_refs("[img=1] [img=2]", 2), Vec::<u32>::new());
+    assert_eq!(image_refs("[img=3]", 2), vec![3]);
+    assert_eq!(image_refs("[img=0]", 2), vec![0], "0 也算越界");
+    assert_eq!(image_refs("[IMG=3]", 2), vec![3], "大小写不敏感");
+    assert_eq!(image_refs("[img=2] 又 [img=2]", 1), vec![2], "去重保序");
+    assert_eq!(
+        image_refs("[img= ] [img=x] [img=+1] [img 3]", 0),
+        Vec::<u32>::new(),
+        "认不出就当普通文本"
+    );
+    assert_eq!(image_refs("[img=99999999999]", 2), vec![u32::MAX], "巨大编号算越界");
+}
+
+#[test]
+fn collect_reports_image_ref_with_field_and_subject() {
+    let mut wish = wish();
+    wish.prompt = Some("主体 [img=3]".into());
+    wish.images = vec![image(), image()];
+    wish.resolution = Some("720P".into());
+    wish.duration = Some(5);
+
+    let problems = collect(&model(), &wish, 1);
+
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].kind, ProblemKind::Invalid);
+    assert_eq!(problems[0].field.as_deref(), Some("prompt"));
+    assert_eq!(
+        problems[0].message, "提示词引用了 [img=3]，但只有 2 张图",
+        "消息对齐 PRD 的导入报错文案"
+    );
+    assert!(matches!(problems[0].subject, Some(Subject::SpecIndex(2))));
+}
+
+#[test]
+fn image_ref_count_uses_actual_images_not_model_limit() {
+    let mut wish = wish();
+    // 模型允许 9 张，但实际只有 2 张：`[img=3]` 必须报越界。
+    wish.prompt = Some("[img=3]".into());
+    wish.images = vec![image(), image()];
+    wish.resolution = Some("720P".into());
+    wish.duration = Some(5);
+
+    let problems = collect(&model(), &wish, 1);
+
+    assert_eq!(problems.len(), 1, "只看实际张数");
+    assert!(problems[0].message.contains("只有 2 张图"));
 }

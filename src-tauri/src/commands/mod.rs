@@ -2,6 +2,7 @@
 //!
 //! 前端只经 `src/api/` 调这里（plan §5.1）；每个命令的资格复核在 `Service` 内完成。
 
+pub mod composer;
 pub mod state;
 
 use std::sync::Arc;

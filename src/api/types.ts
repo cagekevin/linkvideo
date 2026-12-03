@@ -134,13 +134,26 @@ export type Counts = {
   ready: boolean;
 };
 
+export type Defaults = {
+  model: string;
+  resolution: string;
+  ratio: string | null;
+  duration: number;
+};
+
+/** 编辑区提交给后端的原始输入；与 Rust 的 `Wish` 对应。 */
+export type Wish = {
+  prompt: string;
+  model: string;
+  resolution: string;
+  ratio: string | null;
+  duration: number;
+  voice: boolean;
+  images: Spec[];
+};
+
 export type FeedConfig = {
-  defaults: {
-    model: string;
-    resolution: string;
-    ratio: string | null;
-    duration: number;
-  };
+  defaults: Defaults;
   outputDir: string;
   dateSubdir: boolean;
   concurrency: number;
