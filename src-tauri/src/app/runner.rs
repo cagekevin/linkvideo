@@ -4,7 +4,7 @@
 //! P2 只有一个发布线程和一个执行线程，作业串行。
 
 use std::any::Any;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,8 +81,12 @@ pub struct PublishState {
 
 #[derive(Default)]
 struct Core {
-    /// 本进程内正在跑的 id；只防重复派发，不是「下次什么时候跑」（那是 `ready_at`）。
-    in_flight: HashSet<String>,
+    /// 本进程内在飞的 id → 这次派的活。
+    ///
+    /// 两个用途，别只当第一个：① 防重复派发；② `Job::Submit` 在飞时就算占一个并发槽 ——
+    /// 记录要等 worker 认领才变 `submitting`，只看快照会漏算已派发的那批，于是每轮再派一批
+    /// （plan 11 §1）。不是「下次什么时候跑」，那是 `ready_at`。
+    in_flight: HashMap<String, Job>,
     /// 上次 `Submit` 认领时刻，供 `submit_interval_ms` 用；重启归零。
     last_submit_at: u64,
     run_state: RunState,
@@ -99,13 +103,13 @@ struct Core {
 ///
 /// 排序 `(priority, seq [None 在后], created_at, id)`：同档按发布顺序（plan §0.5.1）。
 /// 只做选路，不做槽位与提交间隔判断 —— 那是派发阶段的事。
-fn select_due(records: &[Arc<TaskRecord>], in_flight: &HashSet<String>, now: u64) -> Vec<Work> {
+fn select_due(records: &[Arc<TaskRecord>], in_flight: &HashMap<String, Job>, now: u64) -> Vec<Work> {
     let mut due: Vec<(u32, u32, u64, String, Job)> = records
         .iter()
         .filter_map(|record| {
             let row = row(record.status);
             let job = row.job?;
-            if record.ready_at > now || in_flight.contains(&record.id) {
+            if record.ready_at > now || in_flight.contains_key(&record.id) {
                 return None;
             }
             Some((
@@ -122,6 +126,22 @@ fn select_due(records: &[Arc<TaskRecord>], in_flight: &HashSet<String>, now: u64
     due.into_iter()
         .map(|(_, _, _, id, job)| Work { id, job })
         .collect()
+}
+
+/// 已占用的并发槽：`holds_slot` 的记录 ∪ 在途的 Submit。
+///
+/// 按 id 取并集而不是两项相加：worker 认领后会立刻把记录改成 `submitting`，
+/// 那条记录同时命中两边，相加会把并发白白压小（plan 11 §2）。
+///
+/// 只数 `Job::Submit`：`Recheck` / `RecheckFinal` / `Redownload` 不占槽（PRD §9）。
+fn occupied_slots(records: &[Arc<TaskRecord>], in_flight: &HashMap<String, Job>) -> usize {
+    records
+        .iter()
+        .filter(|record| {
+            row(record.status).holds_slot
+                || in_flight.get(&record.id) == Some(&Job::Submit)
+        })
+        .count()
 }
 
 pub struct Runner {
@@ -527,12 +547,12 @@ impl Runner {
         self.state.events.emit(Event::Resumed);
     }
 
-    fn mark_in_flight(&self, id: &str) {
+    fn mark_in_flight(&self, id: &str, job: Job) {
         self.core
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .in_flight
-            .insert(id.to_string());
+            .insert(id.to_string(), job);
     }
 
     fn clear_in_flight(&self, id: &str) {
@@ -600,14 +620,13 @@ impl Runner {
 
         let records = self.state.snapshot.load();
         let config = self.state.config.get();
-        let mut slots = records
-            .iter()
-            .filter(|record| row(record.status).holds_slot)
-            .count();
-
-        let due = {
+        // 槽位与 due 用同一份 in_flight 快照，免得两者之间派发进来一条。
+        let (mut slots, due) = {
             let core = self.core.lock().unwrap_or_else(|error| error.into_inner());
-            select_due(records.as_slice(), &core.in_flight, now)
+            (
+                occupied_slots(records.as_slice(), &core.in_flight),
+                select_due(records.as_slice(), &core.in_flight, now),
+            )
         };
 
         for work in due {
@@ -645,7 +664,7 @@ impl Runner {
 
     /// 派发：未启动 worker 时同步执行（测试确定性），启动后交给线程池。
     fn dispatch(&self, work: Work) {
-        self.mark_in_flight(&work.id);
+        self.mark_in_flight(&work.id, work.job);
         if !self.workers_started.load(Ordering::SeqCst) {
             self.execute(work);
             return;
@@ -2167,6 +2186,12 @@ mod tests {
         /// 模拟一次慢下载，用来验证关窗口不等下载。
         download_delay_ms: AtomicU64,
         downloading: AtomicBool,
+        /// 建单闸门：`true` 时所有 `create_task` 卡住，用来让 Submit 留在在途状态。
+        create_hold: Mutex<bool>,
+        create_cv: Condvar,
+        /// 同时在 `create_task` 里的条数与峰值：并发是否超发的直接证据。
+        submitting: AtomicUsize,
+        max_submitting: AtomicUsize,
     }
 
     impl FakeTransport {
@@ -2182,6 +2207,10 @@ mod tests {
                 queries: Mutex::new(VecDeque::new()),
                 download_delay_ms: AtomicU64::new(0),
                 downloading: AtomicBool::new(false),
+                create_hold: Mutex::new(false),
+                create_cv: Condvar::new(),
+                submitting: AtomicUsize::new(0),
+                max_submitting: AtomicUsize::new(0),
             })
         }
 
@@ -2220,6 +2249,28 @@ mod tests {
         fn is_downloading(&self) -> bool {
             self.downloading.load(Ordering::SeqCst)
         }
+
+        /// 放闸/关闸：`true` 时新来的 `create_task` 全部卡住。
+        fn hold_create(&self, hold: bool) {
+            let mut current = self.create_hold.lock().unwrap();
+            *current = hold;
+            if !hold {
+                self.create_cv.notify_all();
+            }
+        }
+
+        fn max_submitting(&self) -> usize {
+            self.max_submitting.load(Ordering::SeqCst)
+        }
+    }
+
+    /// 让「同时在 `create_task`」的计数在所有出口都减回去，包括提前 return。
+    struct SubmittingGuard<'a>(&'a AtomicUsize);
+
+    impl Drop for SubmittingGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl LinkfoxTransport for FakeTransport {
@@ -2242,6 +2293,15 @@ mod tests {
         ) -> Result<CreateTaskResult, UpstreamError> {
             if self.panic_on_create.load(Ordering::SeqCst) {
                 panic!("模拟 worker panic");
+            }
+            let current = self.submitting.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_submitting.fetch_max(current, Ordering::SeqCst);
+            let _in_create = SubmittingGuard(&self.submitting);
+            {
+                let mut hold = self.create_hold.lock().unwrap();
+                while *hold {
+                    hold = self.create_cv.wait(hold).unwrap();
+                }
             }
             *self.creates.lock().unwrap() += 1;
             if let Some(result) = self.create_results.lock().unwrap().pop_front() {
@@ -2562,7 +2622,7 @@ mod tests {
             rec("p2", TaskStatus::Pending, Some(1), 100, 0),
         ];
 
-        let ids: Vec<String> = select_due(&records, &HashSet::new(), 0)
+        let ids: Vec<String> = select_due(&records, &HashMap::new(), 0)
             .into_iter()
             .map(|work| work.id)
             .collect();
@@ -2580,15 +2640,15 @@ mod tests {
             rec("a", TaskStatus::Running, None, 100, 0),
             rec("b", TaskStatus::Running, None, 100, 5_000),
         ];
-        let mut in_flight = HashSet::new();
-        in_flight.insert("a".to_string());
+        let mut in_flight = HashMap::new();
+        in_flight.insert("a".to_string(), Job::Recheck);
 
         assert!(
             select_due(&records, &in_flight, 1_000).is_empty(),
             "在飞的与没到期的都不派"
         );
 
-        let due = select_due(&records, &HashSet::new(), 1_000);
+        let due = select_due(&records, &HashMap::new(), 1_000);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, "a");
     }
@@ -3722,15 +3782,52 @@ mod tests {
         );
     }
 
+    /// 在途 Submit 必须占槽（plan 11 §1）：worker 还没认领时记录仍是 `pending`，
+    /// 只数快照就会每轮再派一批。
     #[test]
-    fn submit_never_exceeds_concurrency_across_rounds() {
+    fn occupied_slots_counts_in_flight_submits() {
+        let records = vec![
+            rec("a", TaskStatus::Pending, Some(0), 100, 0),
+            rec("b", TaskStatus::Pending, Some(1), 100, 0),
+            rec("c", TaskStatus::Running, None, 100, 0),
+        ];
+
+        let mut in_flight = HashMap::new();
+        in_flight.insert("a".to_string(), Job::Submit);
+        assert_eq!(
+            occupied_slots(&records, &in_flight),
+            2,
+            "1 条在途 Submit + 1 条 running"
+        );
+
+        // 同一条既在跑又在途：只算一次，不能把并发白白压小。
+        in_flight.insert("c".to_string(), Job::Submit);
+        assert_eq!(occupied_slots(&records, &in_flight), 2);
+
+        // 非 Submit 的活不占槽（PRD §9）。
+        in_flight.clear();
+        in_flight.insert("a".to_string(), Job::Recheck);
+        assert_eq!(
+            occupied_slots(&records, &in_flight),
+            1,
+            "只有 running 占槽"
+        );
+    }
+
+    /// 真 worker 池 + 建单闸门：闸门关着时在途 Submit 不得越过并发，放闸后全部跑完不卡死。
+    #[test]
+    fn submit_never_exceeds_concurrency_with_workers_running() {
+        const CONCURRENCY: usize = 3;
+        const TOTAL: usize = 20;
+
         let h = harness();
         let mut config = (*h.state.config.get()).clone();
-        config.concurrency = 2;
+        config.concurrency = CONCURRENCY;
+        config.submit_interval_ms = 0;
         h.state.config.save(config).unwrap();
 
         let image = h._dir.path().join("a.png");
-        for index in 0..5 {
+        for index in 1..TOTAL {
             h.state
                 .create_draft(DraftInput {
                     prompt: format!("第 {index} 条"),
@@ -3756,23 +3853,69 @@ mod tests {
             .filter(|record| record.status == TaskStatus::Draft)
             .map(|record| record.id.clone())
             .collect();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), TOTAL);
+        for index in 0..TOTAL {
+            h.transport.push_create(Ok(CreateTaskResult {
+                task_id: format!("task-{index}"),
+                raw: "{}".into(),
+            }));
+        }
+
+        h.transport.hold_create(true);
+        h.runner.start_workers();
         h.runner.publish(ids).unwrap();
 
         let mut wall = 1_000u64;
-        for _ in 0..6 {
+        let mut saw_backlog = false;
+        for _ in 0..10 {
+            wall += 100;
             h.clock.set_wall_ms(wall);
             h.runner.run_due(wall);
-            let active = h
-                .state
-                .snapshot
-                .load()
+            // 给 worker 认领的时间；闸门关着，它们会停在 create_task 里。
+            std::thread::sleep(Duration::from_millis(30));
+
+            let in_flight_submit = {
+                let core = h.runner.core.lock().unwrap();
+                core.in_flight
+                    .values()
+                    .filter(|job| **job == Job::Submit)
+                    .count()
+            };
+            assert!(
+                in_flight_submit <= CONCURRENCY,
+                "在途 Submit {in_flight_submit} 条，超过并发 {CONCURRENCY}"
+            );
+
+            let snapshot = h.state.snapshot.load();
+            let submitting = snapshot
+                .iter()
+                .filter(|record| record.status == TaskStatus::Submitting)
+                .count();
+            let holding = snapshot
                 .iter()
                 .filter(|record| row(record.status).holds_slot)
                 .count();
-            assert!(active <= 2, "任一时刻不得超过并发上限，实际 {active}");
+            assert!(
+                submitting <= CONCURRENCY,
+                "同时提交中 {submitting} 条，超过并发"
+            );
+            assert!(holding <= CONCURRENCY, "占槽 {holding} 条，超过并发");
+            saw_backlog |= submitting > 0;
+        }
+        assert!(saw_backlog, "闸门期间必须有 Submit 卡在途，否则这条用例没测到东西");
+        assert_eq!(
+            h.transport.creates(),
+            0,
+            "闸门关着时一条都不该建成，否则说明闸门没生效"
+        );
 
-            // 让当前 Running 全部完成，释放槽位；下一轮才允许认领新的 pending。
+        // 放闸：剩下的必须接着派发，TOTAL 条全部建单，全程不超发。
+        // 每条建成后要「跑完」才还槽位，所以每轮把当前 Running 的查询结果喂成 done。
+        h.transport.hold_create(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            wall += 61_000;
+            h.clock.set_wall_ms(wall);
             let running: Vec<String> = h
                 .state
                 .snapshot
@@ -3784,27 +3927,38 @@ mod tests {
             for _ in &running {
                 h.transport.push_query(Ok(done_result()));
             }
-            wall += 61_000;
-            h.clock.set_wall_ms(wall);
             h.runner.run_due(wall);
-            let active = h
-                .state
-                .snapshot
-                .load()
+            std::thread::sleep(Duration::from_millis(30));
+
+            let snapshot = h.state.snapshot.load();
+            let holding = snapshot
                 .iter()
                 .filter(|record| row(record.status).holds_slot)
                 .count();
-            assert!(active <= 2, "完成一轮后也不得超并发，实际 {active}");
+            assert!(holding <= CONCURRENCY, "放闸后占槽 {holding} 条，超过并发");
+
+            let done = snapshot
+                .iter()
+                .filter(|record| record.status == TaskStatus::Done)
+                .count();
+            if done == TOTAL {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "10 秒内没跑完，可能卡死：已完成 {done}/{TOTAL}"
+            );
         }
 
-        assert_eq!(h.transport.creates(), 6, "6 条都要提交，且每条只提交一次");
         assert!(
-            h.state
-                .snapshot
-                .load()
-                .iter()
-                .all(|record| record.status == TaskStatus::Done),
-            "6 条最终都应完成"
+            h.transport.max_submitting() <= CONCURRENCY,
+            "同时在创建任务 {} 条，超过并发",
+            h.transport.max_submitting()
+        );
+        assert_eq!(
+            h.transport.creates() as usize,
+            TOTAL,
+            "TOTAL 条都要提交，且每条只提交一次"
         );
     }
 
