@@ -20,7 +20,7 @@ export type LibraryGridProps = {
 
 export function LibraryGrid({ items, thumbs, onPick, onDelete, busy = false }: LibraryGridProps) {
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-3">
+    <div className="grid grid-cols-[repeat(auto-fill,minmax(120px,1fr))] gap-3">
       {items.map((item) => (
         <div key={item.name} className="group relative">
           <button
@@ -33,7 +33,7 @@ export function LibraryGrid({ items, thumbs, onPick, onDelete, busy = false }: L
             <Thumb
               absPath={thumbs[item.name] ?? null}
               kind={item.kind}
-              className="h-20 w-full"
+              className="h-24 w-full"
             />
             <span className="block truncate px-1.5 py-1 text-[11px] text-[var(--color-muted)]">
               {item.name}

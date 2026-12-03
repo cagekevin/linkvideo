@@ -147,6 +147,7 @@ export function PresetsPanel({
       title={editing ? (editing.id ? "修改预设" : "新建预设") : "预设"}
       description={editing ? "正文必填；名字可以留空。" : "点一张 = 把正文和素材一起填进编辑区。"}
       onClose={onClose}
+      width={880}
       footer={
         editing ? (
           <>
@@ -177,21 +178,13 @@ export function PresetsPanel({
       }
     >
       {editing ? (
-        <div className="flex flex-col gap-3">
+        <div className="flex max-h-[62vh] flex-col gap-3 overflow-y-auto pr-1">
           <Field label="名字" hint="留空时用正文首行前 16 字">
             <input
               className={CONTROL_CLASS}
               value={editing.name}
               onChange={(event) => setEditing({ ...editing, name: event.target.value })}
               placeholder="开箱视频"
-            />
-          </Field>
-          <Field label="正文">
-            <textarea
-              className={`${CONTROL_CLASS} min-h-[120px] resize-y`}
-              value={editing.text}
-              onChange={(event) => setEditing({ ...editing, text: event.target.value })}
-              placeholder="镜头缓慢推进，人物转头看镜头，自然光"
             />
           </Field>
           <Field label="素材" hint="跟提示词一起存；套用时缺的会跳过">
@@ -224,9 +217,17 @@ export function PresetsPanel({
               </Button>
             </div>
           </Field>
+          <Field label="正文">
+            <textarea
+              className={`${CONTROL_CLASS} min-h-[120px] resize-y`}
+              value={editing.text}
+              onChange={(event) => setEditing({ ...editing, text: event.target.value })}
+              placeholder="镜头缓慢推进，人物转头看镜头，自然光"
+            />
+          </Field>
         </div>
       ) : presets.view && presets.view.presets.length > 0 ? (
-        <div className="grid grid-cols-4 gap-3">
+        <div className="grid max-h-[60vh] grid-cols-5 gap-3 overflow-y-auto pr-1">
           {presets.view.presets.map((preset) => (
             <div key={preset.id} className="group relative">
               <button
@@ -238,7 +239,7 @@ export function PresetsPanel({
                 <Thumb
                   absPath={firstPresentImage(preset)}
                   kind="image"
-                  className="h-16 w-full"
+                  className="h-20 w-full"
                 />
                 <span className="block truncate px-1.5 py-1 text-[11px] text-[var(--color-muted)]">
                   {preset.displayName}
