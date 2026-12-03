@@ -192,6 +192,31 @@ fn kill(pid: u32) -> bool {
     ok
 }
 
+/// 致命错误对话框：只在 Windows 有实现（GUI 子系统没有控制台）。
+///
+/// 调用方负责先写日志、后退出；这里只管把话说到用户脸上。
+#[cfg(windows)]
+pub(crate) fn show_fatal(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_TOPMOST, MessageBoxW,
+    };
+
+    let text = wide(message);
+    let caption = wide("link-video");
+    // SAFETY: 两个字符串都是本栈的宽字符串，调用期间有效。
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_fatal(_message: &str) {}
+
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

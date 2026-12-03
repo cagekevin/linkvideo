@@ -84,6 +84,30 @@ impl NotifySink for TauriNotifier {
     }
 }
 
+/// 进程级 panic hook：`run.log` 记一条，Windows 上弹对话框，然后 exit(1)。
+///
+/// 不接 `LogSink`：hook 拿不到它的生命周期，直接 append 文件即可 ——
+/// 日志本身出错时不再 panic（那会把一次崩溃变成连环崩溃）。
+fn install_panic_hook(root: std::path::PathBuf) {
+    std::panic::set_hook(Box::new(move |info| {
+        let text = format!("{info}");
+        let line = format!("panic: {text}\n");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("logs").join("run.log"))
+        {
+            use std::io::Write as _;
+            let _ = file.write_all(line.as_bytes());
+        }
+        eprintln!("link-video: {text}");
+        adapters::window::show_fatal(&format!(
+            "link-video 遇到无法恢复的错误，已退出。\n\n{text}\n\n明细已写入 logs/run.log。"
+        ));
+        std::process::exit(1);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// 单实例名。与 `tauri.conf.json` 的 `productName`、窗口标题同一个值：
 /// mutex 名、`FindWindowW` 找的窗口名、用户看到的名字三处必须一致。
@@ -120,6 +144,10 @@ pub fn run() {
             std::process::exit(failure.exit_code);
         }
     };
+
+    // setup 失败在 Windows GUI 子系统下既没有窗口也没有控制台，用户看到的就是「双击没反应」。
+    // 从这里往后（建窗口、跑事件循环）的 panic 一律落日志 + 弹一次对话框，不再静默退出。
+    install_panic_hook(boot.root.clone());
 
     let catalog = Arc::clone(&boot.catalog);
     let codes = boot.catalog_codes.clone();
