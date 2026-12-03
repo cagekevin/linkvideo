@@ -41,13 +41,13 @@ function onKeyDown(event: KeyboardEvent): void {
   void pasteInto(handler);
 }
 
-function listen(): void {
+function attach(): void {
   if (listening) return;
   listening = true;
   window.addEventListener("keydown", onKeyDown);
 }
 
-function unlisten(): void {
+function detach(): void {
   if (!listening || stack.length > 0) return;
   listening = false;
   window.removeEventListener("keydown", onKeyDown);
@@ -77,10 +77,10 @@ export function useAssetIntake(onSpecs: Handler, enabled = true): AssetIntake {
   useEffect(() => {
     if (!enabled) return;
     push(stack, handler);
-    listen();
+    attach();
     return () => {
       remove(stack, handler);
-      unlisten();
+      detach();
     };
   }, [handler, enabled]);
 
