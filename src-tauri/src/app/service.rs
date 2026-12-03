@@ -249,8 +249,29 @@ impl Service {
             return (Vec::new(), problems);
         }
 
+        let need_bytes: u64 = inputs
+            .iter()
+            .flat_map(|input| input.images.iter())
+            .filter_map(|spec| spec.size_at_admit)
+            .sum();
         match self.state.create_drafts(inputs) {
-            Ok(records) => (records.into_iter().map(|record| record.id).collect(), Vec::new()),
+            Ok(records) => {
+                let mut warnings = Vec::new();
+                if let Some(free) = crate::adapters::fs::free_bytes(&self.output_dir()) {
+                    if needs_disk_warning(free, need_bytes) {
+                        warnings.push(Problem::storage_at(
+                            now,
+                            format!(
+                                "输出盘只剩 {}，这一批可能存不下；已照常入队，下载失败时先看空间",
+                                human_bytes(free)
+                            ),
+                            None,
+                        ));
+                    }
+                }
+                let ids = records.into_iter().map(|record| record.id).collect();
+                (ids, warnings)
+            }
             Err(error) => {
                 let ids = error.written.into_iter().map(|record| record.id).collect();
                 (ids, vec![error.problem])
@@ -1683,6 +1704,13 @@ fn format_problems(problems: &[Problem]) -> String {
     }
 }
 
+/// 输出盘余量的提示线：输入总量 + 500 MB。只是提示，不拦入队（PRD §内存和缓存）。
+const DISK_HEADROOM_BYTES: u64 = 500 * 1024 * 1024;
+
+fn needs_disk_warning(free: u64, need: u64) -> bool {
+    free < need.saturating_add(DISK_HEADROOM_BYTES)
+}
+
 /// 最近 5 条错误：按 `Problem.at` 倒序；一条都没有写 `无`。
 fn recent_errors(records: &[Arc<TaskRecord>]) -> String {
     let mut errors: Vec<(&TaskRecord, &Problem)> = records
@@ -2874,6 +2902,25 @@ mod tests {
             before + 2,
             "合法文件要写 2 条"
         );
+    }
+
+    #[test]
+    fn disk_warning_only_when_below_input_plus_headroom() {
+        let headroom = 500 * 1024 * 1024;
+        assert!(needs_disk_warning(headroom - 1, 0), "低于余量要提示");
+        assert!(!needs_disk_warning(headroom, 0), "刚好够不提示");
+        assert!(
+            needs_disk_warning(headroom + 10, 100),
+            "输入再大一点就不够了"
+        );
+        assert!(!needs_disk_warning(u64::MAX, u64::MAX / 2), "饱和加法不许溢出");
+    }
+
+    #[test]
+    fn free_bytes_reads_the_output_volume() {
+        let dir = TempDir::new("service-free-bytes");
+        let free = crate::adapters::fs::free_bytes(dir.path()).expect("临时目录能读剩余空间");
+        assert!(free > 0, "剩余空间必须大于 0");
     }
 
     #[test]

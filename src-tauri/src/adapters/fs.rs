@@ -135,6 +135,48 @@ pub fn copy_file(src: &Path, dst: &Path) -> io::Result<u64> {
 
 /// 删除 `logs/` 与 `data/` 下的 `*.tmp`；锁已持有，无并发写者。
 /// 返回删除失败的路径与错误，由调用方记日志后继续。
+/// 盘上还剩多少字节可写；读不到返回 `None`（只用于提示，不影响流程）。
+#[cfg(unix)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let target = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `statvfs` 只写传出参数；缓冲区是本栈的零值结构。
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(target.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+#[cfg(windows)]
+pub fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available: u64 = 0;
+    // SAFETY: 只传本栈的宽字符串与可写输出指针。
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(available)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn free_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
 pub fn cleanup_orphan_tmp(root: &Path) -> Vec<(PathBuf, io::Error)> {
     let mut failures = Vec::new();
     for name in ["logs", "data"] {
