@@ -12,9 +12,6 @@
   "voice": false,
   "images": [],
   "files": [],
-  "filesMissing": false,
-  "relocatedFrom": null,
-  "lost": false,
   "error": {
     "kind": "invalid",
     "message": "待发顺序无效",
@@ -22,7 +19,6 @@
     "retryable": false,
     "field": null,
     "allowed": [],
-    "alternatives": [],
     "subject": { "type": "draft_order", "index": 3 },
     "at": 1764547200000
   },

@@ -67,7 +67,6 @@ export function usePresets(): PresetsState {
             retryable: false,
             field: null,
             allowed: [],
-            alternatives: [],
             subject: null,
             at: Date.now(),
           } satisfies Problem,

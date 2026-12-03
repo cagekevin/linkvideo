@@ -1,6 +1,6 @@
 //! 一条任务的持久形状。恢复读取与落盘使用同一个 serde 形状。
 //!
-//! 持久类型一律 `deny_unknown_fields`：v1 的未知字段是错误，不是可忽略的扩展。
+//! 持久类型一律 `deny_unknown_fields`：未知字段是错误，不是可忽略的扩展。
 //! 新增、改名或删除任何持久字段，都必须同时 bump `CURRENT_SCHEMA_VERSION`。
 
 use serde::{Deserialize, Serialize};
@@ -10,9 +10,9 @@ use crate::domain::spec::Spec;
 use crate::domain::status::TaskStatus;
 
 /// 持久记录的唯一版本号；探针先读它，未来版本直接拒，不进严格解析。
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
-/// P0 落盘的记录没有这个字段，缺省按当前版本读。
+/// 老记录没有这个字段时按当前版本读；本项目还没有过对外发布的数据。
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
@@ -37,11 +37,6 @@ pub struct TaskRecord {
     pub images: Vec<Spec>,
 
     pub files: Vec<FileEntry>,
-    /// v1 遗留字段：P2 起不再写、不再读；文件在不在由 `view` 的 `stat` 裁决。
-    /// 删除它要 bump `CURRENT_SCHEMA_VERSION` 并提供 v1→v2 迁移，P2 只记债。
-    pub files_missing: bool,
-    pub relocated_from: Option<String>,
-    pub lost: bool,
 
     pub error: Option<Problem>,
     pub attempts: Vec<Attempt>,
@@ -96,7 +91,6 @@ pub struct TaskSnapshot {
     pub max_timeouts: u32,
     pub poll_interval_sec: u32,
     pub max_attempts: u32,
-    pub max_busy_retries: u32,
     pub download_retries: u32,
     pub concurrency: usize,
     pub taken_at: u64,
@@ -110,7 +104,6 @@ impl TaskSnapshot {
             max_timeouts: config.max_timeouts,
             poll_interval_sec: config.poll_interval_sec,
             max_attempts: config.max_attempts,
-            max_busy_retries: config.max_busy_retries,
             download_retries: config.download_retries,
             concurrency: config.concurrency,
             taken_at: now,
@@ -181,7 +174,7 @@ pub fn check_invariants(record: &TaskRecord, now: u64) -> Result<(), Problem> {
             }
         }
         TaskStatus::Done => {
-            if record.files.is_empty() && !record.lost {
+            if record.files.is_empty() {
                 return err("done 必须有产物");
             }
         }
@@ -237,9 +230,6 @@ mod tests {
             voice: false,
             images: vec![],
             files: vec![],
-            files_missing: false,
-            relocated_from: None,
-            lost: false,
             error: None,
             attempts: vec![],
             attempt_count: 0,
@@ -264,7 +254,6 @@ mod tests {
             max_timeouts: 3,
             poll_interval_sec: 10,
             max_attempts: 3,
-            max_busy_retries: 1000,
             download_retries: 3,
             concurrency: 2,
             taken_at: 1,
@@ -287,7 +276,6 @@ mod tests {
             max_timeouts: 2,
             poll_interval_sec: 30,
             max_attempts: 5,
-            max_busy_retries: 9,
             download_retries: 4,
             concurrency: 3,
             ..Default::default()
@@ -299,7 +287,6 @@ mod tests {
         assert_eq!(snapshot.max_timeouts, 2);
         assert_eq!(snapshot.poll_interval_sec, 30);
         assert_eq!(snapshot.max_attempts, 5);
-        assert_eq!(snapshot.max_busy_retries, 9);
         assert_eq!(snapshot.download_retries, 4);
         assert_eq!(snapshot.concurrency, 3);
         assert_eq!(snapshot.taken_at, 123);
@@ -368,9 +355,6 @@ mod tests {
 
         let mut done = non_draft(TaskStatus::Done);
         assert!(check_invariants(&done, now).is_err());
-        done.lost = true;
-        assert!(check_invariants(&done, now).is_ok());
-        done.lost = false;
         done.files.push(FileEntry {
             path: "2026-12-01/a3f9c1e2.mp4".into(),
             name: "a3f9c1e2.mp4".into(),
@@ -428,9 +412,13 @@ mod tests {
             );
         }
 
-        // done 需要产物或 lost 才合法，单独构造。
+        // done 需要产物才合法，单独构造。
         let mut done = non_draft(TaskStatus::Done);
-        done.lost = true;
+        done.files.push(FileEntry {
+            path: "2026-12-01/a3f9c1e2.mp4".into(),
+            name: "a3f9c1e2.mp4".into(),
+            bytes: 1,
+        });
         assert!(check_invariants(&done, now).is_ok());
         done.seq = Some(5);
         assert!(check_invariants(&done, now).is_err());
@@ -507,27 +495,29 @@ mod tests {
     }
 
     #[test]
-    fn record_missing_schema_version_defaults_to_v1() {
+    fn record_missing_schema_version_defaults_to_current() {
         let mut value = serde_json::to_value(draft()).unwrap();
         value.as_object_mut().unwrap().remove("schemaVersion");
 
         let record: TaskRecord = serde_json::from_value(value).unwrap();
 
         assert_eq!(record.schema_version, CURRENT_SCHEMA_VERSION);
-        assert_eq!(serde_json::to_value(record).unwrap()["schemaVersion"], 1);
+        assert_eq!(
+            serde_json::to_value(record).unwrap()["schemaVersion"],
+            CURRENT_SCHEMA_VERSION
+        );
     }
 
     #[test]
     fn record_serde_camel_case_and_status_wire() {
         let value = serde_json::to_value(draft()).unwrap();
 
-        assert_eq!(value["schemaVersion"], 1);
+        assert_eq!(value["schemaVersion"], 2);
         assert_eq!(value["id"], "a3f9c1e2");
         assert_eq!(value["batchId"], Value::Null);
         assert_eq!(value["taskId"], Value::Null);
         assert_eq!(value["status"], "draft");
         assert_eq!(value["stateSinceWall"], 1);
-        assert_eq!(value["filesMissing"], false);
         assert!(value["snapshot"].is_object());
         assert!(value.get("stateSinceMono").is_none());
     }

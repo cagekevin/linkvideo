@@ -2,8 +2,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AboutInfo,
   ApplyPresetResult,
   Defaults,
+  DiagnosticsInfo,
   DraftParams,
   ExampleSeed,
   ExportRequest,
@@ -109,6 +111,20 @@ export function revealTask(id: string): Promise<Record<string, never>> {
 
 export function openOutputDir(): Promise<Record<string, never>> {
   return invoke("open_output_dir");
+}
+
+/** 打开日志目录：与另外两条打开命令同形，路径由后端给。 */
+export function openLogDir(): Promise<Record<string, never>> {
+  return invoke("open_log_dir");
+}
+
+/** 诊断文本：服务端拼好的一整段，前端只显示与复制（plan 12 §0.3）。 */
+export function diagnostics(): Promise<DiagnosticsInfo> {
+  return invoke("diagnostics");
+}
+
+export function about(): Promise<AboutInfo> {
+  return invoke("about");
 }
 
 /** 保存 API Key（写 `data/.env`）并立刻刷一次目录；无效 key 直接报错。 */

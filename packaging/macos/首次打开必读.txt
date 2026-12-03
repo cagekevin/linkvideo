@@ -1,0 +1,16 @@
+link-video · macOS 首次打开必读
+
+1. 把 link-video.app 拖进「应用程序」。
+
+2. 第一次打开：在 Finder 里右键点 link-video → 选「打开」→ 再点「打开」。
+   直接双击会被系统拦下 —— 这是 macOS 对未签名应用的默认行为。
+
+3. 如果还是打不开：打开「终端」，执行
+
+     xattr -dr com.apple.quarantine /Applications/link-video.app
+
+   然后再打开一次。
+
+4. 仍然不行：系统设置 → 隐私与安全性 → 页面底部「仍要打开」。
+
+本程序没有苹果开发者证书（ad-hoc 签名），所以会出现上面这个提示；不是程序坏了。

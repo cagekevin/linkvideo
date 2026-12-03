@@ -70,7 +70,6 @@ pub fn view(record: &TaskRecord, catalog: &Catalog, output_dir: &Path) -> Result
             .map_err(|error| Problem::internal_at(record.updated_at, format!("素材序列化失败: {error}")))?,
         "files": files,
         "filesMissing": any_missing,
-        "lost": record.lost,
         "unitCost": unit_cost,
         "spent": spent,
         "error": serde_json::to_value(&record.error)
@@ -267,9 +266,6 @@ mod tests {
             voice: false,
             images: vec![],
             files,
-            files_missing: false,
-            relocated_from: None,
-            lost: false,
             error: None,
             attempts: vec![
                 crate::domain::record::Attempt {
@@ -299,7 +295,6 @@ mod tests {
                 max_timeouts: 3,
                 poll_interval_sec: 10,
                 max_attempts: 3,
-                max_busy_retries: 1000,
                 download_retries: 3,
                 concurrency: 2,
                 taken_at: 1,
@@ -463,7 +458,6 @@ mod tests {
     fn unit_cost_keeps_last_some_points() {
         let dir = TempDir::new("view-unit-cost");
         let mut record = record(TaskStatus::Done, vec![]);
-        record.lost = true;
         record.attempts.push(crate::domain::record::Attempt {
             at: 3,
             task_id: Some("2127604932748652544".into()),

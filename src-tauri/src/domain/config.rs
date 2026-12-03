@@ -15,7 +15,6 @@ pub struct Config {
     pub max_timeouts: u32,
     pub poll_interval_sec: u32,
     pub max_attempts: u32,
-    pub max_busy_retries: u32,
     pub download_retries: u32,
     pub rate_limit_alert_hours: u32,
     pub models: Vec<String>,
@@ -43,7 +42,6 @@ impl Default for Config {
             max_timeouts: 3,
             poll_interval_sec: 10,
             max_attempts: 3,
-            max_busy_retries: 1000,
             download_retries: 3,
             rate_limit_alert_hours: 6,
             models: vec![

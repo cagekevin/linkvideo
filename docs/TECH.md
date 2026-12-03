@@ -434,13 +434,24 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
 
 `match` 穷尽 —— 加状态编译器直接报错。
 
-### 2.5 槽位：从状态派生，无信号量
+### 2.5 槽位：从状态 + 在途作业派生，无信号量
 
 ```rust
-fn slots_in_use(records: &[TaskRecord]) -> usize {
-    records.iter().filter(|r| row(r.status).holds_slot).count()
+// app::runner 的 occupied_slots：唯一算槽位的地方
+fn occupied_slots(records: &[Arc<TaskRecord>], in_flight: &HashMap<String, Job>) -> usize {
+    let in_flight_submits = in_flight.values().filter(|job| **job == Job::Submit).count();
+    let snapshot_only = records
+        .iter()
+        .filter(|r| row(r.status).holds_slot && in_flight.get(&r.id) != Some(&Job::Submit))
+        .count();
+    in_flight_submits + snapshot_only
 }
 ```
+
+两项缺一不可：
+
+- **只数快照会超发**：`pending` 的 `can_delete` 是 true，用户删掉一条「已派发、还在上传」的记录后，它从快照消失但请求还在跑；只看快照会腾出一格再派一条。
+- **两项直接相加会少发**：worker 认领后立刻把记录改成 `submitting`，同一条两边都命中，必须把快照那侧在途的 Submit 排掉。
 
 **不维护计数器，也不用信号量。**
 
@@ -467,7 +478,7 @@ loop {
 
 ```rust
 pub struct TaskRecord {
-    pub schema_version: u32,             // 持久形状版本；缺省按 1 读，新记录写 1
+    pub schema_version: u32,             // 持久形状版本；缺省按当前版本（2）读，新记录写 2
     pub id: String,                      // 8 位短码，永不变
     pub batch_id: Option<String>,        // 发布时才有
     pub task_id: Option<String>,         // 上游 19 位，提交成功才有
@@ -483,9 +494,6 @@ pub struct TaskRecord {
     pub images: Vec<Spec>,
 
     pub files: Vec<FileEntry>,
-    pub files_missing: bool,
-    pub relocated_from: Option<String>,  // 相对 output_dir 的旧路径
-    pub lost: bool,
 
     pub error: Option<Problem>,
     pub attempts: Vec<Attempt>,          // 每次提交尝试
@@ -509,7 +517,7 @@ pub struct TaskRecord {
 
 **没有 `deleted` 字段。** 删除就是删文件 —— 见 §5.7。
 
-**持久形状严格解析。** `TaskRecord` / `TaskSnapshot` / `Attempt` / `FileEntry` / `Problem` / `Spec` / `Source` 全部 `deny_unknown_fields`：v1 遇到未知字段是错误，进 `LoadReport.skipped`（原因 `unknown_field`），不静默忽略、不补默认、不改文件。新增、改名或删除任何持久字段，都必须同一提交 bump `CURRENT_SCHEMA_VERSION`；不支持的版本（`0` 或高于当前）先由探针判 `unsupported_schema` 拒掉，不落进 v1 的严格解析。
+**持久形状严格解析。** `TaskRecord` / `TaskSnapshot` / `Attempt` / `FileEntry` / `Problem` / `Spec` / `Source` 全部 `deny_unknown_fields`：未知字段是错误，进 `LoadReport.skipped`（原因 `unknown_field`），不静默忽略、不补默认、不改文件。新增、改名或删除任何持久字段，都必须同一提交 bump `CURRENT_SCHEMA_VERSION`；**只认当前版本**，其它值先由探针判 `unsupported_schema` 拒掉，不落进严格解析（本项目没有对外数据，不做迁移）。
 
 ```rust
 pub struct FileEntry {
@@ -546,7 +554,7 @@ pub enum AttemptStatus { Submitting, Accepted, Failed }
 | `timeout` | `task_id.is_some()`、`timeout_count >= 1` |
 | `unresolved` | `task_id.is_some()` |
 | `download_failed` | `task_id.is_some()` |
-| `done` | `files` 非空（除非 `lost`） |
+| `done` | `files` 非空 |
 | `no_artifact` | `files` 为空 |
 | `failed` | 无 |
 | `expired` | `task_id.is_some()` |
@@ -583,7 +591,7 @@ fn check_invariants(r: &TaskRecord, now: u64) -> Result<(), Problem> {
             if r.task_id.is_none() { return err("expired 必须有 task_id"); }
         }
         Done => {
-            if r.files.is_empty() && !r.lost { return err("done 必须有产物"); }
+            if r.files.is_empty() { return err("done 必须有产物"); }
         }
         NoArtifact => {
             if !r.files.is_empty() { return err("no_artifact 不该有产物"); }
@@ -628,7 +636,6 @@ pub struct Config {
     pub max_timeouts: u32,           // 1–10
     pub poll_interval_sec: u32,      // 10–120
     pub max_attempts: u32,           // 0–10
-    pub max_busy_retries: u32,       // 默认 1000；P3 未消费，见 TD-03-14
     pub download_retries: u32,       // 默认 3
 
     pub rate_limit_alert_hours: u32, // 默认 6
@@ -683,7 +690,6 @@ pub struct TaskSnapshot {
     pub max_timeouts: u32,
     pub poll_interval_sec: u32,
     pub max_attempts: u32,
-    pub max_busy_retries: u32,
     pub download_retries: u32,
     pub concurrency: usize,          // 只记录，不生效
     pub taken_at: u64,
@@ -762,7 +768,6 @@ pub struct Problem {
     pub retryable: bool,
     pub field: Option<String>,      // 哪个字段
     pub allowed: Vec<String>,       // 可选值
-    pub alternatives: Vec<String>,  // 兼容字段：当前无生产者，恒为空；界面不读不展示
     pub subject: Option<Subject>,   // 这条错误是「谁」的
     pub at: u64,                    // 毫秒
 }
@@ -790,8 +795,6 @@ pub enum Subject {
 Seedance 2.0 mini 不支持分辨率 4K
   可选：480P / 720P / 1080P
 ```
-
-`alternatives` 只作为 P0 持久形状的兼容字段保留：P1/P2 不产生，界面不读、不渲染，脚本也不得依赖。对应债务 `TD-01-1`。
 
 **`subject` 解决「index 相对谁」** —— 之前一个 `usize` 在三个边界有三种含义。
 
@@ -1121,7 +1124,7 @@ fn load_report(root: &Path, now: u64) -> Result<LoadReport, Problem>;         //
 pub fn load_config(root: &Path) -> Result<Config, Problem>;
 ```
 
-**输出目录不进 `paths`** —— 它有配置覆盖，必须走 `resolve_output(root, &config.output_dir)`。`publish` / `view` / `download` / `.part` 清理 / 旧目录查找都只走这一个函数，不许各自 `paths::output(root).join(...)`。
+**输出目录不进 `paths`** —— 它有配置覆盖，必须走 `resolve_output(root, &config.output_dir)`。`publish` / `view` / `download` / `.part` 清理都只走这一个函数，不许各自 `paths::output(root).join(...)`。
 
 **四个数据目录的拼法在 `adapters::root`**：`library(root)` / `presets(root)` / `thumbs(root)` / `paste(root)`（P5 起；此前因为只有一个消费者没建）。配置文件路径仍是 `app/config.rs` 的私有 `config_path`，目录缓存路径仍是 `app/catalog.rs` 的私有 `catalog_cache`。
 
@@ -1214,7 +1217,6 @@ pub fn view(
       "bytes": 2025074, "present": true, "absPath": "D:/output/2026-12-01/a3f9c1e2.mp4" }
   ],
   "filesMissing": false,
-  "lost": false,
   "unitCost": 35,
   "spent": 70,
   "error": null,
@@ -1243,7 +1245,7 @@ pub fn view(
 
 **路径是 `output_dir` 拼 `FileEntry.path` 后的完整路径，且必须过 `long_path`** —— 用相对路径 stat 会查错目录；Windows 上超过 260 字符不包前缀会假阴性（「界面能播、打开文件夹说没有产物」）。`runner` 的新下载落点（`date_subdir`）拼的是「要写到哪」，不是「既有产物在不在」，不并进这里。
 
-`filesMissing` 由本次 `present` 派生：有任何一条 `present: false` 才是 `true`；没有产物时 `false`。`TaskRecord.files_missing` 是 v1 遗留字段，P2 起不再写、不再读；删除它要 bump `CURRENT_SCHEMA_VERSION` 并提供 v1→v2 迁移（见 `TD-03-8`）。
+`filesMissing` 由本次 `present` 派生：有任何一条 `present: false` 才是 `true`；没有产物时 `false`。记录里**没有**这个字段，别把它写回持久形状。
 
 #### `viewVersion` 是契约版本
 
@@ -1308,9 +1310,6 @@ pub struct RecordPatch {
     pub voice: Option<bool>,
     pub images: Option<Vec<Spec>>,
     pub files: Option<Vec<FileEntry>>,
-    pub files_missing: Option<bool>,
-    pub relocated_from: Option<String>,
-    pub lost: Option<bool>,
     pub error: Option<Problem>,
     pub attempt_count: Option<u32>,
     pub upload_attempts: Option<u32>,
@@ -1326,7 +1325,7 @@ pub struct RecordPatch {
     pub clear: Vec<Clear>,            // 显式清空
 }
 
-pub enum Clear { TaskId, Files, Seq, Error, Ratio, RelocatedFrom }
+pub enum Clear { TaskId, Files, Seq, Error, Ratio }
 ```
 
 #### `None` = 不动，永远不是置空
@@ -1347,7 +1346,6 @@ fn apply(r: &mut TaskRecord, p: RecordPatch, clock: &dyn Clock) -> Result<(), Pr
             Clear::Seq => r.seq = None,
             Clear::Error => r.error = None,
             Clear::Ratio => r.ratio = None,
-            Clear::RelocatedFrom => r.relocated_from = None,
         }
     }
     if let Some(v) = p.status { r.status = v; }
@@ -1361,9 +1359,6 @@ fn apply(r: &mut TaskRecord, p: RecordPatch, clock: &dyn Clock) -> Result<(), Pr
     if let Some(v) = p.voice { r.voice = v; }
     if let Some(v) = p.images { r.images = v; }
     if let Some(v) = p.files { r.files = v; }
-    if let Some(v) = p.files_missing { r.files_missing = v; }
-    if let Some(v) = p.relocated_from { r.relocated_from = Some(v); }
-    if let Some(v) = p.lost { r.lost = v; }
     if let Some(v) = p.error { r.error = Some(v); }
     if let Some(v) = p.attempt_count { r.attempt_count = v; }
     if let Some(v) = p.upload_attempts { r.upload_attempts = v; }
@@ -3825,15 +3820,18 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 
 ## 10. 诊断
 
-PRD 的「帮助 → 诊断信息」从三个地方聚合，**不 grep 日志文本**：
+PRD 的「帮助 → 诊断信息」由 `Service::diagnostics` 现拼，**不 grep 日志文本、不落盘**：
 
-| 数据 | 来源 |
+| 数据 | 来源（唯一） |
 |---|---|
-| 版本、平台、运行时长 | 进程启动时记下的常量 |
-| 队列计数、状态分布、已花 | `QueueSnapshot` |
-| 最近 5 条错误 | 扫记录里 `error.is_some()` 的最近 5 条 |
-| 目录缓存时间 | `paths::catalog_cache(root)` 的 mtime |
-| 日志路径与大小 | `paths::log(root)` 的 metadata |
+| 版本 | `env!("CARGO_PKG_VERSION")` |
+| 系统与架构 | `adapters::host::os_summary()`（macOS 走 `sw_vers -productVersion`；Windows 只报 `windows`，见 `TD-12-2`） |
+| 运行时长 | `app::startup::uptime()`（进程内 `OnceLock<Instant>`） |
+| API Key | `adapters::http::masked_api_key` → 前 4 后 4，写「已配置 / 未配置」，从不输出完整 key |
+| 模型目录 | `CatalogSnapshot.catalog.entries` 里 `Available` 的个数 + `catalog.fetched_at` 距今的分钟数（只展示，不判过期） |
+| 队列四数 | `app::view::counts(records, false, ready)`，与顶栏、`/state` 同一个函数 |
+| 最近 5 条错误 | 快照里 `error.is_some()` 按 `Problem.at` 倒序取 5 |
+| 日志路径与大小 | `adapters::root::logs(root).join("run.log")` + `fs::metadata`（读不到写 `0 B`） |
 
 ---
 
@@ -3935,7 +3933,7 @@ npm run build
 
 **panic 不能杀进程，也不能让记录卡在半路。**
 
-实现是**固定 10 个 worker**（`runner.rs` 的 `MAX_WORKERS`），启动时一次建好、共用 `work_rx`；不为任务新建线程，也没有 `processing` 表 —— `Scheduler.in_flight` 只防重复派发，不记录「谁认领了哪条」。
+实现是**固定 10 个 worker**（`runner.rs` 的 `MAX_WORKERS`），启动时一次建好、共用 `work_rx`；不为任务新建线程，也没有 `processing` 表 —— `Scheduler.in_flight` 既防重复派发、也是槽位计数的一半（在途 Submit），不记录「谁认领了哪条」。
 
 每个作业在 `Runner::execute` 里包一层 `catch_unwind`：
 
@@ -4075,45 +4073,11 @@ pub struct RateLimitTracker {
 
 **不落盘** —— 重启后重新累计。限流是短期状态，跨重启累计没有意义。
 
-### 13.5.4 「按旧目录找」
+### 13.5.4 「按旧目录找」：不做
 
-```rust
-pub fn find_in_previous_dir(
-    root: &Path,
-    record: &TaskRecord,
-    config: &Config,
-) -> Result<Option<PathBuf>, Problem> {
-    let Some(prev) = &config.previous_output_dir else { return Ok(None) };
-
-    // 和当前输出目录同一条规则：绝对路径直接用，相对路径相对 root
-    let old_dir = resolve_output(root, prev);
-    for f in &record.files {
-        let candidate = old_dir.join(&f.path);
-        if candidate.exists() {
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
-}
-```
-
-找到之后：
-
-```rust
-// 文件在旧目录 ⇒ 复制进新目录（不移动，用户的文件不该被搬走）
-// output_dir 同样由 resolve_output(root, &config.output_dir) 得到
-let new_abs = resolve_output(root, &config.output_dir).join(&f.path);
-fs::create_dir_all(new_abs.parent().unwrap())?;
-fs::copy(&old_abs, &new_abs)?;
-
-write(root, &record.id, Change::Patch(RecordPatch {
-    files_missing: Some(false),
-    relocated_from: Some(f.path.clone()),
-    ..Default::default()
-}))?;
-```
-
-**复制，不移动** —— 旧目录里的文件是用户的东西，程序不该搬走。
+- 用户裁定砍掉：只在手动改输出目录后触发，收益低于「一条命令 + 一个解析分支 + 一处字段语义」。
+- 不写、不复制、不移动任何产物；旧目录里的文件留在原处，用户自己处理。
+- `Config.previous_output_dir` 仍保留：它只服务于启动时清理旧目录残留的 `.part`（见 §`.part` 清理）。
 
 ### 13.5.5 三个服务动作
 
@@ -4161,7 +4125,7 @@ pub fn send_to_library(root: &Path, source: &Path) -> Result<PathBuf, Problem> {
 | 职责 | 函数 |
 |---|---|
 | 状态的 12 个属性 | `row(status)` → `&StatusRow` |
-| 槽位怎么算 | `slots_in_use(&[TaskRecord])` → `usize` |
+| 槽位怎么算 | `app::runner::occupied_slots(&[Arc<TaskRecord>], &HashMap<String, Job>)` → `usize`（不在 domain） |
 | 启动时该做什么 | `recover(&TaskRecord)` → `Action` |
 | 迁移是否合法 | `can_transition(from, to)` → `bool`（白名单，见 §2.4） |
 
@@ -4380,14 +4344,14 @@ npm run tauri build          # 打包
 `AppState`：`create_draft` / `create_drafts` / `patch` / `delete` / `reorder_drafts` / `copy_draft`。
 `reorder_drafts` 只置换 `Draft` 自己的 seq（号池 = 现有 draft seq 升序，不碰 `Pending`、不推进 `next_seq`）；`copy_draft` 插在原条之后、从队尾往前每条 +1。两者共用 `write_locked(SeqScope::BatchChecked)` + 一次 `finish_batch`。第七个入口必须证明前六个做不到，并同提交改 `architecture.md` 的这条。
 
-### 17.2 命令（36 条，全部 `snake_case`）
+### 17.2 命令（39 条，全部 `snake_case`）
 
 | 模块 | 命令 |
 |---|---|
 | `state` | `get_state` |
 | `composer` | `inspect_assets` / `paste_image` / `quote` / `converge_params` / `create_tasks` / `preview_request` / `load_example` |
 | `drafts` | `update_draft` / `copy_draft` / `reorder_drafts` / `apply_draft_params` / `delete_tasks` / `quote_publish` / `publish_drafts` |
-| `tasks` | `retry_task` / `download_task` / `reveal_task` / `open_output_dir` |
+| `tasks` | `retry_task` / `download_task` / `reveal_task` / `open_output_dir` / `open_log_dir` / `diagnostics` / `about` |
 | `settings` | `set_api_key` / `refresh_catalog` / `resume_queue` / `update_settings` |
 | `library` | `list_library` / `library_thumbs` / `add_to_library` / `delete_library_item` / `save_task_to_library` / `clear_thumb_cache` |
 | `presets` | `list_presets` / `save_preset` / `delete_preset` / `apply_preset` |
@@ -4411,6 +4375,7 @@ payload 按 plan §5.2 收窄；前端只当失效通知，收到即重拉 `get_
 | 暂停原因 | `Runner::Core.run_state`（`pause_reason()`） | `UiState.paused` + `queue:paused` |
 | 可达性 | `adapters::http::NetStatus`（唯一写者 `Http::observe`） | `UiState.online` + `net:online_changed` |
 | 异常退出 | `finish` 在 `recover` 前数 `Submitting`，只由 `Service` 持有 | `UiState.abnormalExit` |
+| 本机接口状态 | `startup::finish` 写一次 `Service::set_local_http`（`running` + 原因），会话态、不落盘 | `UiState.localHttp`，界面只在未运行时显示灰条 |
 
 ### 17.5 API Key
 

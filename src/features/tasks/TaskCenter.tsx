@@ -246,7 +246,18 @@ export function TaskCenter({
                         {task.voice ? "开" : "关"}
                       </span>
                       {task.error ? (
-                        <span className="text-[var(--color-danger)]">{task.error.message}</span>
+                        <div className="flex flex-col gap-0.5">
+                          <span className="text-[var(--color-danger)]">{task.error.message}</span>
+                          {/* 人话在卡片上，原文是证据（PRD §14）：默认收起，等宽显示。 */}
+                          {task.error.detail ? (
+                            <details>
+                              <summary className="cursor-pointer select-none">查看上游原文</summary>
+                              <pre className="mt-0.5 max-h-40 select-text overflow-auto rounded-[6px] bg-[var(--color-subtle)] p-1.5 text-[10.5px] leading-[15px] break-all whitespace-pre-wrap">
+                                {task.error.detail}
+                              </pre>
+                            </details>
+                          ) : null}
+                        </div>
                       ) : null}
                     </div>
                   ) : null}

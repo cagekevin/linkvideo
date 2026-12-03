@@ -29,7 +29,6 @@ export type Problem = {
   retryable: boolean;
   field: string | null;
   allowed: string[];
-  alternatives: string[];
   /** `{ type: 'task' | 'request_index' | 'draft_order' | 'spec_index', ... }` */
   subject: unknown;
   at: number;
@@ -93,7 +92,6 @@ export type TaskView = {
   images: Spec[];
   files: FileView[];
   filesMissing: boolean;
-  lost: boolean;
   unitCost: number | null;
   spent: number;
   error: Problem | null;
@@ -307,4 +305,12 @@ export type UiState = {
   hasApiKey: boolean;
   paused: PauseReason | null;
   abnormalExit: { rolledBack: number; mayDoubleCharge: number } | null;
+  /** 本机脚本接口状态；未运行时 `problem` 给原因，界面只显示不判断。 */
+  localHttp: { running: boolean; problem: string | null };
 };
+
+/** 帮助 → 诊断信息：服务端拼好的整段文本，前端只显示与复制。 */
+export type DiagnosticsInfo = { text: string };
+
+/** 帮助 → 关于：标识符取自 `tauri.conf.json`，这里不重复定义。 */
+export type AboutInfo = { version: string; identifier: string; runtime: string };

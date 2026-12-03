@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::adapters::clock::{Clock, RealClock};
 use crate::adapters::fs::{cleanup_orphan_tmp, cleanup_part_files, long_path};
@@ -25,6 +26,19 @@ use crate::app::runner::Runner;
 use crate::app::service::Service;
 use crate::domain::catalog::effective_models;
 use crate::domain::problem::Problem;
+
+/// 进程启动时刻：诊断里「运行 X 小时 Y 分」的唯一来源，会话态、不落盘。
+static STARTED_AT: OnceLock<Instant> = OnceLock::new();
+
+/// 只记一次：重复调用（测试里多次 boot）不会把时长重置。
+fn mark_started() {
+    let _ = STARTED_AT.set(Instant::now());
+}
+
+/// 已运行时长；没记过（极端早调用）返回 `None`，诊断写「未知」。
+pub(crate) fn uptime() -> Option<Duration> {
+    STARTED_AT.get().map(Instant::elapsed)
+}
 
 /// 启动前半段：目录、锁、日志、token、`ready=false`。HTTP 在它之后、`finish` 之前启动。
 pub struct Prepared {
@@ -127,14 +141,14 @@ pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
         );
     }
     let slot: HandlerSlot = Arc::new(OnceLock::new());
-    let http = match &prepared.token {
+    let (http, http_problem) = match &prepared.token {
         Ok(token) => match LocalHttp::start(
             &prepared.root,
             token,
             Arc::clone(&prepared.ready),
             Arc::clone(&slot),
         ) {
-            Ok(http) => Some(http),
+            Ok(http) => (Some(http), None),
             Err(error) => {
                 prepared.log.line(
                     Level::Warn,
@@ -142,11 +156,11 @@ pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
                     "cleanup",
                     &[("detail", &format!("本机 HTTP 未启动: {error}"))],
                 );
-                None
+                (None, Some(error.to_string()))
             }
         },
         // `prepare` 已经把原因写进 run.log；token 失败只是不启动 HTTP。
-        Err(_) => None,
+        Err(reason) => (None, Some(format!("token 不可用：{reason}"))),
     };
 
     finish(
@@ -154,6 +168,7 @@ pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
         slot,
         env_models.as_deref(),
         http,
+        http_problem,
         true,
         sink,
         was_running,
@@ -194,10 +209,11 @@ pub fn boot_at_with_events(
     let prepared = prepare(root)?;
     let was_running = running_marker(root).exists();
     let slot: HandlerSlot = Arc::new(OnceLock::new());
-    finish(prepared, slot, None, None, false, sink, was_running)
+    finish(prepared, slot, None, None, None, false, sink, was_running)
 }
 
 fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootFailure> {
+    mark_started();
     let prepared = prepare(root)?;
     // 测试入口只读不写：避免测试之间互相留下「上次异常退出」。
     let was_running = running_marker(root).exists();
@@ -206,6 +222,7 @@ fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootF
         prepared,
         slot,
         env_models,
+        None,
         None,
         false,
         Arc::new(NoopSink),
@@ -333,6 +350,7 @@ fn finish(
     slot: HandlerSlot,
     env_models: Option<&str>,
     http: Option<LocalHttp>,
+    http_problem: Option<String>,
     start_runner: bool,
     sink: Arc<dyn EventSink>,
     was_running: bool,
@@ -426,6 +444,10 @@ fn finish(
         net,
         catalog_codes.clone(),
         abnormal_exit,
+    );
+    service.set_local_http(
+        http.is_some(),
+        http_problem.unwrap_or_else(|| "本机 HTTP 未启动".to_string()),
     );
     let handler: Arc<dyn crate::adapters::local_http::Handler> = service.clone();
     if slot.set(handler).is_err() {
@@ -742,9 +764,6 @@ mod tests {
             voice: false,
             images: vec![],
             files: vec![],
-            files_missing: false,
-            relocated_from: None,
-            lost: false,
             error: None,
             attempts: vec![],
             attempt_count: 0,

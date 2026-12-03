@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
@@ -52,6 +52,9 @@ pub struct Service {
     codes: Vec<String>,
     /// 上次异常退出的两个数；正常启动为 `None`。
     abnormal_exit: Option<crate::app::startup::AbnormalExit>,
+    /// 本机脚本接口状态：`(running, 未运行的原因)`，会话态、不落盘。
+    /// 启动时由 `startup::finish` 写一次；界面据此提示「脚本接口没起来」。
+    local_http: Mutex<(bool, String)>,
 }
 
 impl Service {
@@ -75,6 +78,7 @@ impl Service {
             net,
             codes,
             abnormal_exit,
+            local_http: Mutex::new((false, "未启动".to_string())),
         })
     }
 
@@ -310,6 +314,17 @@ impl Service {
             }),
             None => Value::Null,
         };
+        let local_http = {
+            let state = self
+                .local_http
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let (running, reason) = (state.0, state.1.clone());
+            json!({
+                "running": running,
+                "problem": if running { Value::Null } else { Value::from(reason) },
+            })
+        };
         let has_catalog = snapshot.catalog.is_some();
         let fetched_at = if has_catalog {
             Value::from(catalog.fetched_at)
@@ -336,6 +351,7 @@ impl Service {
                 Some(value) => serde_json::to_value(value).unwrap_or(Value::Null),
                 None => Value::Null,
             },
+            "localHttp": local_http,
         }))
     }
 
@@ -745,7 +761,6 @@ impl Service {
             status: Some(TaskStatus::Pending),
             expected_status: Some(record.status),
             clear: vec![Clear::TaskId, Clear::Seq, Clear::Error],
-            lost: Some(false),
             attempt_count: Some(0),
             upload_attempts: Some(0),
             download_attempts: Some(0),
@@ -792,6 +807,79 @@ impl Service {
     /// 「打开输出目录」要的绝对路径。
     pub fn output_dir(&self) -> PathBuf {
         resolve_output(&self.root, &self.state.config.get().output_dir)
+    }
+
+    /// 启动时写一次本机接口状态；运行中不再变化。
+    pub fn set_local_http(&self, running: bool, reason: String) {
+        let mut state = self
+            .local_http
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *state = (running, reason);
+    }
+
+    /// 「打开日志目录」要的绝对路径；日志文件名固定 `run.log`，由 `startup::prepare` 打开。
+    pub fn log_dir(&self) -> PathBuf {
+        crate::adapters::root::logs(&self.root)
+    }
+
+    /// 诊断文本：贴进聊天就能开始排查（plan 12 §0.3）。
+    ///
+    /// - 派生文本，不落盘；每次现拼。
+    /// - 单项读不到写 `未知`/`0`，整条不失败。
+    /// - 完整 key、配置文件原文、日志内容一律不出现。
+    pub fn diagnostics(&self) -> String {
+        let now = self.now();
+        let records = self.state.snapshot.load();
+        let ready = self.ready.load(Ordering::SeqCst);
+        let counts = view::counts(records.as_slice(), false, ready);
+
+        let key = crate::adapters::http::masked_api_key(&self.root)
+            .map(|masked| format!("{masked}（已配置）"))
+            .unwrap_or_else(|| "未配置".to_string());
+
+        let (models, cache) = match self.catalog.snapshot().catalog {
+            Some(catalog) => {
+                let available = catalog
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry, ModelEntry::Available(_)))
+                    .count();
+                let minutes = now.saturating_sub(catalog.fetched_at) / 60_000;
+                (available, format!("缓存 {minutes} 分钟前"))
+            }
+            None => (0, "无缓存".to_string()),
+        };
+
+        let log_path = self.log_dir().join("run.log");
+        let size = std::fs::metadata(crate::adapters::fs::long_path(&log_path))
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+
+        format!(
+            "link-video {version} · {os} · 运行 {uptime}\n\
+             API Key: {key}\n\
+             模型目录: {models} 个可用，{cache}\n\
+             \n\
+             队列: {total} 条 · {running} 在跑 · {queued} 排队 · {finished} 已结束\n\
+             \n\
+             最近 5 条错误:\n{errors}\n\
+             \n\
+             日志: {log}（{size}）",
+            version = env!("CARGO_PKG_VERSION"),
+            os = crate::adapters::host::os_summary(),
+            uptime = uptime_text(),
+            key = key,
+            models = models,
+            cache = cache,
+            total = counts["total"].as_u64().unwrap_or(0),
+            running = counts["running"].as_u64().unwrap_or(0),
+            queued = counts["queued"].as_u64().unwrap_or(0),
+            finished = counts["finished"].as_u64().unwrap_or(0),
+            errors = recent_errors(records.as_slice()),
+            log = log_path.display(),
+            size = human_bytes(size),
+        )
     }
 
     /// 发布的两条路径共用：每个 id 都必须是待发，否则整批拒绝。
@@ -1595,6 +1683,73 @@ fn format_problems(problems: &[Problem]) -> String {
     }
 }
 
+/// 最近 5 条错误：按 `Problem.at` 倒序；一条都没有写 `无`。
+fn recent_errors(records: &[Arc<TaskRecord>]) -> String {
+    let mut errors: Vec<(&TaskRecord, &Problem)> = records
+        .iter()
+        .filter_map(|record| {
+            record
+                .error
+                .as_ref()
+                .map(|error| (record.as_ref(), error))
+        })
+        .collect();
+    if errors.is_empty() {
+        return "  无".to_string();
+    }
+    errors.sort_by_key(|(_, error)| std::cmp::Reverse(error.at));
+    errors
+        .iter()
+        .take(5)
+        .map(|(record, error)| {
+            format!(
+                "  {}  {}  {}（{}）",
+                clock_text(error.at),
+                short_code(&record.id),
+                error.message,
+                error.kind.wire()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 日志里的 8 位短码，与 `LogSink` 用的是同一段 id 前缀。
+fn short_code(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn clock_text(at: u64) -> String {
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_millis_opt(at as i64)
+        .single()
+        .map(|time| time.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "--:--:--".to_string())
+}
+
+fn uptime_text() -> String {
+    match crate::app::startup::uptime() {
+        Some(elapsed) => {
+            let total = elapsed.as_secs();
+            format!("{} 小时 {} 分", total / 3600, (total % 3600) / 60)
+        }
+        None => "未知".to_string(),
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let size = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if size < KB * KB {
+        format!("{:.1} KB", size / KB)
+    } else {
+        format!("{:.1} MB", size / (KB * KB))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1756,6 +1911,15 @@ mod tests {
         assert_eq!(state["hasApiKey"], false);
         assert_eq!(state["abnormalExit"], Value::Null);
         assert_eq!(state["catalog"]["hasCatalog"], true);
+        // 测试入口不启动本机 HTTP：界面要能说清「脚本接口没起来」。
+        assert_eq!(state["localHttp"]["running"], false);
+        assert!(
+            state["localHttp"]["problem"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "未运行必须带原因：{}",
+            state["localHttp"]
+        );
 
         let text = state.to_string();
         assert!(!text.contains("LINKFOX_API_KEY"), "任何投影都不回显 key");
@@ -2635,5 +2799,147 @@ mod tests {
         let response = post(&harness.service, Endpoint::Tasks, body);
         assert_eq!(response.status, 400);
         assert_eq!(harness.state.snapshot.load().len(), 0);
+    }
+
+    /// 导入整份拒绝时一条都不许写（`TD-03-19`：此前只有解析层用例，没验写盘）。
+    #[test]
+    fn import_rejects_whole_file_and_writes_nothing() {
+        let harness = harness();
+        let params = Params {
+            model: "SEED_MINI".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+        };
+
+        // jsonl 与图片同目录：相对路径按 jsonl 所在目录解析。
+        image(&harness, "a.png");
+
+        // 第一行 prompts 格式、第二行 tasks 格式：首行定格式后混用，整份拒绝。
+        let bad = harness._dir.path().join("mixed.jsonl");
+        fs::write(
+            &bad,
+            concat!(
+                r#"{"prompt":"p1","images":["a.png"]}"#,
+                "\n",
+                r#"{"prompt":"p2","model":"SEED_MINI","resolution":"720P","duration":5,"images":["a.png"]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let before = harness.state.snapshot.load().len();
+
+        let (ids, _, problems) = harness
+            .service
+            .import_drafts(bad.to_str().unwrap(), params)
+            .unwrap();
+
+        assert!(ids.is_empty(), "整份拒绝不许返回 id");
+        assert!(!problems.is_empty(), "必须报出第 2 行的问题");
+        assert_eq!(
+            harness.state.snapshot.load().len(),
+            before,
+            "拒绝时一条记录都不许写"
+        );
+
+        // 同一条路径换成合法文件必须真的写进去，否则上面那条断言可能是「永远不写」。
+        let good = harness._dir.path().join("good.jsonl");
+        fs::write(
+            &good,
+            concat!(
+                r#"{"prompt":"p1","images":["a.png"]}"#,
+                "\n",
+                r#"{"prompt":"p2","images":["a.png"]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let params = Params {
+            model: "SEED_MINI".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+        };
+        let (ids, _, problems) = harness
+            .service
+            .import_drafts(good.to_str().unwrap(), params)
+            .unwrap();
+
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            harness.state.snapshot.load().len(),
+            before + 2,
+            "合法文件要写 2 条"
+        );
+    }
+
+    #[test]
+    fn diagnostics_without_key_says_not_configured() {
+        let harness = harness();
+
+        let text = harness.service.diagnostics();
+
+        assert!(text.contains("未配置"), "{text}");
+        assert!(text.contains("模型目录: "), "{text}");
+        assert!(text.contains("队列: "), "{text}");
+        assert!(text.contains("日志: "), "{text}");
+        assert!(text.contains("link-video "), "{text}");
+    }
+
+    #[test]
+    fn diagnostics_masks_key() {
+        let harness = harness();
+        let key = "sk-abcdefghijkl";
+        crate::adapters::http::write_api_key(harness._dir.path(), key).unwrap();
+
+        let text = harness.service.diagnostics();
+
+        assert!(text.contains("已配置"), "{text}");
+        assert!(text.contains("sk-a****ijkl"), "前 4 后 4：{text}");
+        assert!(!text.contains(key), "完整 key 不许出现");
+    }
+
+    #[test]
+    fn diagnostics_recent_errors_capped_and_sorted() {
+        let harness = harness();
+        let response = post(&harness.service, Endpoint::Drafts, &valid_body(&harness, 6));
+        assert_eq!(response.status, 200);
+        let ids: Vec<String> = harness
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 6);
+
+        for (index, id) in ids.iter().enumerate() {
+            harness
+                .state
+                .patch(
+                    id,
+                    RecordPatch {
+                        error: Some(Problem::invalid_at(
+                            1_000 + index as u64 * 1_000,
+                            format!("错误 {index}"),
+                        )),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        let text = harness.service.diagnostics();
+
+        assert!(!text.contains("错误 0"), "最旧那条要被挤掉：{text}");
+        for index in 1..=5 {
+            assert!(text.contains(&format!("错误 {index}")), "{text}");
+        }
+        let newest = text.find("错误 5").unwrap();
+        let oldest = text.find("错误 1").unwrap();
+        assert!(newest < oldest, "按时间倒序：{text}");
     }
 }

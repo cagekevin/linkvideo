@@ -22,7 +22,6 @@ function task(status: string, submittedAt: number | null, stateSinceWall = 0): T
     images: [],
     files: [],
     filesMissing: false,
-    lost: false,
     unitCost: null,
     spent: 0,
     error: null,

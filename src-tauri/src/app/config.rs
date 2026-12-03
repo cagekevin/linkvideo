@@ -107,7 +107,6 @@ mod tests {
         assert_eq!(config.max_timeouts, 3);
         assert_eq!(config.poll_interval_sec, 10);
         assert_eq!(config.max_attempts, 3);
-        assert_eq!(config.max_busy_retries, 1000);
         assert_eq!(config.download_retries, 3);
         assert_eq!(config.rate_limit_alert_hours, 6);
         assert_eq!(

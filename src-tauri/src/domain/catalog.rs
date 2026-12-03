@@ -284,7 +284,6 @@ fn upstream_problem(now: u64, message: String) -> Problem {
         retryable: false,
         field: None,
         allowed: Vec::new(),
-        alternatives: Vec::new(),
         subject: None,
         at: now,
     }

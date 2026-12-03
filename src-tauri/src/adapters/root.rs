@@ -46,6 +46,11 @@ pub fn library(root: &Path) -> PathBuf {
     root.join("data").join("library")
 }
 
+/// 日志目录：`run.log` 的父目录。诊断与「打开日志目录」都从这里拿，不各自拼。
+pub fn logs(root: &Path) -> PathBuf {
+    root.join("logs")
+}
+
 /// 预设：清单与素材副本都在这里，每个预设一个子目录。
 pub fn presets(root: &Path) -> PathBuf {
     root.join("data").join("presets")

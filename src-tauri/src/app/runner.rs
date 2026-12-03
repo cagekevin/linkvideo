@@ -128,20 +128,27 @@ fn select_due(records: &[Arc<TaskRecord>], in_flight: &HashMap<String, Job>, now
         .collect()
 }
 
-/// 已占用的并发槽：`holds_slot` 的记录 ∪ 在途的 Submit。
+/// 已占用的并发槽 = 在途 Submit 条数 + 快照里占槽但不在途的条数。
 ///
-/// 按 id 取并集而不是两项相加：worker 认领后会立刻把记录改成 `submitting`，
-/// 那条记录同时命中两边，相加会把并发白白压小（plan 11 §2）。
+/// 不能只数快照：`pending` 的 `can_delete` 是 true，用户删掉一条「已派发、还在上传」的记录后，
+/// 它从快照消失但请求还在跑 —— 只看快照会立刻腾出一格，再派一条就真超发了（plan 11 §2）。
+///
+/// 也不能两项直接相加：worker 认领后会立刻把记录改成 `submitting`，那条记录两边都命中，
+/// 相加会把并发白白压小。所以快照那侧要排掉在途的 Submit。
 ///
 /// 只数 `Job::Submit`：`Recheck` / `RecheckFinal` / `Redownload` 不占槽（PRD §9）。
 fn occupied_slots(records: &[Arc<TaskRecord>], in_flight: &HashMap<String, Job>) -> usize {
-    records
+    let in_flight_submits = in_flight
+        .values()
+        .filter(|job| **job == Job::Submit)
+        .count();
+    let snapshot_only = records
         .iter()
         .filter(|record| {
-            row(record.status).holds_slot
-                || in_flight.get(&record.id) == Some(&Job::Submit)
+            row(record.status).holds_slot && in_flight.get(&record.id) != Some(&Job::Submit)
         })
-        .count()
+        .count();
+    in_flight_submits + snapshot_only
 }
 
 pub struct Runner {
@@ -1228,7 +1235,6 @@ impl Runner {
                         retryable: false,
                         field: None,
                         allowed: Vec::new(),
-                        alternatives: Vec::new(),
                         subject: Some(Subject::Task(id.to_string())),
                         at: now,
                     };
@@ -1258,7 +1264,6 @@ impl Runner {
                                 retryable: false,
                                 field: None,
                                 allowed: Vec::new(),
-                                alternatives: Vec::new(),
                                 subject: Some(Subject::Task(id.to_string())),
                                 at: now,
                             };
@@ -1350,7 +1355,6 @@ impl Runner {
                                 retryable: false,
                                 field: None,
                                 allowed: Vec::new(),
-                                alternatives: Vec::new(),
                                 subject: Some(Subject::Task(id.to_string())),
                                 at: now,
                             };
@@ -1378,7 +1382,6 @@ impl Runner {
                         retryable: false,
                         field: None,
                         allowed: Vec::new(),
-                        alternatives: Vec::new(),
                         subject: Some(Subject::Task(id.to_string())),
                         at: now,
                     };
@@ -1689,7 +1692,6 @@ impl Runner {
                         retryable: false,
                         field: None,
                         allowed: Vec::new(),
-                        alternatives: Vec::new(),
                         subject: Some(Subject::Task(id.to_string())),
                         at: now,
                     });
@@ -1728,7 +1730,6 @@ impl Runner {
                     retryable: false,
                     field: None,
                     allowed: Vec::new(),
-                    alternatives: Vec::new(),
                     subject: Some(Subject::Task(id.to_string())),
                     at: now,
                 })
@@ -1804,7 +1805,6 @@ impl Runner {
                                 retryable: false,
                                 field: None,
                                 allowed: Vec::new(),
-                                alternatives: Vec::new(),
                                 subject: Some(Subject::Task(id.to_string())),
                                 at: now,
                             };
@@ -1824,7 +1824,6 @@ impl Runner {
                         retryable: false,
                         field: None,
                         allowed: Vec::new(),
-                        alternatives: Vec::new(),
                         subject: Some(Subject::Task(id.to_string())),
                         at: now,
                     };
@@ -1905,7 +1904,6 @@ impl Runner {
             ),
             field: None,
             allowed: Vec::new(),
-            alternatives: Vec::new(),
             subject: Some(Subject::Task(id.to_string())),
             at: now,
         }
@@ -2587,9 +2585,6 @@ mod tests {
             voice: false,
             images: Vec::new(),
             files: Vec::new(),
-            files_missing: false,
-            relocated_from: None,
-            lost: false,
             error: None,
             attempts: Vec::new(),
             attempt_count: 0,
@@ -3804,6 +3799,15 @@ mod tests {
         in_flight.insert("c".to_string(), Job::Submit);
         assert_eq!(occupied_slots(&records, &in_flight), 2);
 
+        // 记录被删掉（不在快照里）但请求还在跑：仍然占一格。
+        in_flight.clear();
+        in_flight.insert("gone".to_string(), Job::Submit);
+        assert_eq!(
+            occupied_slots(&records, &in_flight),
+            2,
+            "在途 1 + running 1，删掉的记录不许腾出槽位"
+        );
+
         // 非 Submit 的活不占槽（PRD §9）。
         in_flight.clear();
         in_flight.insert("a".to_string(), Job::Recheck);
@@ -3959,6 +3963,92 @@ mod tests {
             h.transport.creates() as usize,
             TOTAL,
             "TOTAL 条都要提交，且每条只提交一次"
+        );
+    }
+
+    /// 删掉一条「已派发、还在上传」的 `pending`：槽位不许因此腾出来（plan 11 §2）。
+    #[test]
+    fn deleting_an_in_flight_pending_does_not_free_the_slot() {
+        const CONCURRENCY: usize = 3;
+
+        let h = harness();
+        let mut config = (*h.state.config.get()).clone();
+        config.concurrency = CONCURRENCY;
+        config.submit_interval_ms = 0;
+        h.state.config.save(config).unwrap();
+
+        let image = h._dir.path().join("a.png");
+        for index in 1..4 {
+            h.state
+                .create_draft(DraftInput {
+                    prompt: format!("第 {index} 条"),
+                    model: "SEED_MINI".into(),
+                    resolution: "720P".into(),
+                    ratio: Some("9:16".into()),
+                    duration: 5,
+                    voice: false,
+                    images: vec![Spec {
+                        source: Source::Local(image.clone()),
+                        kind: MediaKind::Image,
+                        size_at_admit: Some(PNG.len() as u64),
+                    }],
+                    snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+                })
+                .unwrap();
+        }
+        let ids: Vec<String> = h
+            .state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .map(|record| record.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 4);
+
+        h.transport.hold_create(true);
+        h.runner.start_workers();
+        h.runner.publish(ids).unwrap();
+
+        // 第一轮派满 3 条；等 worker 认领并把记录改成 `submitting`。
+        h.clock.set_wall_ms(1_100);
+        h.runner.run_due(1_100);
+        std::thread::sleep(Duration::from_millis(150));
+
+        let in_flight: Vec<String> = {
+            let core = h.runner.core.lock().unwrap();
+            core.in_flight.keys().cloned().collect()
+        };
+        assert_eq!(in_flight.len(), CONCURRENCY, "这一轮应该正好派满");
+
+        // 删掉其中一条：它在快照里还在 `pending`（can_delete = true），但请求还在跑。
+        h.state.delete(&in_flight[0]).unwrap();
+        assert_eq!(
+            h.state
+                .snapshot
+                .load()
+                .iter()
+                .filter(|record| record.id == in_flight[0])
+                .count(),
+            0,
+            "记录必须真的从快照消失，否则这条用例测不到东西"
+        );
+
+        // 再跑一轮：旧算法只看快照会以为空了 1 格并补派一条。
+        h.clock.set_wall_ms(1_200);
+        h.runner.run_due(1_200);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let submits = {
+            let core = h.runner.core.lock().unwrap();
+            core.in_flight
+                .values()
+                .filter(|job| **job == Job::Submit)
+                .count()
+        };
+        assert_eq!(
+            submits, CONCURRENCY,
+            "删掉在途记录后不许补派，实际在途 {submits} 条"
         );
     }
 

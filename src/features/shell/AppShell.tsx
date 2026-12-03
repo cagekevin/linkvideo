@@ -5,14 +5,15 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { KeyRound, ListChecks, RefreshCw, Settings, X } from "lucide-react";
-import { resumeQueue, type DraftParams, type Spec, type UiState } from "../../api";
+import { HelpCircle, KeyRound, ListChecks, RefreshCw, Settings } from "lucide-react";
+import type { DraftParams, Spec, UiState } from "../../api";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { pauseText } from "../../lib/status";
 import { startStore, refresh, useUiSnapshot } from "../../state/store";
 import { Composer, type EditorParams } from "../composer/Composer";
 import { DraftsPanel } from "../drafts/DraftsPanel";
+import { HelpPanel } from "./HelpPanel";
+import { ShellBanners } from "./ShellBanners";
 import { LibraryPanel } from "../library/LibraryPanel";
 import { PresetsPanel } from "../presets/PresetsPanel";
 import { SettingsPanel } from "../settings/SettingsPanel";
@@ -63,6 +64,7 @@ export function AppShell() {
   const [batchIds, setBatchIds] = useState<string[] | null>(null);
   const [seedId, setSeedId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [abnormalDismissed, setAbnormalDismissed] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [presetsOpen, setPresetsOpen] = useState(false);
@@ -206,6 +208,14 @@ export function AppShell() {
         <Button
           variant="icon"
           size="sm"
+          onClick={() => setHelpOpen(true)}
+          icon={<HelpCircle size={14} />}
+        >
+          帮助
+        </Button>
+        <Button
+          variant="icon"
+          size="sm"
           onClick={() => setSettingsOpen(true)}
           icon={<Settings size={14} />}
         >
@@ -221,59 +231,11 @@ export function AppShell() {
         </Button>
       </header>
 
-      {/* 发布进度：只读 `UiState.publish`（真源在 Runner），事件只触发重拉。 */}
-      {state?.publish ? (
-        <div className="h-0.5 w-full shrink-0 bg-black/[0.06]">
-          <div
-            className="h-full bg-[var(--color-primary)] transition-[width] duration-300"
-            style={{
-              width: `${(state.publish.done / Math.max(1, state.publish.total)) * 100}%`,
-            }}
-          />
-        </div>
-      ) : null}
-
-      {/* 离线灰条：只读 `UiState.online`；目录 problems 不参与（plan §0.7）。 */}
-      {state && !state.online ? (
-        <div className="flex shrink-0 items-center gap-2 bg-black/[0.04] px-3 py-1 text-[11.5px] text-[var(--color-muted)]">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#8e8e93]" />
-          离线 · 历史记录和待发正常可用，发布需要联网
-        </div>
-      ) : null}
-
-      {state?.paused ? (
-        <div className="flex shrink-0 items-center gap-2 bg-[#ff9f0a]/10 px-3 py-1 text-[11.5px] text-[#a35a00]">
-          <span>队列已暂停：{pauseText(state.paused)}</span>
-          <span className="flex-1" />
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => void resumeQueue().then(refresh).catch(() => refresh())}
-          >
-            继续
-          </Button>
-        </div>
-      ) : null}
-
-      {state?.abnormalExit && !abnormalDismissed ? (
-        <div className="flex shrink-0 items-center gap-2 bg-[var(--color-danger)]/[0.08] px-3 py-1 text-[11.5px] text-[var(--color-danger)]">
-          <span>
-            上次运行异常结束：{state.abnormalExit.rolledBack} 条停在「提交中」，已回退为「排队中」
-            {state.abnormalExit.mayDoubleCharge > 0
-              ? `；其中 ${state.abnormalExit.mayDoubleCharge} 条可能已建单，重提会再扣一次`
-              : ""}
-          </span>
-          <span className="flex-1" />
-          <Button
-            variant="icon"
-            size="sm"
-            icon={<X size={12} />}
-            onClick={() => setAbnormalDismissed(true)}
-          >
-            关闭
-          </Button>
-        </div>
-      ) : null}
+      <ShellBanners
+        state={state}
+        abnormalDismissed={abnormalDismissed}
+        onDismissAbnormal={() => setAbnormalDismissed(true)}
+      />
 
       <div className="flex min-h-0 flex-1">
         <aside
@@ -435,6 +397,8 @@ export function AppShell() {
           onClose={() => setSettingsOpen(false)}
         />
       ) : null}
+
+      <HelpPanel open={helpOpen} onClose={() => setHelpOpen(false)} />
 
       <LibraryPanel
         open={libraryOpen}

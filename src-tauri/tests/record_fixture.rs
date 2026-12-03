@@ -31,7 +31,6 @@ fn record_fixture_parses_camel_case_status_wire_and_snapshot_null() {
     assert_eq!(value["taskId"], Value::Null);
     assert_eq!(value["status"], "draft");
     assert_eq!(value["stateSinceWall"], 1764547200000_u64);
-    assert_eq!(value["filesMissing"], false);
     assert_eq!(value["snapshot"], Value::Null);
     assert!(value.get("stateSinceMono").is_none());
 }

@@ -51,7 +51,6 @@ export function useQuote(wish: Wish | null): QuoteState {
                 retryable: false,
                 field: null,
                 allowed: [],
-                alternatives: [],
                 subject: null,
                 at: Date.now(),
               },

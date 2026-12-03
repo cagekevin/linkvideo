@@ -1,5 +1,6 @@
 export * from "./types";
 export {
+  about,
   addToLibrary,
   applyDraftParams,
   applyPreset,
@@ -10,6 +11,7 @@ export {
   deleteLibraryItem,
   deletePreset,
   deleteTasks,
+  diagnostics,
   downloadTask,
   exportDrafts,
   getState,
@@ -19,6 +21,7 @@ export {
   listLibrary,
   listPresets,
   loadExample,
+  openLogDir,
   openOutputDir,
   pasteImage,
   previewRequest,

@@ -263,7 +263,6 @@ fn http_problem(now: u64, error: HttpError) -> Problem {
         retryable,
         field: None,
         allowed: Vec::new(),
-        alternatives: Vec::new(),
         subject: None,
         at: now,
     }

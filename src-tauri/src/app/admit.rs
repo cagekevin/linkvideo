@@ -217,7 +217,6 @@ fn media_problem(
         retryable: false,
         field: None,
         allowed: Vec::new(),
-        alternatives: Vec::new(),
         subject: index.map(Subject::SpecIndex),
         at: now,
     }

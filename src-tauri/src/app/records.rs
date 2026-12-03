@@ -59,8 +59,6 @@ pub struct RecordPatch {
     pub voice: Option<bool>,
     pub images: Option<Vec<Spec>>,
     pub files: Option<Vec<crate::domain::record::FileEntry>>,
-    pub relocated_from: Option<String>,
-    pub lost: Option<bool>,
     pub error: Option<Problem>,
     pub attempt_count: Option<u32>,
     pub upload_attempts: Option<u32>,
@@ -83,7 +81,6 @@ pub enum Clear {
     Seq,
     Error,
     Ratio,
-    RelocatedFrom,
 }
 
 #[derive(Debug)]
@@ -133,7 +130,6 @@ fn apply(record: &mut TaskRecord, patch: RecordPatch, clock: &dyn Clock) {
             Clear::Seq => record.seq = None,
             Clear::Error => record.error = None,
             Clear::Ratio => record.ratio = None,
-            Clear::RelocatedFrom => record.relocated_from = None,
         }
     }
 
@@ -169,12 +165,6 @@ fn apply(record: &mut TaskRecord, patch: RecordPatch, clock: &dyn Clock) {
     }
     if let Some(value) = patch.files {
         record.files = value;
-    }
-    if let Some(value) = patch.relocated_from {
-        record.relocated_from = Some(value);
-    }
-    if let Some(value) = patch.lost {
-        record.lost = value;
     }
     if let Some(value) = patch.error {
         record.error = Some(value);
@@ -535,13 +525,10 @@ impl AppState {
         copy.gone_count = 0;
         copy.files.clear();
         copy.error = None;
-        copy.lost = false;
         copy.submitted_at = None;
         copy.task_id = None;
         copy.batch_id = None;
         copy.ready_at = 0;
-        copy.relocated_from = None;
-        copy.files_missing = false;
 
         let copy_id = copy.id.clone();
         let stored = match self.write_locked(
@@ -624,9 +611,6 @@ impl AppState {
             voice: input.voice,
             images: input.images,
             files: Vec::new(),
-            files_missing: false,
-            relocated_from: None,
-            lost: false,
             error: None,
             attempts: Vec::new(),
             attempt_count: 0,
@@ -1114,16 +1098,18 @@ fn parse_record(text: &str) -> Result<TaskRecord, (SkipReason, String)> {
     let probe: VersionProbe =
         serde_json::from_str(text).map_err(|error| (SkipReason::ParseFailed, error.to_string()))?;
     let version = probe.schema_version.unwrap_or(CURRENT_SCHEMA_VERSION);
-    // 0 不是任何已发布的版本；允许它落进 v1 严格解析等于把坏版本号洗成合法记录。
-    if version == 0 || version > CURRENT_SCHEMA_VERSION {
+    // 只认当前版本：本项目没有对外发布过数据，不做迁移也不猜旧形状。
+    if version != CURRENT_SCHEMA_VERSION {
         return Err((
             SkipReason::UnsupportedSchema,
-            format!("schemaVersion {version} 不在支持范围 1..={CURRENT_SCHEMA_VERSION}"),
+            format!("schemaVersion {version} 不是当前版本 {CURRENT_SCHEMA_VERSION}"),
         ));
     }
     serde_json::from_str(text).map_err(|error| {
         let detail = error.to_string();
-        // serde_json 不区分“未知字段”和“缺字段”（同为 Data 类），只能看固定文案。
+        // serde_json 不区分「未知字段」和「缺字段」（同为 Data 类），只能看固定文案。
+        // 有意的取舍：改成键白名单要给 7 个持久类型各维护一份，等于第二份形状；
+        // 文案一旦变，`record_*_unknown_field_is_skipped` 两条钉子测试立刻红（TD-02-1）。
         let reason = if detail.contains("unknown field") {
             SkipReason::UnknownField
         } else {
@@ -1179,7 +1165,6 @@ mod tests {
             max_timeouts: 3,
             poll_interval_sec: 10,
             max_attempts: 3,
-            max_busy_retries: 1000,
             download_retries: 3,
             concurrency: 2,
             taken_at: 1,
@@ -1202,9 +1187,6 @@ mod tests {
             voice: false,
             images: vec![],
             files: vec![],
-            files_missing: false,
-            relocated_from: None,
-            lost: false,
             error: None,
             attempts: vec![],
             attempt_count: 0,
@@ -1231,7 +1213,6 @@ mod tests {
             retryable: false,
             field: None,
             allowed: vec![],
-            alternatives: vec![],
             subject: Some(Subject::DraftOrder(3)),
             at: 1,
         }
@@ -1382,7 +1363,6 @@ mod tests {
                 Clear::Seq,
                 Clear::Error,
                 Clear::Ratio,
-                Clear::RelocatedFrom,
             ],
             ..Default::default()
         };
@@ -1810,7 +1790,7 @@ mod tests {
         let dir = logs_dir("records-future-schema");
         let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
         value["schemaVersion"] = serde_json::json!(CURRENT_SCHEMA_VERSION + 1);
-        // 这条未来记录还带未知字段：若先走 v1 严格解析，会报 unknown_field 而不是版本。
+        // 这条未来记录还带未知字段：若先走严格解析，会报 unknown_field 而不是版本。
         value["surprise"] = serde_json::json!(true);
         write_value(&dir.path().join("logs/a3f9c1e2.json"), &value);
 
@@ -1827,6 +1807,19 @@ mod tests {
     }
 
     #[test]
+    fn record_old_schema_version_is_skipped() {
+        let dir = logs_dir("records-schema-one");
+        let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
+        value["schemaVersion"] = serde_json::json!(CURRENT_SCHEMA_VERSION - 1);
+        write_value(&dir.path().join("logs/a3f9c1e2.json"), &value);
+
+        let report = load_report(dir.path(), 1_000).unwrap();
+
+        assert!(report.records.is_empty(), "旧版本不做迁移，直接跳过");
+        assert_eq!(report.skipped[0].reason, SkipReason::UnsupportedSchema);
+    }
+
+    #[test]
     fn record_schema_version_zero_is_skipped() {
         let dir = logs_dir("records-schema-zero");
         let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
@@ -1837,7 +1830,7 @@ mod tests {
 
         assert!(
             report.records.is_empty(),
-            "schemaVersion 0 不是已发布版本，不得被当成 v1 收下"
+            "schemaVersion 0 不是当前版本，不得被收下"
         );
         assert_eq!(report.skipped.len(), 1);
         assert_eq!(report.skipped[0].reason, SkipReason::UnsupportedSchema);
@@ -1860,7 +1853,7 @@ mod tests {
     }
 
     #[test]
-    fn record_v1_unknown_field_is_skipped() {
+    fn record_unknown_field_is_skipped() {
         let dir = logs_dir("records-unknown-field");
         let mut value = serde_json::to_value(draft("a3f9c1e2")).unwrap();
         value["surprise"] = serde_json::json!(true);
@@ -1879,7 +1872,7 @@ mod tests {
     }
 
     #[test]
-    fn record_v1_nested_unknown_field_is_skipped() {
+    fn record_nested_unknown_field_is_skipped() {
         let base = serde_json::to_value(draft("a3f9c1e2")).unwrap();
         assert!(
             parse_record(&base.to_string()).is_ok(),
@@ -1942,8 +1935,7 @@ mod tests {
                     "retryable": false,
                     "field": null,
                     "allowed": [],
-                    "alternatives": [],
-                    "subject": null,
+                        "subject": null,
                     "at": 1,
                     "surprise": true
                 }),
@@ -2323,13 +2315,6 @@ mod tests {
     }
 
     #[test]
-    fn files_missing_is_false_on_draft() {
-        let h = harness();
-        let record = h.state.create_draft(input()).unwrap();
-        assert!(!record.files_missing);
-    }
-
-    #[test]
     fn draft_snapshot_is_some() {
         let h = harness();
         let record = h.state.create_draft(input()).unwrap();
@@ -2601,7 +2586,6 @@ mod reorder_tests {
                 max_timeouts: 3,
                 poll_interval_sec: 10,
                 max_attempts: 3,
-                max_busy_retries: 1000,
                 download_retries: 3,
                 concurrency: 2,
                 taken_at: 1,

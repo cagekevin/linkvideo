@@ -11,7 +11,6 @@ pub struct Problem {
     pub retryable: bool,
     pub field: Option<String>,
     pub allowed: Vec<String>,
-    pub alternatives: Vec<String>,
     pub subject: Option<Subject>,
     pub at: u64,
 }
@@ -66,7 +65,6 @@ impl Problem {
             retryable: false,
             field: None,
             allowed: Vec::new(),
-            alternatives: Vec::new(),
             subject: None,
             at: now,
         }

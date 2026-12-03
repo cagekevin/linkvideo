@@ -633,6 +633,24 @@ pub(crate) fn has_api_key(root: &Path) -> bool {
     read_api_key(root).is_some()
 }
 
+/// 诊断用的掩码：前 4 后 4，中间固定 `****`；短 key 只留前 2 后 2。
+///
+/// 只给诊断文本用，任何命令、日志、事件都不许回显完整 key（plan 07 §0.3）。
+pub(crate) fn masked_api_key(root: &Path) -> Option<String> {
+    read_api_key(root).map(|key| mask_key(&key))
+}
+
+fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    let (head, tail) = if chars.len() <= 8 { (2, 2) } else { (4, 4) };
+    if chars.len() <= head + tail {
+        return "****".to_string();
+    }
+    let head: String = chars[..head].iter().collect();
+    let tail: String = chars[chars.len() - tail..].iter().collect();
+    format!("{head}****{tail}")
+}
+
 /// 写 key 的唯一入口：原子写 `data/.env`，保留其它行；Unix 上收成 0600。
 pub(crate) fn write_api_key(root: &Path, key: &str) -> std::io::Result<()> {
     let dir = root.join("data");
@@ -777,6 +795,14 @@ mod tests {
             Some("new"),
             "每次请求现读，不缓存"
         );
+    }
+
+    #[test]
+    fn mask_key_keeps_only_the_edges() {
+        assert_eq!(mask_key("sk-1234567890ab"), "sk-1****90ab", "长 key 留前 4 后 4");
+        assert_eq!(mask_key("12345678"), "12****78", "8 位留前 2 后 2");
+        assert_eq!(mask_key("abc"), "****", "太短就全遮");
+        assert!(!mask_key("sk-1234567890ab").contains("23456789"));
     }
 
     #[test]
