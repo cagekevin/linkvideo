@@ -1,7 +1,12 @@
-//! 任务持久化与内存快照。`create_draft` / `create_drafts` / `patch` / `delete` 是唯一写入口；
-//! id 与 seq 只在这里分配，调用方不自造身份，也不自己拼 `logs/` 路径。
+//! 任务持久化与内存快照。唯一写入口是 `create_draft` / `create_drafts` / `patch` / `delete` /
+//! `reorder_drafts` / `copy_draft` 这六个；id 与 seq 只在这里分配，调用方不自造身份，
+//! 也不自己拼 `logs/` 路径（plan §0.5：第七个入口必须证明前六个做不到）。
+//!
+//! **锁纪律**：`write_lock` 是非重入 `Mutex`。一个写入口从头到尾只调一次 `self.lock()`，
+//! 需要水位就在同一个 guard 上改；中途再 `self.lock()` 会把测试和线上一起挂死
+//! （`copy_draft` 踩过：`let guard` 未释放 + 末尾再 lock）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -97,6 +102,17 @@ enum EmitMode {
 enum SnapshotMode {
     Update,
     Skip,
+}
+
+/// 写 `seq` 时怎么判唯一（plan §0.5）。
+///
+/// - `Global`：单条写，按全盘 `seq` 判「除自己外没人占」。
+/// - `BatchChecked`：本批在锁内已整体算好不撞，写盘时不再查盘 ——
+///   置换 seq 时先写的条目要拿的号，此刻还被另一条 draft 占着，逐条查必然误判。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeqScope {
+    Global,
+    BatchChecked,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -287,6 +303,7 @@ impl AppState {
                 EmitMode::Changed,
                 SnapshotMode::Update,
                 None,
+                SeqScope::Global,
             )?
             .ok_or_else(|| Problem::internal_at(self.clock.wall_ms(), "Create 未产生记录"))?;
         guard.taken_ids.insert(id);
@@ -338,7 +355,218 @@ impl AppState {
             EmitMode::Changed,
             SnapshotMode::Update,
             cached,
+            SeqScope::Global,
         )
+    }
+
+    /// 重排待发：`ids` 必须恰好是当前全部 `Draft`，只置换它们自己的 `seq`。
+    ///
+    /// 号池 = 现有 draft 的 seq 升序；旧集合 = 新集合 ⇒ 彼此不撞、不碰 `Pending`、
+    /// 不推进 `next_seq`（那是「新记录取号」）。见 plan §0.5。
+    pub fn reorder_drafts(&self, ids: &[String]) -> Result<(), Problem> {
+        let now = self.clock.wall_ms();
+        let _guard = self.lock();
+
+        let mut current: Vec<Arc<TaskRecord>> = self
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .cloned()
+            .collect();
+        current.sort_by_key(|record| {
+            (
+                record.seq.unwrap_or(u32::MAX),
+                record.created_at,
+                record.id.clone(),
+            )
+        });
+
+        if current.len() != ids.len() {
+            return Err(Problem::invalid_at(
+                now,
+                format!("待发共 {} 条，传了 {} 条", current.len(), ids.len()),
+            ));
+        }
+        let existing: HashSet<&str> = current.iter().map(|record| record.id.as_str()).collect();
+        let mut seen = HashSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) || !existing.contains(id.as_str()) {
+                return Err(Problem::invalid_at(
+                    now,
+                    format!("{id} 不是当前待发，或重复出现"),
+                ));
+            }
+        }
+
+        let slots: Vec<u32> = current.iter().filter_map(|record| record.seq).collect();
+        if slots.len() != current.len() {
+            return Err(Problem::internal_at(now, "待发记录缺少 seq"));
+        }
+
+        let by_id: HashMap<&str, &Arc<TaskRecord>> = current
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+
+        let mut written = Vec::new();
+        for (id, seq) in ids.iter().zip(slots) {
+            let record = by_id[id.as_str()];
+            if record.seq == Some(seq) {
+                continue;
+            }
+            match self.write_locked(
+                id,
+                Change::Patch(RecordPatch {
+                    seq: Some(seq),
+                    expected_status: Some(TaskStatus::Draft),
+                    ..Default::default()
+                }),
+                EmitMode::Suppress,
+                SnapshotMode::Skip,
+                Some(record.as_ref().clone()),
+                SeqScope::BatchChecked,
+            ) {
+                Ok(Some(record)) => written.push(record),
+                Ok(None) => {}
+                Err(problem) => {
+                    self.finish_batch(&written);
+                    return Err(problem);
+                }
+            }
+        }
+        self.finish_batch(&written);
+        Ok(())
+    }
+
+    /// 复制一条待发：内容与素材相同，位置紧邻原条之后。
+    ///
+    /// 号池是连号整数、没有空隙（`reorder_drafts` 保持这个性质），所以「原地插入」=
+    /// 从原条开始整体后移一位，副本占原条腾出的位。从队尾往前写，每条只 +1，
+    /// 新位恒大于自己占着的旧位，途中不会撞上还没搬的邻居。
+    pub fn copy_draft(&self, id: &str) -> Result<TaskRecord, Problem> {
+        let now = self.clock.wall_ms();
+        // 复制不推进 `next_seq`：副本用的是原条腾出的那个位。
+        // 整段只在这一处拿锁 —— 同一把 Mutex 非重入，中途再 lock 会死锁。
+        let mut guard = self.lock();
+
+        let source = match self.snapshot.get(id) {
+            Some(record) => record.as_ref().clone(),
+            None => self.load_one(id)?,
+        };
+        if source.status != TaskStatus::Draft {
+            return Err(Problem::invalid_at(now, "只有待发能复制"));
+        }
+
+        let mut drafts: Vec<Arc<TaskRecord>> = self
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .cloned()
+            .collect();
+        drafts.sort_by_key(|record| {
+            (
+                record.seq.unwrap_or(u32::MAX),
+                record.created_at,
+                record.id.clone(),
+            )
+        });
+
+        let position = drafts
+            .iter()
+            .position(|record| record.id == id)
+            .ok_or_else(|| Problem::internal_at(now, "原条不在待发里"))?;
+
+        let source_seq = drafts[position]
+            .seq
+            .ok_or_else(|| Problem::internal_at(now, "待发记录缺少 seq"))?;
+        let mut written = Vec::new();
+        // 只搬队列里原条**之后**的那几条：它们各 +1 后队尾正好腾出一个位，
+        // 这个位就是副本的落点（原条自己不动，否则副本会排到它前面）。
+        for index in ((position + 1)..drafts.len()).rev() {
+            let record = &drafts[index];
+            let current = record
+                .seq
+                .ok_or_else(|| Problem::internal_at(now, "待发记录缺少 seq"))?;
+            let seq = current.saturating_add(1);
+            match self.write_locked(
+                &record.id,
+                Change::Patch(RecordPatch {
+                    seq: Some(seq),
+                    expected_status: Some(TaskStatus::Draft),
+                    ..Default::default()
+                }),
+                EmitMode::Suppress,
+                SnapshotMode::Skip,
+                Some(record.as_ref().clone()),
+                SeqScope::BatchChecked,
+            ) {
+                Ok(Some(record)) => written.push(record),
+                Ok(None) => {}
+                Err(problem) => {
+                    self.finish_batch(&written);
+                    return Err(problem);
+                }
+            }
+        }
+
+        // 副本插在**原条之后、原条后一位之前**：原条自己搬到 `source_seq + 1`，
+        // 队尾那位搬到「自己 + 1」并腾出原条的位 —— 这个位正是副本的落点。
+        let mut copy = source;
+        copy.id = loop {
+            let candidate = new_id(&guard.taken_ids);
+            if !written.iter().any(|record| record.id == candidate) {
+                break candidate;
+            }
+        };
+        // 副本落在原条与「原条原来后面那条」之间：`source_seq + 1`（那条已经 +1 让开了）。
+        copy.seq = Some(source_seq.saturating_add(1));
+        copy.created_at = now;
+        copy.updated_at = now;
+        copy.state_since_wall = now;
+        copy.state_since_mono = Some(self.clock.mono_ms());
+        copy.attempts.clear();
+        copy.attempt_count = 0;
+        copy.upload_attempts = 0;
+        copy.download_attempts = 0;
+        copy.timeout_count = 0;
+        copy.busy_retries = 0;
+        copy.gone_count = 0;
+        copy.files.clear();
+        copy.error = None;
+        copy.lost = false;
+        copy.submitted_at = None;
+        copy.task_id = None;
+        copy.batch_id = None;
+        copy.ready_at = 0;
+        copy.relocated_from = None;
+        copy.files_missing = false;
+
+        let copy_id = copy.id.clone();
+        let stored = match self.write_locked(
+            &copy_id,
+            Change::Create(copy),
+            EmitMode::Suppress,
+            SnapshotMode::Skip,
+            None,
+            SeqScope::BatchChecked,
+        ) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                self.finish_batch(&written);
+                return Err(Problem::internal_at(now, "复制未产生记录"));
+            }
+            Err(problem) => {
+                self.finish_batch(&written);
+                return Err(problem);
+            }
+        };
+
+        guard.taken_ids.insert(copy_id);
+        written.push(stored.clone());
+        self.finish_batch(&written);
+        Ok(stored)
     }
 
     /// 删除不回退 `next_seq`，也不从 `taken_ids` 移除：进程内 id / seq 不复用。
@@ -468,6 +696,7 @@ impl AppState {
                 EmitMode::Suppress,
                 SnapshotMode::Skip,
                 None,
+                SeqScope::Global,
             ) {
                 Ok(Some(record)) => {
                     guard.taken_ids.insert(id);
@@ -542,6 +771,7 @@ impl AppState {
         emit: EmitMode,
         snapshot: SnapshotMode,
         cached: Option<TaskRecord>,
+        seq_scope: SeqScope,
     ) -> Result<Option<TaskRecord>, Problem> {
         let now = self.clock.wall_ms();
         if !is_valid_id(id) {
@@ -577,7 +807,7 @@ impl AppState {
                 }
                 let from = record.status;
                 apply(&mut record, patch, self.clock.as_ref());
-                if sets_seq {
+                if sets_seq && seq_scope == SeqScope::Global {
                     let disk = self.disk_seqs()?;
                     if seq_taken(&disk, Some(id), record.seq.unwrap()) {
                         return Err(Problem::internal_at(now, "seq 已存在"));
@@ -2318,5 +2548,205 @@ mod tests {
 
         assert!(timeout.is_ok(), "中间态不 fsync，不该被注入影响");
         assert_eq!(h.state.load_one(&id).unwrap().status, TaskStatus::Timeout);
+    }
+}
+
+#[cfg(test)]
+mod reorder_tests {
+    use std::fs;
+
+    use super::*;
+    use crate::adapters::fs::FailMode;
+    use crate::adapters::test_support::TempDir;
+    use crate::app::events::{Event, EventSink};
+
+    fn harness() -> (TempDir, Arc<AppState>) {
+        let dir = TempDir::new("records-reorder");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let log = LogSink::new(dir.path().join("logs/run.log"));
+        let BootLoad { report, index } = load_boot(dir.path(), 1_000).unwrap();
+        let events: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let state = Arc::new(AppState::new(
+            dir.path().to_path_buf(),
+            crate::app::config::ConfigStore::load(dir.path()).unwrap(),
+            Events::new(Arc::new(RecordingSink(events))),
+            log,
+            Arc::new(crate::adapters::clock::FakeClock::new(1_000, 2_000)),
+            report.records,
+            index,
+        ));
+        (dir, state)
+    }
+
+    struct RecordingSink(Arc<Mutex<Vec<Event>>>);
+
+    impl EventSink for RecordingSink {
+        fn send(&self, event: Event) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    fn input(prompt: &str) -> DraftInput {
+        DraftInput {
+            prompt: prompt.into(),
+            model: "SEED_MINI".into(),
+            resolution: "720P".into(),
+            ratio: Some("9:16".into()),
+            duration: 5,
+            voice: false,
+            images: Vec::new(),
+            snapshot: crate::domain::record::TaskSnapshot {
+                task_timeout_min: 20,
+                max_timeouts: 3,
+                poll_interval_sec: 10,
+                max_attempts: 3,
+                max_busy_retries: 1000,
+                download_retries: 3,
+                concurrency: 2,
+                taken_at: 1,
+            },
+        }
+    }
+
+    fn seed(state: &AppState, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|index| state.create_draft(input(&format!("p{index}"))).unwrap().id)
+            .collect()
+    }
+
+    fn order(state: &AppState) -> Vec<String> {
+        let mut rows: Vec<(String, u32)> = state
+            .snapshot
+            .load()
+            .iter()
+            .filter(|record| record.status == TaskStatus::Draft)
+            .map(|record| (record.id.clone(), record.seq.unwrap()))
+            .collect();
+        rows.sort_by_key(|(_, seq)| *seq);
+        rows.into_iter().map(|(id, _)| id).collect()
+    }
+
+    fn next_seq(state: &AppState) -> u32 {
+        state.lock().next_seq
+    }
+
+    #[test]
+    fn reorder_permutes_only_draft_seqs() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 3);
+        let before = next_seq(&state);
+
+        let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+        state.reorder_drafts(&reversed).unwrap();
+
+        assert_eq!(order(&state), reversed);
+        assert_eq!(next_seq(&state), before, "重排不产生新记录");
+        let seqs: Vec<Option<u32>> = state.snapshot.load().iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![Some(0), Some(1), Some(2)], "seq 集合不变，只换人");
+    }
+
+    #[test]
+    fn reorder_rejects_incomplete_duplicate_or_foreign() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 2);
+        let before = order(&state);
+
+        assert!(state.reorder_drafts(&ids[..1]).is_err(), "少传必须拒");
+        assert!(
+            state.reorder_drafts(&[ids[0].clone(), "a3f9c1e2".into()]).is_err(),
+            "含非待发必须拒"
+        );
+        assert!(
+            state.reorder_drafts(&[ids[0].clone(), ids[0].clone()]).is_err(),
+            "重复必须拒"
+        );
+        assert_eq!(order(&state), before, "拒绝时一字节不写");
+    }
+
+    #[test]
+    fn reorder_does_not_borrow_pending_seq() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 2);
+        state
+            .patch(
+                &ids[0],
+                RecordPatch {
+                    status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        state.reorder_drafts(&[ids[1].clone()]).unwrap();
+
+        let pending = state.load_one(&ids[0]).unwrap();
+        assert_eq!(pending.seq, Some(0), "Pending 占着的号不许被抢");
+        assert_eq!(state.load_one(&ids[1]).unwrap().seq, Some(1));
+    }
+
+    #[test]
+    fn reorder_partial_failure_keeps_every_record() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 3);
+        let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+
+        crate::adapters::fs::set_fail_mode(FailMode::FailAfterWrites(1));
+        let result = state.reorder_drafts(&reversed);
+        crate::adapters::fs::clear_fail_mode();
+
+        assert!(result.is_err(), "写失败必须报出来");
+        assert!(state.load_all().unwrap().skipped.is_empty(), "装载器不跳记录");
+        assert_eq!(state.snapshot.load().len(), 3);
+    }
+
+    #[test]
+    fn copy_lands_right_after_source() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 3);
+
+        let copy = state.copy_draft(&ids[0]).unwrap();
+
+        assert_eq!(
+            order(&state),
+            vec![ids[0].clone(), copy.id.clone(), ids[1].clone(), ids[2].clone()],
+            "副本紧邻原条，其余顺移"
+        );
+        assert_eq!(copy.status, TaskStatus::Draft);
+        assert!(copy.attempts.is_empty());
+        assert!(copy.files.is_empty());
+        assert_eq!(copy.prompt, state.load_one(&ids[0]).unwrap().prompt);
+    }
+
+    #[test]
+    fn copy_of_last_draft_goes_to_tail() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 2);
+
+        let copy = state.copy_draft(&ids[1]).unwrap();
+
+        assert_eq!(
+            order(&state),
+            vec![ids[0].clone(), ids[1].clone(), copy.id.clone()]
+        );
+    }
+
+    #[test]
+    fn copy_of_non_draft_is_rejected() {
+        let (_dir, state) = harness();
+        let ids = seed(&state, 1);
+        state
+            .patch(
+                &ids[0],
+                RecordPatch {
+                    status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert!(state.copy_draft(&ids[0]).is_err());
     }
 }
