@@ -11,14 +11,30 @@ import { Button } from "../ui/Button";
 export type ImageGridProps = {
   images: Spec[];
   onRemove: (index: number) => void;
-  /** 点击槽位：把 `[img=n]` 插到光标处。 */
-  onInsert: (index: number) => void;
+  /** 点击槽位：把 `[img=n]` 插到光标处；不传就只是缩略图（预设编辑态没有光标）。 */
+  onInsert?: (index: number) => void;
   onPick: () => void;
   disabled?: boolean;
 };
 
 function localPath(spec: Spec): string | null {
   return spec.source.type === "local" ? spec.source.path : null;
+}
+
+/** 槽位里那张图（或「远程图」占位）：两条渲染路径共用同一份。 */
+function SlotBody({ path }: { path: string | null }) {
+  return path ? (
+    <img
+      src={assetUrl(path) ?? ""}
+      alt=""
+      className="h-full w-full object-cover"
+      draggable={false}
+    />
+  ) : (
+    <span className="flex h-full w-full items-center justify-center text-[10px] text-[var(--color-faint)]">
+      远程图
+    </span>
+  );
 }
 
 export function ImageGrid({ images, onRemove, onInsert, onPick, disabled = false }: ImageGridProps) {
@@ -28,25 +44,20 @@ export function ImageGrid({ images, onRemove, onInsert, onPick, disabled = false
         const path = localPath(spec);
         return (
           <div key={`${index}-${path ?? "url"}`} className="group relative">
-            <button
-              type="button"
-              onClick={() => onInsert(index)}
-              title={`插入第 ${index + 1} 张的引用`}
-              className="block h-16 w-16 overflow-hidden rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-subtle)] transition-colors hover:border-[var(--color-primary)]/50"
-            >
-              {path ? (
-                <img
-                  src={assetUrl(path) ?? ""}
-                  alt=""
-                  className="h-full w-full object-cover"
-                  draggable={false}
-                />
-              ) : (
-                <span className="flex h-full w-full items-center justify-center text-[10px] text-[var(--color-faint)]">
-                  远程图
-                </span>
-              )}
-            </button>
+            {onInsert ? (
+              <button
+                type="button"
+                onClick={() => onInsert(index)}
+                title={`插入第 ${index + 1} 张的引用`}
+                className="block h-16 w-16 overflow-hidden rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-subtle)] transition-colors hover:border-[var(--color-primary)]/50"
+              >
+                <SlotBody path={path} />
+              </button>
+            ) : (
+              <div className="block h-16 w-16 overflow-hidden rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-subtle)]">
+                <SlotBody path={path} />
+              </div>
+            )}
             <span className="pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-black/55 px-1 text-[10px] leading-[14px] text-white">
               {index + 1}
             </span>

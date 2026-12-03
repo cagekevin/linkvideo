@@ -1,17 +1,21 @@
-import { useEffect, useState } from "react";
-import { ImagePlus, Pencil, Plus, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Pencil, Plus, Trash2 } from "lucide-react";
 import {
   inspectAssets,
   pickImages,
   type PresetView,
+  type Problem,
   type Spec,
 } from "../../api";
+import { ImageGrid } from "../../components/media/ImageGrid";
 import { Thumb } from "../../components/media/Thumb";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { CONTROL_CLASS, Field } from "../../components/ui/Field";
 import { ConfirmFooter, Modal } from "../../components/ui/Modal";
 import { useToast } from "../../components/ui/Toast";
+import { useAssetIntake } from "../../hooks/useAssetIntake";
+import { useWindowDrop } from "../../hooks/useWindowDrop";
 import { usePresets } from "./usePresets";
 
 /**
@@ -65,6 +69,33 @@ export function PresetsPanel({
   const [pendingDelete, setPendingDelete] = useState<PresetView | null>(null);
   const [busy, setBusy] = useState(false);
   const notice = presets.view?.notice;
+  // 编辑态才是拖入落点：列表态没有可加的素材。
+  const editingRef = useRef<HTMLDivElement>(null);
+
+  const addSpecs = useCallback(
+    (specs: Spec[], problems: Problem[]) => {
+      for (const problem of problems) toast.push(problem.message, "error");
+      if (specs.length === 0) return;
+      setEditing((current) =>
+        current ? { ...current, images: [...current.images, ...specs] } : current,
+      );
+    },
+    [toast],
+  );
+
+  const addPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      const { specs, problems } = await inspectAssets(paths);
+      addSpecs(specs, problems);
+    },
+    [addSpecs],
+  );
+
+  // 与编辑区同一条链路：粘贴、拖入、文件框最后都落到 `addSpecs`。
+  // 只在弹窗打开时参与抢粘贴 —— 关着的时候编辑区说了算。
+  useAssetIntake(addSpecs, open);
+  useWindowDrop(editingRef, (paths) => void addPaths(paths));
 
   // 打开时读一次清单。
   useEffect(() => {
@@ -107,11 +138,7 @@ export function PresetsPanel({
 
   const addImages = async () => {
     if (!editing) return;
-    const paths = await pickImages();
-    if (paths.length === 0) return;
-    const { specs, problems } = await inspectAssets(paths);
-    for (const problem of problems) toast.push(problem.message, "error");
-    setEditing({ ...editing, images: [...editing.images, ...specs] });
+    await addPaths(await pickImages());
   };
 
   const saveEditing = async () => {
@@ -147,7 +174,7 @@ export function PresetsPanel({
       title={editing ? (editing.id ? "修改预设" : "新建预设") : "预设"}
       description={editing ? "正文必填；名字可以留空。" : "点一张 = 把正文和素材一起填进编辑区。"}
       onClose={onClose}
-      width={880}
+      size="panel"
       footer={
         editing ? (
           <>
@@ -178,7 +205,7 @@ export function PresetsPanel({
       }
     >
       {editing ? (
-        <div className="flex max-h-[62vh] flex-col gap-3 overflow-y-auto pr-1">
+        <div ref={editingRef} className="flex flex-col gap-3 pr-1">
           <Field label="名字" hint="留空时用正文首行前 16 字">
             <input
               className={CONTROL_CLASS}
@@ -187,35 +214,18 @@ export function PresetsPanel({
               placeholder="开箱视频"
             />
           </Field>
-          <Field label="素材" hint="跟提示词一起存；套用时缺的会跳过">
-            <div className="flex flex-wrap items-center gap-2">
-              {editing.images.map((spec, index) => (
-                <div key={`${index}-${spec.source.type}`} className="relative">
-                  <Thumb
-                    absPath={spec.source.type === "local" ? spec.source.path : null}
-                    kind="image"
-                    className="h-14 w-14 rounded-[8px]"
-                  />
-                  <Button
-                    variant="icon"
-                    size="sm"
-                    className="absolute -right-1 -top-1 h-5 w-5 bg-black/60 text-white"
-                    icon={<X size={11} />}
-                    onClick={() =>
-                      setEditing({
-                        ...editing,
-                        images: editing.images.filter((_, position) => position !== index),
-                      })
-                    }
-                  >
-                    移除
-                  </Button>
-                </div>
-              ))}
-              <Button variant="secondary" icon={<ImagePlus size={14} />} onClick={() => void addImages()}>
-                加图
-              </Button>
-            </div>
+          <Field label="素材" hint="点「加图」、直接粘贴（⌘V）或拖进来；跟提示词一起存，套用时缺的会跳过">
+            <ImageGrid
+              images={editing.images}
+              onRemove={(index) =>
+                setEditing({
+                  ...editing,
+                  images: editing.images.filter((_, position) => position !== index),
+                })
+              }
+              onPick={() => void addImages()}
+              disabled={busy}
+            />
           </Field>
           <Field label="正文">
             <textarea
@@ -227,7 +237,7 @@ export function PresetsPanel({
           </Field>
         </div>
       ) : presets.view && presets.view.presets.length > 0 ? (
-        <div className="grid max-h-[60vh] grid-cols-5 gap-3 overflow-y-auto pr-1">
+        <div className="grid grid-cols-5 gap-3 pr-1">
           {presets.view.presets.map((preset) => (
             <div key={preset.id} className="group relative">
               <button

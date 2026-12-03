@@ -7,6 +7,14 @@ import { Button } from "./Button";
  * 页面里不许再出现 `fixed inset-0`（plan §6.6）。
  */
 
+/**
+ * 弹层尺寸：`default` 是确认/小表单；`panel` 是全屏级工作面板。
+ *
+ * `panel` 只有一个尺寸，素材库、预设、以后任何工作面板都用它 ——
+ * 各处各写一个数字就会出现 840/880 这种拍脑袋差异。
+ */
+export type ModalSize = "default" | "panel";
+
 export type ModalProps = {
   open: boolean;
   title: string;
@@ -16,7 +24,9 @@ export type ModalProps = {
   /** 确认类弹窗不许点遮罩误关。 */
   dismissible?: boolean;
   onClose: () => void;
+  /** `default` 时的宽度；`panel` 忽略它。 */
   width?: number;
+  size?: ModalSize;
 };
 
 export function Modal({
@@ -28,6 +38,7 @@ export function Modal({
   dismissible = true,
   onClose,
   width = 420,
+  size = "default",
 }: ModalProps) {
   useEffect(() => {
     if (!open) return;
@@ -40,6 +51,8 @@ export function Modal({
 
   if (!open) return null;
 
+  const panel = size === "panel";
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
@@ -51,8 +64,12 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="w-full overflow-hidden rounded-[14px] bg-[var(--color-surface)] shadow-[0_18px_50px_rgba(0,0,0,0.22)]"
-        style={{ maxWidth: width }}
+        className={
+          panel
+            ? "flex max-h-[calc(100vh-64px)] w-[min(1040px,calc(100vw-64px))] flex-col overflow-hidden rounded-[14px] bg-[var(--color-surface)] shadow-[0_18px_50px_rgba(0,0,0,0.22)]"
+            : "w-full overflow-hidden rounded-[14px] bg-[var(--color-surface)] shadow-[0_18px_50px_rgba(0,0,0,0.22)]"
+        }
+        style={panel ? undefined : { maxWidth: width }}
       >
         <div className="flex items-start gap-3 px-4 pt-3.5 pb-2">
           <div className="min-w-0 flex-1">
@@ -69,7 +86,11 @@ export function Modal({
             </Button>
           ) : null}
         </div>
-        {children ? <div className="px-4 pb-3">{children}</div> : null}
+        {children ? (
+          <div className={panel ? "min-h-0 flex-1 overflow-y-auto px-4 pb-3" : "px-4 pb-3"}>
+            {children}
+          </div>
+        ) : null}
         {footer ? (
           <div className="flex justify-end gap-2 border-t border-black/[0.06] bg-[var(--color-subtle)] px-4 py-2.5">
             {footer}

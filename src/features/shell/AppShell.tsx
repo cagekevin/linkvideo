@@ -324,6 +324,7 @@ export function AppShell() {
                 <Composer
                   key={editingId ?? (batchIds ? "batch" : (seedId ?? "new"))}
                   state={state}
+                  intakeEnabled={!(helpOpen || settingsOpen || libraryOpen || presetsOpen)}
                   editing={editingDraft}
                   batch={batchIds}
                   seed={seedTask}

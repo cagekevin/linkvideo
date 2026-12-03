@@ -19,7 +19,7 @@ import { useToast } from "../../components/ui/Toast";
 import { ImageGrid } from "../../components/media/ImageGrid";
 import { insertReference, removeImage } from "../../lib/prompt";
 import { useWindowDrop } from "../../hooks/useWindowDrop";
-import { useAssetIntake } from "./useAssetIntake";
+import { useAssetIntake } from "../../hooks/useAssetIntake";
 import { initialParams, useParams } from "./useParams";
 import { useQuote } from "./useQuote";
 
@@ -66,6 +66,11 @@ export type ComposerProps = {
   onOpenPresets: () => void;
   /** 把编辑区当前内容存成预设（外层打开预设编辑态）。 */
   onSavePreset: () => void;
+  /**
+   * 弹窗打开时传 false：粘贴归弹窗，不能让背后的编辑区也接一份。
+   * 拖入仍按落点判断（真的拖到编辑区上，才算编辑区）。
+   */
+  intakeEnabled?: boolean;
 };
 
 /** 底栏里的行内参数：标签在左，控件吃掉该格剩余宽度。 */
@@ -95,6 +100,7 @@ export function Composer({
   libraryPick,
   onLibraryPicked,
   presetApply,
+  intakeEnabled = true,
   onPresetApplied,
   onOpenLibrary,
   onOpenPresets,
@@ -189,7 +195,7 @@ export function Composer({
   );
 
   // 粘贴的唯一入口是窗口级 Cmd/Ctrl+V（焦点不在输入框时），不再额外放一个按钮。
-  useAssetIntake(addSpecs);
+  useAssetIntake(addSpecs, intakeEnabled);
 
   const pickFiles = async () => {
     const picked = await pickImages();

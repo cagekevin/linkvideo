@@ -83,7 +83,7 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
       title="素材库"
       description="放进去的图片，以后任何一条任务都能直接取。"
       onClose={onClose}
-      width={840}
+      size="panel"
       footer={
         <>
           <span className="mr-auto text-[11px] text-[var(--color-faint)]">
@@ -129,7 +129,7 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
             }
           />
         ) : (
-          <div className="max-h-[60vh] overflow-y-auto pr-1">
+          <div className="pr-1">
             <LibraryGrid
               items={visible}
               thumbs={library.thumbs}
