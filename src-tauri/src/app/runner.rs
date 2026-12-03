@@ -1527,7 +1527,16 @@ impl Runner {
         }
     }
 
-    fn download(&self, id: &str, record: &TaskRecord, url: &str, now: u64) {
+    /// 落盘段：只把产物写到输出目录，返回要写进记录的 `FileEntry`。
+    ///
+    /// 失败策略由调用方决定：worker 走 `fail_download`，手动下载只返回问题（plan §0.11）。
+    fn fetch_artifact(
+        &self,
+        id: &str,
+        record: &TaskRecord,
+        url: &str,
+        now: u64,
+    ) -> Result<FileEntry, Problem> {
         let config = self.state.config.get();
         let output = resolve_output(&self.root, &config.output_dir);
         let date = date_label(now);
@@ -1538,17 +1547,11 @@ impl Runner {
         };
 
         if let Err(error) = std::fs::create_dir_all(long_path(&dir)) {
-            self.fail_download(
-                id,
-                &record,
+            return Err(Problem::storage_at(
                 now,
-                Problem::storage_at(
-                    now,
-                    format!("创建输出目录失败 {}", dir.display()),
-                    Some(error.to_string()),
-                ),
-            );
-            return;
+                format!("创建输出目录失败 {}", dir.display()),
+                Some(error.to_string()),
+            ));
         }
 
         let internal = naming::internal_name(&record.id);
@@ -1557,55 +1560,32 @@ impl Runner {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.log_upstream(id, &error);
-                let problem = self.problem(id, &error, classify(&error), now);
-                self.fail_download(id, &record, now, problem);
-                return;
+                return Err(self.problem(id, &error, classify(&error), now));
             }
         };
 
         let internal_path = dir.join(&internal);
         if let Err(error) = replace_file(&part, &internal_path) {
-            self.fail_download(
-                id,
-                &record,
+            return Err(Problem::storage_at(
                 now,
-                Problem::storage_at(
-                    now,
-                    format!("重命名 .part 失败 {}", internal_path.display()),
-                    Some(error.to_string()),
-                ),
-            );
-            return;
+                format!("重命名 .part 失败 {}", internal_path.display()),
+                Some(error.to_string()),
+            ));
         }
 
-        let display = match naming::display_name(&record.prompt, &record.id, &config, &date, now) {
-            Ok(name) => name,
-            Err(problem) => {
-                self.fail_download(id, &record, now, problem);
-                return;
-            }
-        };
+        let display = naming::display_name(&record.prompt, &record.id, &config, &date, now)?;
         let desired = dir.join(&display);
         let final_path = if desired == internal_path {
             // `IdOnly` 的显示名就是内部名：已经在这个路径上，不能再 rename 出 `_r1`。
             internal_path.clone()
         } else {
-            match rename_to_available(&internal_path, &desired, now) {
-                Ok(path) => path,
-                Err(error) => {
-                    self.fail_download(
-                        id,
-                        &record,
-                        now,
-                        Problem::storage_at(
-                            now,
-                            format!("改显示名失败 {}", desired.display()),
-                            Some(error.to_string()),
-                        ),
-                    );
-                    return;
-                }
-            }
+            rename_to_available(&internal_path, &desired, now).map_err(|error| {
+                Problem::storage_at(
+                    now,
+                    format!("改显示名失败 {}", desired.display()),
+                    Some(error.to_string()),
+                )
+            })?
         };
 
         let relative = final_path
@@ -1619,31 +1599,123 @@ impl Runner {
             .unwrap_or(&display)
             .to_string();
 
-        let patch = RecordPatch {
-            status: Some(TaskStatus::Done),
-            // 从 `Running` / `Timeout` / `Unresolved` 都可能进来。
-            expected_status: Some(record.status),
-            // 成功也算一次尝试：PRD 卡片上的 `(2/3)` 直接用它。
-            download_attempts: Some(record.download_attempts.saturating_add(1)),
-            files: Some(vec![FileEntry {
-                path: relative,
-                name,
-                bytes,
-            }]),
-            clear: vec![Clear::Error],
-            ..Default::default()
+        Ok(FileEntry {
+            path: relative,
+            name,
+            bytes,
+        })
+    }
+
+    fn download(&self, id: &str, record: &TaskRecord, url: &str, now: u64) {
+        match self.fetch_artifact(id, record, url, now) {
+            Ok(entry) => {
+                let patch = RecordPatch {
+                    status: Some(TaskStatus::Done),
+                    // 从 `Running` / `Timeout` / `Unresolved` 都可能进来。
+                    expected_status: Some(record.status),
+                    // 成功也算一次尝试：PRD 卡片上的 `(2/3)` 直接用它。
+                    download_attempts: Some(record.download_attempts.saturating_add(1)),
+                    files: Some(vec![entry]),
+                    clear: vec![Clear::Error],
+                    ..Default::default()
+                };
+                if self.patch(id, patch).is_some() {
+                    // 有产物落地即说明限流结束，累计等待清零（plan §0.5.2）。
+                    self.reset_rate_limit();
+                } else {
+                    // 文件已经在；记录没写上时重启会重下并落 `_r1`，不覆盖、不丢数据。
+                    self.state.log.line(
+                        Level::Warn,
+                        id,
+                        "storage",
+                        &[("detail", "产物已落地但写记录失败")],
+                    );
+                }
+            }
+            Err(problem) => self.fail_download(id, &record, now, problem),
+        }
+    }
+
+    /// 手动下载（PRD §11）：成功才写 `Done`，失败只返回问题，不改状态、不写 `error`（plan §0.11）。
+    pub fn download_now(&self, id: &str) -> Result<(), Problem> {
+        let now = self.state.clock.wall_ms();
+        let record = self
+            .load(id)
+            .ok_or_else(|| Problem::not_found_at(now, "任务不存在或读不出来"))?;
+        let task_id = record
+            .task_id
+            .clone()
+            .ok_or_else(|| Problem::invalid_at(now, "这条还没有上游任务号，不能下载"))?;
+
+        let result = match self.transport.query_task(&task_id) {
+            Ok(result) => result,
+            Err(error) => {
+                self.log_upstream(id, &error);
+                return Err(self.problem(id, &error, classify(&error), now));
+            }
         };
-        if self.patch(id, patch).is_some() {
-            // 有产物落地即说明限流结束，累计等待清零（plan §0.5.2）。
-            self.reset_rate_limit();
-        } else {
-            // 文件已经在；记录没写上时重启会重下并落 `_r1`，不覆盖、不丢数据。
-            self.state.log.line(
-                Level::Warn,
-                id,
-                "storage",
-                &[("detail", "产物已落地但写记录失败")],
-            );
+
+        match result.status {
+            3 => {
+                let url = result
+                    .results
+                    .iter()
+                    .find(|row| row.status == 1)
+                    .and_then(|row| row.url.clone());
+                let Some(url) = url else {
+                    return Err(Problem {
+                        kind: ProblemKind::NoArtifact,
+                        message: "上游说成功，但没返回可下载的视频".into(),
+                        detail: Some(result.raw.clone()),
+                        retryable: false,
+                        field: None,
+                        allowed: Vec::new(),
+                        alternatives: Vec::new(),
+                        subject: Some(Subject::Task(id.to_string())),
+                        at: now,
+                    });
+                };
+
+                let entry = self.fetch_artifact(id, &record, &url, now)?;
+                let patch = RecordPatch {
+                    status: Some(TaskStatus::Done),
+                    expected_status: Some(record.status),
+                    download_attempts: Some(record.download_attempts.saturating_add(1)),
+                    files: Some(vec![entry]),
+                    clear: vec![Clear::Error],
+                    ..Default::default()
+                };
+                return match self.patch(id, patch) {
+                    Some(_) => {
+                        self.reset_rate_limit();
+                        Ok(())
+                    }
+                    None => Err(Problem::storage_at(
+                        now,
+                        "产物已落地，但记录状态已经变了",
+                        None,
+                    )),
+                };
+            }
+            4 => {
+                let message = result
+                    .error_msg
+                    .clone()
+                    .unwrap_or_else(|| "上游任务失败".to_string());
+                Err(Problem {
+                    kind: ProblemKind::Upstream4xx,
+                    message,
+                    detail: Some(result.raw.clone()),
+                    retryable: false,
+                    field: None,
+                    allowed: Vec::new(),
+                    alternatives: Vec::new(),
+                    subject: Some(Subject::Task(id.to_string())),
+                    at: now,
+                })
+            }
+            // 1/2：任务还在跑，不改状态，等它结束再点。
+            _ => Err(Problem::invalid_at(now, "上游还在跑，等它结束再下载")),
         }
     }
 
@@ -3386,6 +3458,59 @@ mod tests {
         assert_eq!(record.status, TaskStatus::DownloadFailed);
         assert_eq!(record.download_attempts, 1, "失败也算一次尝试");
         assert!(record.ready_at > 61_000, "没到上限要退避重投");
+    }
+
+    #[test]
+    fn download_now_failure_keeps_state_and_counts() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+        let before = h.state.load_one(&id).unwrap();
+        assert_eq!(before.status, TaskStatus::DownloadFailed);
+
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        let result = h.runner.download_now(&id);
+
+        assert!(result.is_err(), "下载失败要返回问题");
+        let after = h.state.load_one(&id).unwrap();
+        assert_eq!(after.status, TaskStatus::DownloadFailed, "失败不改状态");
+        assert_eq!(
+            after.download_attempts, before.download_attempts,
+            "失败不计数"
+        );
+        assert_eq!(
+            after.error.as_ref().map(|problem| problem.message.clone()),
+            before.error.as_ref().map(|problem| problem.message.clone()),
+            "失败不写 error"
+        );
+    }
+
+    #[test]
+    fn download_now_success_writes_done_and_counts_once() {
+        let h = harness();
+        let id = only_draft(&h.state);
+        h.runner.publish(vec![id.clone()]).unwrap();
+        h.runner.run_due(1_000);
+        h.transport.push_query(Ok(done_result()));
+        h.transport.push_download(Err(upstream(500, Fault::Status)));
+        h.clock.set_wall_ms(61_000);
+        h.runner.run_due(61_000);
+        let attempts = h.state.load_one(&id).unwrap().download_attempts;
+
+        // 不预设下载结果：让 FakeTransport 走默认分支，真的把文件写到 .part。
+        h.transport.push_query(Ok(done_result()));
+        h.runner.download_now(&id).unwrap();
+
+        let after = h.state.load_one(&id).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(after.files.len(), 1, "成功才写产物");
+        assert_eq!(after.download_attempts, attempts + 1, "成功也算一次");
     }
 
     #[test]

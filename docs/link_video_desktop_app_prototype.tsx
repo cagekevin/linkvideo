@@ -1,3 +1,7 @@
+/**
+ * 只读：这是 P4 的视觉与交互规格，**不是实现**。
+ * 视觉结论已进 `src/`（components/ui、features/*）；这里的 mock 数据、假进度、calcPrice 一律不得搬回代码。
+ */
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Play, Pause, Plus, Trash2, Copy, ArrowUpToLine, Settings, HelpCircle,

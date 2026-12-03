@@ -36,8 +36,17 @@ pub struct Prepared {
     _lock: FileLock,
 }
 
+/// 上次没有正常退出时的两个数：回退了几条、其中可能重复扣点的有几条（plan §0.12）。
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AbnormalExit {
+    pub rolled_back: u32,
+    pub may_double_charge: u32,
+}
+
 pub struct Boot {
     pub state: Arc<AppState>,
+    pub(crate) root: PathBuf,
     /// 目录的持有者；后台刷新与 P4 都只经它读写。
     pub(crate) catalog: Arc<CatalogStore>,
     /// 当前白名单；改白名单后必须用新 codes 调 `refresh(force = true)`。
@@ -107,6 +116,16 @@ pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
     let env_models = std::env::var("LINK_VIDEO_MODELS").ok();
 
     let prepared = prepare(&root)?;
+    // 先看上次留下的标记，再写本进程的标记：否则自己刚写的会被当成崩溃。
+    let was_running = running_marker(&root).exists();
+    if let Err(error) = write_running_marker(&root) {
+        prepared.log.line(
+            Level::Warn,
+            "",
+            "cleanup",
+            &[("detail", &format!("写 data/.running 失败: {error}"))],
+        );
+    }
     let slot: HandlerSlot = Arc::new(OnceLock::new());
     let http = match &prepared.token {
         Ok(token) => match LocalHttp::start(
@@ -130,7 +149,15 @@ pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
         Err(_) => None,
     };
 
-    finish(prepared, slot, env_models.as_deref(), http, true, sink)
+    finish(
+        prepared,
+        slot,
+        env_models.as_deref(),
+        http,
+        true,
+        sink,
+        was_running,
+    )
 }
 
 /// 生产与测试共用 root 探测；失败列出全部候选路径，退出码 2。
@@ -165,14 +192,49 @@ pub fn boot_at_with_events(
     sink: Arc<dyn EventSink>,
 ) -> Result<Boot, BootFailure> {
     let prepared = prepare(root)?;
+    let was_running = running_marker(root).exists();
     let slot: HandlerSlot = Arc::new(OnceLock::new());
-    finish(prepared, slot, None, None, false, sink)
+    finish(prepared, slot, None, None, false, sink, was_running)
 }
 
 fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootFailure> {
     let prepared = prepare(root)?;
+    // 测试入口只读不写：避免测试之间互相留下「上次异常退出」。
+    let was_running = running_marker(root).exists();
     let slot: HandlerSlot = Arc::new(OnceLock::new());
-    finish(prepared, slot, env_models, None, false, Arc::new(NoopSink))
+    finish(
+        prepared,
+        slot,
+        env_models,
+        None,
+        false,
+        Arc::new(NoopSink),
+        was_running,
+    )
+}
+
+fn running_marker(root: &Path) -> PathBuf {
+    root.join("data").join(".running")
+}
+
+/// 生产入口写；`boot_at` 不写（plan §0.12）。
+fn write_running_marker(root: &Path) -> std::io::Result<()> {
+    crate::adapters::fs::write_atomic(&running_marker(root), b"running\n")
+}
+
+/// 正常退出删；删失败只记 WARN，不影响退出。
+pub fn clear_running_marker(root: &Path, log: &LogSink) {
+    let path = running_marker(root);
+    match std::fs::remove_file(crate::adapters::fs::long_path(&path)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log.line(
+            Level::Warn,
+            "",
+            "cleanup",
+            &[("detail", &format!("删除 {} 失败: {error}", path.display()))],
+        ),
+    }
 }
 
 /// 前半段：只做不会失败的启动骨架；token 失败不阻断 GUI。
@@ -255,6 +317,7 @@ pub fn prepare(root: &Path) -> Result<Prepared, BootFailure> {
 }
 
 /// 后半段：装载、配置、目录、AppState、Runner、Service、恢复。`ready` 只在这里置一次。
+#[allow(clippy::too_many_arguments)]
 fn finish(
     prepared: Prepared,
     slot: HandlerSlot,
@@ -262,6 +325,7 @@ fn finish(
     http: Option<LocalHttp>,
     start_runner: bool,
     sink: Arc<dyn EventSink>,
+    was_running: bool,
 ) -> Result<Boot, BootFailure> {
     let Prepared {
         root,
@@ -276,6 +340,20 @@ fn finish(
         .map_err(|problem| BootFailure::new("load_all", problem, 6))?;
     // 跳过清单只在启动处写一次日志；装载器与运行期重读都不写。
     records::log_skipped(&log, &report.skipped);
+
+    // 必须在 `recover` 之前数：`recover` 会把它们改掉（plan §0.12）。
+    // 磁盘上「`submitting` + `task_id`」不合法（装载已跳过），所以两个数相等。
+    let abnormal_exit = was_running.then(|| {
+        let submitting = report
+            .records
+            .iter()
+            .filter(|record| record.status == crate::domain::status::TaskStatus::Submitting)
+            .count() as u32;
+        AbnormalExit {
+            rolled_back: submitting,
+            may_double_charge: submitting,
+        }
+    });
 
     let config =
         ConfigStore::load(&root).map_err(|problem| BootFailure::new("config", problem, 7))?;
@@ -336,6 +414,8 @@ fn finish(
         root.clone(),
         Arc::clone(&ready),
         net,
+        catalog_codes.clone(),
+        abnormal_exit,
     );
     let handler: Arc<dyn crate::adapters::local_http::Handler> = service.clone();
     if slot.set(handler).is_err() {
@@ -356,6 +436,7 @@ fn finish(
 
     Ok(Boot {
         state,
+        root,
         catalog,
         catalog_codes,
         skipped: report.skipped,
@@ -483,7 +564,7 @@ mod tests {
 
     use super::*;
     use crate::adapters::test_support::TempDir;
-    use crate::app::records::{DraftInput, SkipReason};
+    use crate::app::records::{Clear, DraftInput, RecordPatch, SkipReason};
 
     struct RecordingSink(Arc<Mutex<Vec<Event>>>);
 
@@ -512,6 +593,84 @@ mod tests {
     }
     use crate::domain::record::TaskRecord;
     use crate::domain::status::TaskStatus;
+
+    #[test]
+    fn abnormal_exit_counts_submitting_before_recover() {
+        let dir = TempDir::new("startup-abnormal");
+        let first = boot_at(dir.path()).unwrap();
+        let id = first.state.create_draft(input()).unwrap().id;
+        first
+            .state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Pending),
+                    expected_status: Some(TaskStatus::Draft),
+                    clear: vec![Clear::Seq],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("Draft → Pending");
+        first
+            .state
+            .patch(
+                &id,
+                RecordPatch {
+                    status: Some(TaskStatus::Submitting),
+                    expected_status: Some(TaskStatus::Pending),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("Pending → Submitting");
+        drop(first);
+
+        // 模拟上次崩溃留下的标记。
+        std::fs::write(dir.path().join("data/.running"), b"running\n").unwrap();
+        let boot = boot_at(dir.path()).unwrap();
+
+        let state = boot.service.ui_state().expect("ui_state");
+        assert_eq!(
+            state["abnormalExit"]["rolledBack"], 1,
+            "回退条数 = recover 前的 submitting"
+        );
+        assert_eq!(state["abnormalExit"]["mayDoubleCharge"], 1);
+        assert_eq!(
+            boot.state.load_one(&id).unwrap().status,
+            TaskStatus::Pending,
+            "recover 已把它拉回排队中"
+        );
+    }
+
+    #[test]
+    fn clean_boot_reports_nothing_and_boot_at_does_not_write_marker() {
+        let dir = TempDir::new("startup-clean");
+
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(
+            boot.service.ui_state().unwrap()["abnormalExit"].is_null(),
+            "干净启动没有异常退出横幅"
+        );
+        assert!(
+            !dir.path().join("data/.running").exists(),
+            "测试入口不写标记，避免互相污染"
+        );
+    }
+
+    #[test]
+    fn clear_running_marker_is_idempotent() {
+        let dir = TempDir::new("startup-marker");
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/.running"), b"x").unwrap();
+        let log = LogSink::disabled();
+
+        clear_running_marker(dir.path(), &log);
+        assert!(!dir.path().join("data/.running").exists());
+
+        clear_running_marker(dir.path(), &log);
+    }
 
     fn input() -> DraftInput {
         DraftInput {

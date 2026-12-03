@@ -14,14 +14,14 @@
 
 | 原语            | 是什么                                       | 唯一入口                                             | 禁止                                                   | 违反时怎么看见                                             |
 | --------------- | -------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------- |
-| 任务写入        | 把一条记录落到 `logs/<id>.json`              | `AppState::create_draft` / `create_drafts` / `patch` / `delete`（id 与 seq 在这四个入口内分配） | 其他代码写日志文件、自己造 id / seq、拼 `logs/` 路径；写到一半 | 出现第二个写者；`AppState.root` 在 `records.rs` 之外被读；`grep "Change::"` 命中 `records.rs` 之外；或 `logs/` 里读到半截 JSON |
+| 任务写入        | 把一条记录落到 `logs/<id>.json`              | `AppState` 六个入口：`create_draft` / `create_drafts` / `patch` / `delete` / `reorder_drafts` / `copy_draft`（id 与 seq 只在这六个入口内分配） | 其他代码写日志文件、自己造 id / seq、拼 `logs/` 路径；出现第七个写入口（必须证明前六个做不到，并同提交改本条） | 出现第二个写者；`AppState.root` 在 `records.rs` 之外被读；`grep "Change::"` 命中 `records.rs` 之外；`grep "pub fn" records.rs` 里写记录的函数 ≠ 6 |
 | 快照            | 进程内只读全量视图（索引 + 指针级读视图）     | `Snapshot` 的 `load` / `get` / `upsert` / `merge` / `remove` / `replace_all`；`AppState::load_all` 只从 `logs/` 重读出报告（不装快照、不动水位） | 绕过 `Snapshot` 直接改内存；另建第二份任务表；在 `snapshot.rs` 之外持有 `Arc<Vec<Arc<TaskRecord>>>` | 出现第二个顺序视图或第二个 `by_id`/`order`；直接改内部 `RwLock`；写路径不经过 `upsert`/`merge`/`remove` |
 | 状态迁移        | 一条记录从旧状态走到新状态                   | `can_transition` + `records::write_locked` 落盘前校验 | 直接给 `status` 赋值                                    | `write_locked` 之外出现状态赋值；日志里出现非法迁移或回退 |
 | 定价            | 一次发布或一条任务花多少点                   | P1 起：`price()`                                     | UI 和命令层算价                                         | `price()` 之外出现价格计算；报价与 `spent` 不一致          |
 | 出网            | 一切上游 HTTP 请求                           | `adapters::http::Http`（实现 `CatalogTransport`，唯一 `reqwest::blocking::Client`） | 其他代码建 client、直接 `reqwest`、加第二个端点          | 出现第二个 client 或第二个端点；`grep 'reqwest::'` 只命中 `adapters/http.rs` |
 | 目录            | 上游能力的带过期缓存与白名单视图             | `CatalogStore::new` / `snapshot` / `refresh`；解析是纯函数 `parse_catalog` | 其他代码发目录 GET、读写 `data/cache/catalog.json`、硬编码模型能力或价格；把目录当任务真值 | `reqwest::` 在 `adapters/http.rs` 之外；`catalog.json` 在 `app/catalog.rs` 之外被打开；出现第二份模型能力表 |
 | 事件            | 状态变更通知                                 | `Events::emit`（`changed` / `deleted` / `bulk_changed` 只是包装） | 写成功前发；组件自造事件                                | 事件早于落盘；UI 收到事件后读到旧快照                      |
-| 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（当前空骨架，未注册命令）     | 组件直接 `invoke` / `listen`；别处注册命令              | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
+| 前端 / Tauri 入口 | 命令注册与前端调用                         | `lib.rs` + `commands/`（`state` / `composer` / `drafts` / `tasks` / `settings`，共 21 条命令，全部在 `generate_handler!` 注册）；`src/api/` 是唯一调用封装 | 组件直接 `invoke` / `listen`；别处注册命令；命令里写业务规则 | 出现 `invoke` / `listen`；命令未注册或前端调用不存在的命令 |
 | 配置            | 应用配置与默认值的读写                       | `ConfigStore`（`load` / `get` / `save` / `reload`）  | 直接读写 `data/config.json`；另立默认值                 | `config.json` 在 `ConfigStore` 之外被打开；两套默认值或两个写入口 |
 | 后台执行        | 唯一的任务调度与执行者                       | `Runner` 的 `start` / `publish` / `pause` / `resume` / `shutdown`；内部 `Scheduler` 是唯一算槽位与顺序的地方 | 第二个调度者；进程内槽位计数器；`in_flight` 落盘；worker 自己判断槽位 | `row(status).holds_slot` 之外出现槽位计数；`select_due` 之外出现任务挑选；`logs/` 里出现队列 |
 | 通知            | 完成 / 限流提醒的判定与发送                  | `app::notify` 的纯判定 + `NotifySink`；`record_batch` 是 `last_notified_batch` 唯一写者 | 组件或 worker 直接发系统通知；第二处写 `last_notified_batch`；通知读 `logs/` | `NotificationExt` 只出现在 `lib.rs`；`last_notified_batch` 在 `notify.rs` 之外被赋值 |
@@ -59,7 +59,7 @@
 
 ## 分层
 
-当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 只有模块头，是空骨架，未注册任何 Tauri 命令；`src/api/` 尚未建，React 仍是只渲染标题的最小壳。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `notify` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view`；`domain` 新增 `naming`。`Runner` 内部是发布线程 + `Scheduler` + 最多 10 个 worker：`Scheduler` 每轮从快照算槽位与顺序，`in_flight` 只做进程内去重，`upload_lock` 保证上传串行；系统通知实现放在 `lib.rs`，`app::notify` 只依赖 `NotifySink`，`adapters::memory` 只提供 RSS 读数。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
+当前已建 `src-tauri/src/` 下的 `domain/`、`app/`、`adapters/`、`commands/`。`commands/` 有五个模块、21 条命令，全部在 `lib.rs` 的 `generate_handler!` 注册；`src/api/` 已有 `types` / `commands` / `events` / `files` 四个文件，`invoke` / `listen` / `convertFileSrc` 只在这里出现；React 是 PRD 三区布局（左任务中心、右上编辑区、右下待发），只消费 `get_state` 快照与事件。当前依赖方向是 `domain ← app → adapters`：`app` 可直接使用 `adapters::fs` / `adapters::log` / `adapters::clock` / `adapters::http` / `adapters::local_http` / `adapters::root`，`adapters` 不反向依赖 `app` / `domain`，`domain` 不碰 Tauri / HTTP / fs。`app` 现有 `admit` / `catalog` / `config` / `enqueue`（含 `prepare`）/ `preflight` / `records` / `runner` / `notify` / `service` / `snapshot` / `startup`（`prepare` + `finish`）/ `view`；`domain` 新增 `naming`。`Runner` 内部是发布线程 + `Scheduler` + 最多 10 个 worker：`Scheduler` 每轮从快照算槽位与顺序，`in_flight` 只做进程内去重，`upload_lock` 保证上传串行；系统通知实现放在 `lib.rs`，`app::notify` 只依赖 `NotifySink`，`adapters::memory` 只提供 RSS 读数。`AppState` 持有私有的 `root: PathBuf`、`config: ConfigStore`、`snapshot: Snapshot`、`events: Events`、`log: LogSink`、`clock: Arc<dyn Clock>` 与 `write_lock: Mutex<Watermark>`；`Watermark { taken_ids, next_seq }` 是进程内身份水位，启动时从 `BootIndex` 装入，删除不回退，只有持锁的写者能推进；事件只经 `Events::emit` 发出（`changed` / `deleted` / `bulk_changed` 只是包装）。`Boot` 另持有 `CatalogStore`、当前白名单、`Runner` 与本机 HTTP 句柄；`run()` 在窗口 setup 后起一次性后台 `refresh(force = true)`，失败保留旧目录、不阻断启动。`run()` 在 `tauri::Builder` 之前按 `prepare`（目录 / 锁 / 日志 / token / `ready=false`）→ 本机 HTTP（`ready=false`）→ `finish`（装载 / 配置 / 目录 / `AppState` / `Runner` / `Service` / 恢复）→ `ready=true` → `runner.start()` 的顺序启动，并持有返回的 `Boot` 直到进程退出；启动失败按 `BootFailure.exit_code` 退出。暂不拆 `crates/link-core`，等真有第二个消费者再拆。
 
 | 层                | 目录                                                                 | 只放                                                         | 不许放                                                         |
 | ----------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------- |
@@ -94,7 +94,7 @@
 domain ◀── app ──▶ adapters
 ```
 
-`commands/` 当前只有模块头，未注册命令；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `memory` / `root`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON；`memory` 只读 RSS，不写任何东西。
+`commands/` 已注册 21 条命令，只做参数转换、调 `Service`、错误映射；`adapters` 现有 `clock` / `fs` / `http` / `local_http` / `lock` / `log` / `memory` / `root`；`http` 是唯一出网点，其他适配器不联网；`local_http` 只监听本机，不解析业务 JSON；`memory` 只读 RSS，不写任何东西。
 
 （允许谁 import 谁；反过来会坏在哪。只写会被违反的那几条。）
 
@@ -103,7 +103,7 @@ domain ◀── app ──▶ adapters
 | `app/` → `domain/`                          | 领域引应用层：纯规则带上运行时依赖，无法单测                        |
 | `app/` → `adapters`（`clock` / `fs` / `http` / `lock` / `log` / `memory` / `root`） | 适配器反向引 `app/` / `domain/`：外界依赖反向决定业务，测试无法替换 |
 | `domain/` → 标准库与领域值类型               | 领域引 Tauri / HTTP / fs：纯逻辑带上运行时依赖，无法单测、无法换壳  |
-| `commands/` → `app/`（P4 起，当前为空骨架）  | 命令调领域或适配器：绕过服务编排与校验，入口各写一套                |
+| `commands/` → `app/`（P4 起，已接 21 条命令）  | 命令调领域或适配器：绕过服务编排与校验，入口各写一套                |
 
 ## 跨模块不变量
 
@@ -116,17 +116,21 @@ domain ◀── app ──▶ adapters
 - GUI 快照只走 Tauri 命令 `get_state`；本机 HTTP `/state` 只给脚本；React 不直接 `fetch`、不读盘。违反时：`src/` 中 `src/api/` 之外出现 `fetch(` / `XMLHttpRequest` / `@tauri-apps/plugin-fs`，或 GUI 代码请求 `/state`。
 - 事件只当失效通知；断线、异常、窗口重新聚焦必须重拉 `get_state`。发布可乐观清空待发，但任务中心只用后端返回的 id 和状态。违反时：前端本地出现“已发布”标记，或事件恢复走增量合并而不重拉。
 - 命令名 `snake_case`、事件名 `domain:event`、`AppError` 联合类型只在 `src/api/` 出现。违反时：组件里 `grep 'invoke("'`、`grep 'listen("'` 或字符串错误码有命中。
-- 超过几十毫秒的命令（`import`、`plan`、`publish`、`recover`）必须 `spawn_blocking` 或后台队列后立即返回。违反时：`commands/` 里出现同步跑网络/磁盘循环的命令体。
+- 碰 fs / 网络 / opener 的命令必须走 `commands::blocking`（内部 `tauri::async_runtime::spawn_blocking`），不许占主线程，也不许占 async 运行时 worker。`#[tauri::command(async)]` 只是把同步函数丢给运行时线程，不解决问题，不许用它替代。违反时：`commands/` 里出现不在 `blocking` 闭包里的同步网络/磁盘调用；P4 已覆盖 `get_state`、`inspect_assets`、`paste_image`、`quote`、`create_tasks`、待发 7 条、任务 5 条、`set_api_key`、`refresh_catalog`，只剩 `converge_params` / `resume_queue` 是纯内存同步。
 - Rust 领域不依赖 Tauri / HTTP / fs。违反时：`domain/` 出现 `use tauri::`、`reqwest` 或 `std::fs`。
 - 适配器不反向依赖应用层。违反时：`adapters/` 出现 `use crate::app` 或 `use crate::domain`。
 - 适配器要回调应用层时只走端口：`adapters` 定义窄 trait（`OnlineListener`），实现与装配在 `startup::finish`。违反时：`adapters/` 里出现 `Event`、`Service`、`AppState` 的名字；或同一件事有两个实现类（例如第二个「谁把翻转转成事件」的地方）。
-- 动作只有一个计算点：`app::view::actions`。违反时：`app` / `commands` 里出现 `can_*` 组合判断，或 `domain::status::actions` 在 `view.rs` 之外被调用。
+- 动作只有一个计算点：`app::view::actions`。违反时：`app` / `commands` 里出现 `can_*` 组合判断（允许 `view::actions(...)?.can_x` 单字段读），或 `domain::status::actions` 在 `view.rs` 之外被调用。
+- API Key 真源是 `data/.env`：`Http` 只存根、每次请求现读；唯一写入口是 `adapters::http::write_api_key`（原子写、保留其它行、Unix 0600）；任何投影、日志、事件只出 `hasApiKey`。违反时：`Http` 里出现 key 字段、出现第二处写 `.env`、或投影/日志里出现 `LINKFOX_API_KEY`。
+- 异常退出只有一份：`.running` 由生产入口 `boot_with_events` 先读后写，正常退出（`ExitRequested`）删；`abnormalExit` 由 `finish` 在 `recover` **之前**数 `Submitting` 得到，只由 `Service` 持有并投影。违反时：`boot_at` 写标记、或除 `Service` 之外第二次产出这两个数。
+- 播放只有一条路：`<video>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；真实输出根在 `setup` 里 `allow_directory`。违反时：组件里出现 `convertFileSrc`，或出现第二种本地视频加载方式。
+- 任务中心只读派生：`tasks` 减去 `drafts` 的 id，分组只走 `lib/status.ts` 的 `stageOf`，颜色只走 `toneOf`。违反时：`src/features` 里出现 `status ===`，或前端自己维护第二份任务列表。
 
 ### 地基不变量（2026-12-02 加固后）
 
 这五条是本轮加固的结论，比上面的"目标态"更硬：**已经有测试与静态门兜着，不是待办**。
 
-- **写入口只有四个**：`create_draft` / `create_drafts` / `patch` / `delete`。id 与 seq 只由 `AppState` 在写锁内分配（`Watermark { taken_ids, next_seq }` 与锁同体）。`patch` 带 `expected_status`（CAS），返回 `Option<TaskRecord>`：`Some` = 已落盘，`None` = 前置状态不符、什么都没写；`status` 非空时 `expected_status` 必须非空。违反时：`Change` 出现在 `records.rs` 之外，或出现第二条创建线，或状态迁移没带期望状态。
+- **写入口只有六个**：`create_draft` / `create_drafts` / `patch` / `delete` / `reorder_drafts` / `copy_draft`，**六个之外一个都不许加**；第七个必须证明前六个做不到，并同提交改本条。id 与 seq 只由 `AppState` 在写锁内分配（`Watermark { taken_ids, next_seq }` 与锁同体）。`patch` 带 `expected_status`（CAS），返回 `Option<TaskRecord>`：`Some` = 已落盘，`None` = 前置状态不符、什么都没写；`status` 非空时 `expected_status` 必须非空。`reorder_drafts` / `copy_draft` 只置换 `Draft` 自己的 seq，用 `write_locked(SeqScope::BatchChecked)` + 一次 `finish_batch`。违反时：`Change` 出现在 `records.rs` 之外，或 `pub fn` 写记录的函数数 ≠ 6，或状态迁移没带期望状态。
 - **记录带版本、严格解析**：`schemaVersion` 缺省按 1 读，`0` 与更高版本判 `unsupported_schema`；全部持久类型 `deny_unknown_fields`，未知字段进 `LoadReport.skipped`，不静默忽略。新增字段必须同提交 bump 版本。违反时：`record_v1_*` 系列测试变红，或缺省字段被静默补值。
 - **装载是唯一过滤点**：`load_boot` / `load_report` 共用一次遍历与 `parse_record`；`AppState::new` 只接收已过滤记录；日志只在启动处写一次（`records::log_skipped`）。违反时：`AppState::new` 里出现 `check_invariants`，或运行期重读时 `run.log` 增长。
 - **不变量读写共用**：`check_invariants` 同时是写门与读门，违反写不进盘、读进 `skipped`；`attempt_count <= attempts.len()`（不是相等）、时间戳有序。`Failed => error` 不是不变量（没有 PRD/TECH 依据）。违反时：`load_all_reports_inconsistent_record` 或 `write_rejects_inconsistent_record` 变红。

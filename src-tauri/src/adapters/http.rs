@@ -4,7 +4,7 @@
 //! 执行器只读 typed 结果；业务码与 HTTP 状态在这里收敛成 `Fault`。
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -189,7 +189,8 @@ pub(crate) trait LinkfoxTransport: Send + Sync {
 /// 建 client 失败不在启动时 panic：记成 `Connect` 错误，目录退回缓存 / 空目录。
 pub(crate) struct Http {
     client: Result<Client, String>,
-    api_key: Option<String>,
+    /// key 的真源是 `data/.env`；这里只留根，每次请求现读（plan §0.3）。
+    root: PathBuf,
     net: Arc<NetStatus>,
 }
 
@@ -201,7 +202,7 @@ impl Http {
             .map_err(|error| error.to_string());
         Self {
             client,
-            api_key: read_api_key(root),
+            root: root.to_path_buf(),
             net: NetStatus::new(),
         }
     }
@@ -221,8 +222,9 @@ impl Http {
         })
     }
 
-    fn api_key(&self) -> Result<&str, UpstreamError> {
-        self.api_key.as_deref().ok_or_else(|| UpstreamError {
+    /// 每次请求现读文件：换 key 不需要重启，也不需要第二份内存真源。
+    fn api_key(&self) -> Result<String, UpstreamError> {
+        read_api_key(&self.root).ok_or_else(|| UpstreamError {
             http_status: 0,
             code: None,
             message: "data/.env 没有 LINKFOX_API_KEY".into(),
@@ -631,6 +633,40 @@ pub(crate) fn has_api_key(root: &Path) -> bool {
     read_api_key(root).is_some()
 }
 
+/// 写 key 的唯一入口：原子写 `data/.env`，保留其它行；Unix 上收成 0600。
+pub(crate) fn write_api_key(root: &Path, key: &str) -> std::io::Result<()> {
+    let dir = root.join("data");
+    std::fs::create_dir_all(long_path(&dir))?;
+    let path = dir.join(".env");
+
+    let mut lines: Vec<String> = std::fs::read_to_string(long_path(&path))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .map(|(name, _)| name.trim() != "LINKFOX_API_KEY")
+                .unwrap_or(true)
+        })
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("LINKFOX_API_KEY={key}"));
+    let mut text = lines.join("\n");
+    text.push('\n');
+
+    crate::adapters::fs::write_atomic(&path, text.as_bytes())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = long_path(&path);
+        let mut permissions = std::fs::metadata(&path)?.permissions();
+        permissions.set_mode(0o600);
+        std::fs::set_permissions(&path, permissions)?;
+    }
+
+    Ok(())
+}
+
 /// 只认 `data/.env` 的 `LINKFOX_API_KEY`；缺失或不可读都按 MissingKey 处理。
 fn read_api_key(root: &Path) -> Option<String> {
     let text = std::fs::read_to_string(long_path(&root.join("data").join(".env"))).ok()?;
@@ -724,7 +760,57 @@ mod tests {
         .unwrap();
 
         let http = Http::new(dir.path());
-        assert_eq!(http.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(http.api_key().ok().as_deref(), Some("sk-test"));
+    }
+
+    #[test]
+    fn key_change_is_visible_without_rebuilding() {
+        let dir = TempDir::new("http-env-reload");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(dir.path().join("data/.env"), "LINKFOX_API_KEY=old\n").unwrap();
+        let http = Http::new(dir.path());
+
+        write_api_key(dir.path(), "new").unwrap();
+
+        assert_eq!(
+            http.api_key().ok().as_deref(),
+            Some("new"),
+            "每次请求现读，不缓存"
+        );
+    }
+
+    #[test]
+    fn write_api_key_keeps_other_lines() {
+        let dir = TempDir::new("http-env-write");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(
+            dir.path().join("data/.env"),
+            "OTHER=x\nLINKFOX_API_KEY=old\n",
+        )
+        .unwrap();
+
+        write_api_key(dir.path(), "sk-new").unwrap();
+
+        let text = fs::read_to_string(dir.path().join("data/.env")).unwrap();
+        assert!(text.contains("OTHER=x"), "不吞掉别的配置: {text}");
+        assert!(text.contains("LINKFOX_API_KEY=sk-new"));
+        assert_eq!(text.matches("LINKFOX_API_KEY=").count(), 1, "不重复写");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_api_key_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("http-env-mode");
+        write_api_key(dir.path(), "sk").unwrap();
+
+        let mode = fs::metadata(dir.path().join("data/.env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

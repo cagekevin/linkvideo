@@ -15,13 +15,15 @@ use crate::domain::spec::Source;
 use crate::domain::validate::{Plan, canonical_ratio};
 
 /// `base` 只取变体：`RequestIndex(_)` / `DraftOrder(_)`，实际下标由输入位置重写。
+///
+/// `Ok(u32)` = 整批总点数（价格只在这里算一次）；调用方只需要闸门时丢弃它即可。
 pub fn preflight(
     inputs: &[DraftInput],
     catalog: &Catalog,
     _output_dir: &Path,
     base: Subject,
     now: u64,
-) -> Result<(), Vec<Problem>> {
+) -> Result<u32, Vec<Problem>> {
     let make_subject: fn(usize) -> Subject = match base {
         Subject::RequestIndex(_) => Subject::RequestIndex,
         Subject::DraftOrder(_) => Subject::DraftOrder,
@@ -34,6 +36,7 @@ pub fn preflight(
     };
 
     let mut problems = Vec::new();
+    let mut total_points: u32 = 0;
     for (index, input) in inputs.iter().enumerate() {
         let subject = make_subject(index);
 
@@ -54,9 +57,12 @@ pub fn preflight(
             voice: input.voice,
         };
 
-        if let Err(found) = price(&plan, catalog, now) {
-            for problem in found {
-                problems.push(with_subject(problem, subject.clone()));
+        match price(&plan, catalog, now) {
+            Ok(points) => total_points = total_points.saturating_add(points),
+            Err(found) => {
+                for problem in found {
+                    problems.push(with_subject(problem, subject.clone()));
+                }
             }
         }
 
@@ -109,7 +115,7 @@ pub fn preflight(
     }
 
     if problems.is_empty() {
-        Ok(())
+        Ok(total_points)
     } else {
         Err(problems)
     }
@@ -194,16 +200,33 @@ mod tests {
     }
 
     #[test]
-    fn valid_input_passes() {
+    fn valid_input_passes_and_returns_total_points() {
         let dir = TempDir::new("preflight-ok");
-        let result = preflight(
+        let total = preflight(
             &[input(Some(png(&dir)))],
             &catalog(),
             dir.path(),
             Subject::RequestIndex(0),
             1,
-        );
-        assert!(result.is_ok());
+        )
+        .unwrap();
+        // 夹具里 720P / 5s = 70 点；预估与发布共用这一个数。
+        assert_eq!(total, 70);
+    }
+
+    #[test]
+    fn total_sums_every_input() {
+        let dir = TempDir::new("preflight-total");
+        let good = png(&dir);
+        let total = preflight(
+            &[input(Some(good.clone())), input(Some(good))],
+            &catalog(),
+            dir.path(),
+            Subject::DraftOrder(0),
+            1,
+        )
+        .unwrap();
+        assert_eq!(total, 140);
     }
 
     #[test]

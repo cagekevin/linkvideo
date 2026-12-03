@@ -1,13 +1,14 @@
 import { useCallback, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ClipboardPaste, Plus } from "lucide-react";
+import { Check, ClipboardPaste, Plus } from "lucide-react";
 import {
-
+  applyDraftParams,
   createTasks,
   inspectAssets,
-
+  updateDraft,
   type Problem,
   type Spec,
+  type TaskView,
   type UiState,
   type Wish,
 } from "../../api";
@@ -32,7 +33,16 @@ import { useWindowDrop } from "./useWindowDrop";
 
 export type ComposerProps = {
   state: UiState;
+  /** 非空 = 修改模式：保存回原条，不新增（PRD §7）。 */
+  editing: TaskView | null;
+  /** 非空 = 批量改参数：复用这份表单，底部变成「应用到选中」（PRD §7）。 */
+  batch: string[] | null;
+  /** 非空 = 从任务载入：只当新建的初值，保存仍是新增一条（PRD §15）。 */
+  seed: TaskView | null;
   onQueued: () => void;
+  onSaved: () => void;
+  onApplied: () => void;
+  onCancelEdit: () => void;
 };
 
 const IMAGE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"];
@@ -68,18 +78,30 @@ function isImagePath(path: string): boolean {
 
 
 
-export function Composer({ state, onQueued }: ComposerProps) {
+export function Composer({
+  state,
+  editing,
+  batch,
+  seed,
+  onQueued,
+  onSaved,
+  onApplied,
+  onCancelEdit,
+}: ComposerProps) {
   const toast = useToast();
   const models = state.catalog.models;
-  const startup = useRef(initialParams(models, state.config.defaults));
+  // 修改 / 载入模式由外层用 `key` 重挂，这里只读挂载那一刻的初值。
+  const initial = editing ?? seed;
+  const startup = useRef(initialParams(models, state.config.defaults, initial));
 
   const { params, set: setParam, changeModel } = useParams(startup.current);
   const { model, resolution, ratio, duration, voice } = params;
-  const [prompt, setPrompt] = useState("");
-  const [images, setImages] = useState<Spec[]>([]);
+  const [prompt, setPrompt] = useState(initial?.prompt ?? "");
+  const [images, setImages] = useState<Spec[]>(initial?.images ?? []);
   const [intakeProblems, setIntakeProblems] = useState<Problem[]>([]);
   const [hints, setHints] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const isBatch = batch !== null;
 
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const caret = useRef<number | null>(null);
@@ -100,8 +122,9 @@ export function Composer({ state, onQueued }: ComposerProps) {
   // 目录里不可用的模型也要能显示原因，所以模型下拉读的是 `models` 而不是 `available`。
   const modelHint = options.available ? undefined : "该模型当前不可用";
 
+  // 批量模式只改参数，素材与提示词各条保留原值。
   const wish: Wish | null =
-    model && resolution && duration > 0
+    !isBatch && model && resolution && duration > 0
       ? { prompt, model, resolution, ratio, duration, voice, images }
       : null;
 
@@ -160,13 +183,48 @@ export function Composer({ state, onQueued }: ComposerProps) {
     });
   };
 
-  const canSubmit =
-    !busy && !pending && wish !== null && prompt.trim() !== "" && images.length > 0 && points !== null;
+  // 入队的唯一判据是 Rust 的 `collect` + `admit`（problems）；价算不出来只挡发布，不挡入队（PRD §7）。
+  const blocked = shownProblems.filter((problem) => problem.field !== "price");
+  const canSubmit = isBatch
+    ? !busy && Boolean(model) && Boolean(resolution) && duration > 0
+    : !busy && wish !== null && prompt.trim() !== "" && images.length > 0 && blocked.length === 0;
 
   const submit = async () => {
-    if (!wish || !canSubmit) return;
+    if (!canSubmit) return;
     setBusy(true);
     try {
+      if (batch) {
+        const response = await applyDraftParams(batch, {
+          model,
+          resolution,
+          ratio: ratio ?? undefined,
+          duration,
+          voice,
+        });
+        setIntakeProblems(response.problems);
+        if (response.problems.length > 0) {
+          toast.push(
+            `改了 ${response.updated.length} 条，${response.problems.length} 条没改`,
+            "error",
+          );
+          return;
+        }
+        toast.push(`已改 ${response.updated.length} 条`, "success");
+        onApplied();
+        return;
+      }
+      if (!wish) return;
+      if (editing) {
+        const response = await updateDraft(editing.id, wish);
+        if (response.problems.length > 0) {
+          setIntakeProblems(response.problems);
+          return;
+        }
+        setIntakeProblems([]);
+        toast.push("已保存修改", "success");
+        onSaved();
+        return;
+      }
       const response = await createTasks([wish]);
       if (response.problems.length > 0) {
         setIntakeProblems(response.problems);
@@ -190,34 +248,54 @@ export function Composer({ state, onQueued }: ComposerProps) {
       ref={composerRef}
       className="mx-auto flex w-full max-w-[720px] flex-col gap-3 px-4 py-4"
     >
+      {batch || editing ? (
+        <div className="flex items-center justify-between gap-2 rounded-[10px] bg-[var(--color-primary)]/[0.06] px-3 py-1.5">
+          <span className="text-[11.5px] text-[var(--color-muted)]">
+            {batch ? (
+              <>正在批量改选中的 {batch.length} 条的参数</>
+            ) : (
+              <>
+                正在修改待发 <span className="font-mono">{editing?.id}</span>
+              </>
+            )}
+          </span>
+          <Button variant="ghost" size="sm" onClick={onCancelEdit}>
+            取消
+          </Button>
+        </div>
+      ) : null}
       <Card className="flex flex-col gap-3 p-3">
-        <Field label="素材" hint="点击槽位把图片引用插到提示词；拖入或粘贴也可加图。">
-          <ImageGrid
-            images={images}
-            onRemove={removeAt}
-            onInsert={insertAt}
-            onPick={() => void pickFiles()}
-            disabled={busy}
-          />
-        </Field>
+        {isBatch ? null : (
+          <Field label="素材" hint="点击槽位把图片引用插到提示词；拖入或粘贴也可加图。">
+            <ImageGrid
+              images={images}
+              onRemove={removeAt}
+              onInsert={insertAt}
+              onPick={() => void pickFiles()}
+              disabled={busy}
+            />
+          </Field>
+        )}
 
-        <Field
-          label="提示词"
-          error={shownProblems.find((item) => item.field === "prompt")?.message}
-        >
-          <textarea
-            ref={promptRef}
-            value={prompt}
-            rows={4}
-            placeholder="用 [img=N] 引用第 N 张图，例如：商品主体是 [img=N]"
-            onChange={(event) => setPrompt(event.target.value)}
-            onSelect={(event) => {
-              caret.current = event.currentTarget.selectionStart;
-            }}
-            className={`${CONTROL_CLASS} resize-none leading-[19px]`}
-          />
-          <PromptPreview prompt={prompt} imageCount={images.length} />
-        </Field>
+        {isBatch ? null : (
+          <Field
+            label="提示词"
+            error={shownProblems.find((item) => item.field === "prompt")?.message}
+          >
+            <textarea
+              ref={promptRef}
+              value={prompt}
+              rows={4}
+              placeholder="用 [img=N] 引用第 N 张图，例如：商品主体是 [img=N]"
+              onChange={(event) => setPrompt(event.target.value)}
+              onSelect={(event) => {
+                caret.current = event.currentTarget.selectionStart;
+              }}
+              className={`${CONTROL_CLASS} resize-none leading-[19px]`}
+            />
+            <PromptPreview prompt={prompt} imageCount={images.length} />
+          </Field>
+        )}
 
         <div className="flex flex-wrap items-end gap-2">
           <Field
@@ -301,39 +379,49 @@ export function Composer({ state, onQueued }: ComposerProps) {
 
         <div className="flex items-center justify-between gap-3 border-t border-black/[0.06] pt-2.5">
           <div className="flex min-w-0 flex-col gap-1">
-            <span className="text-[12px] text-[var(--color-muted)]">
-              单价 {pending ? "…" : points == null ? "—" : `${points} 点`}
-              {images.length > 0 ? (
-                <span className="ml-2 text-[11px] text-[var(--color-faint)]">
-                  素材合计{" "}
-                  {formatBytes(images.reduce((sum, spec) => sum + (spec.sizeAtAdmit ?? 0), 0))}
-                </span>
-              ) : null}
-            </span>
-            {shownProblems
-              .filter((problem) => problem.field !== "prompt")
-              .slice(0, 3)
-              .map((problem) => (
-                <span key={problem.message} className="text-[11.5px] text-[var(--color-danger)]">
-                  {problem.message}
-                </span>
-              ))}
+            {isBatch ? null : (
+              <span className="text-[12px] text-[var(--color-muted)]">
+                单价 {pending ? "…" : points == null ? "价格未知" : `${points} 点`}
+                {images.length > 0 ? (
+                  <span className="ml-2 text-[11px] text-[var(--color-faint)]">
+                    素材合计{" "}
+                    {formatBytes(images.reduce((sum, spec) => sum + (spec.sizeAtAdmit ?? 0), 0))}
+                  </span>
+                ) : null}
+              </span>
+            )}
+            {shownProblems.some((problem) => problem.field !== "prompt") ? (
+              <div className="flex max-h-24 flex-col gap-0.5 overflow-y-auto">
+                {shownProblems
+                  .filter((problem) => problem.field !== "prompt")
+                  .map((problem) => (
+                    <span
+                      key={problem.message}
+                      className="text-[11.5px] text-[var(--color-danger)]"
+                    >
+                      {problem.message}
+                    </span>
+                  ))}
+              </div>
+            ) : null}
           </div>
           <div className="flex shrink-0 items-center gap-2">
-            <Button
-              variant="ghost"
-              onClick={() => void onPasteImage()}
-              icon={<ClipboardPaste size={13} />}
-            >
-              粘贴图片
-            </Button>
+            {isBatch ? null : (
+              <Button
+                variant="ghost"
+                onClick={() => void onPasteImage()}
+                icon={<ClipboardPaste size={13} />}
+              >
+                粘贴图片
+              </Button>
+            )}
             <Button
               variant="primary"
               disabled={!canSubmit}
               onClick={() => void submit()}
-              icon={<Plus size={14} />}
+              icon={isBatch || editing ? <Check size={14} /> : <Plus size={14} />}
             >
-              加入待发
+              {isBatch ? "应用到选中" : editing ? "保存修改" : "加入待发"}
             </Button>
           </div>
         </div>

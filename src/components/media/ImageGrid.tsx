@@ -1,6 +1,5 @@
-import { convertFileSrc } from "@tauri-apps/api/core";
 import { ImagePlus, X } from "lucide-react";
-import type { Spec } from "../../api";
+import { assetUrl, type Spec } from "../../api";
 import { Button } from "../ui/Button";
 
 /**
@@ -36,7 +35,7 @@ export function ImageGrid({ images, onRemove, onInsert, onPick, disabled = false
             >
               {path ? (
                 <img
-                  src={convertFileSrc(path)}
+                  src={assetUrl(path) ?? ""}
                   alt=""
                   className="h-full w-full object-cover"
                   draggable={false}

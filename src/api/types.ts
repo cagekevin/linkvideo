@@ -152,6 +152,15 @@ export type Wish = {
   images: Spec[];
 };
 
+/** 批量改参数：`null` = 这一项不动，不传就不改。 */
+export type DraftParams = {
+  model?: string;
+  resolution?: string;
+  ratio?: string;
+  duration?: number;
+  voice?: boolean;
+};
+
 export type FeedConfig = {
   defaults: Defaults;
   outputDir: string;

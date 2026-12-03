@@ -5,26 +5,38 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import { Inbox, KeyRound, ListChecks, RefreshCw } from "lucide-react";
+import { KeyRound, ListChecks, RefreshCw, Settings, X } from "lucide-react";
+import { resumeQueue } from "../../api";
 import { Button } from "../../components/ui/Button";
-import { Card } from "../../components/ui/Card";
 import { EmptyState } from "../../components/ui/EmptyState";
-import { StatusBadge } from "../../components/ui/StatusBadge";
+import { pauseText } from "../../lib/status";
 import { startStore, refresh, useUiSnapshot } from "../../state/store";
 import { Composer } from "../composer/Composer";
+import { DraftsPanel } from "../drafts/DraftsPanel";
+import { SettingsPanel } from "../settings/SettingsPanel";
+import { TaskCenter } from "../tasks/TaskCenter";
 import type { UiState } from "../../api";
 
 /**
- * 窗口骨架：顶栏 + 左右栏 + 可拖宽分隔条。
- * 数据只从 `store` 读；这一屏不做编辑与动作，那些在后续步骤接（plan §8）。
+ * 窗口骨架：顶栏 + 三块区域（左任务中心 / 右上编辑区 / 右下待发，PRD §界面）。
+ *
+ * 数据只从 `store` 读；任务中心只显示 `tasks` 减去 `drafts` 的部分，不按状态判断。
  */
 
-const MIN_WIDTH = 260;
-const MAX_WIDTH = 520;
-const DEFAULT_WIDTH = 360;
+const MIN_WIDTH = 280;
+const MAX_WIDTH = 600;
+const DEFAULT_WIDTH = 380;
 
-function clamp(width: number): number {
+const MIN_EDITOR = 200;
+const DEFAULT_EDITOR = 440;
+
+function clampWidth(width: number): number {
   return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, width));
+}
+
+function clampEditor(height: number, total: number): number {
+  const max = Math.max(MIN_EDITOR, total - 180);
+  return Math.min(max, Math.max(MIN_EDITOR, height));
 }
 
 function Counts({ state }: { state: UiState }) {
@@ -44,27 +56,100 @@ function Counts({ state }: { state: UiState }) {
 
 export function AppShell() {
   const [sidebarWidth, setSidebarWidth] = useState(DEFAULT_WIDTH);
-  const dragging = useRef(false);
+  const [editorHeight, setEditorHeight] = useState(DEFAULT_EDITOR);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [batchIds, setBatchIds] = useState<string[] | null>(null);
+  const [seedId, setSeedId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [abnormalDismissed, setAbnormalDismissed] = useState(false);
+  const resizingWidth = useRef(false);
+  const resizingHeight = useRef(false);
+  const rightRef = useRef<HTMLDivElement>(null);
   const { state, error, loading } = useUiSnapshot();
 
   useEffect(() => {
     startStore();
   }, []);
 
-  const onMouseDown = useCallback((event: ReactMouseEvent) => {
+  // 被修改的那条一旦离开待发（发布 / 删除），修改模式自动退出。
+  useEffect(() => {
+    if (!state || !editingId) return;
+    if (!state.drafts.some((draft) => draft.id === editingId)) setEditingId(null);
+  }, [state, editingId]);
+
+  // 批量改参数的条目里有任何一条不见了，也退出，避免对旧集合再应用一次。
+  useEffect(() => {
+    if (!state || !batchIds) return;
+    const alive = new Set(state.drafts.map((draft) => draft.id));
+    if (batchIds.some((id) => !alive.has(id))) setBatchIds(null);
+  }, [state, batchIds]);
+
+  // 载入编辑区的那条被删了，种子失效。
+  useEffect(() => {
+    if (!state || !seedId) return;
+    if (!state.tasks.some((task) => task.id === seedId)) setSeedId(null);
+  }, [state, seedId]);
+
+  const editingDraft =
+    state && editingId
+      ? (state.drafts.find((draft) => draft.id === editingId) ?? null)
+      : null;
+  const seedTask =
+    state && seedId ? (state.tasks.find((task) => task.id === seedId) ?? null) : null;
+
+  const draftIds = new Set((state?.drafts ?? []).map((draft) => draft.id));
+  const published = (state?.tasks ?? []).filter((task) => !draftIds.has(task.id));
+
+  const startEdit = (id: string) => {
+    setBatchIds(null);
+    setSeedId(null);
+    setEditingId(id);
+  };
+
+  const startBatch = (ids: string[]) => {
+    setEditingId(null);
+    setSeedId(null);
+    setBatchIds(ids);
+  };
+
+  const loadIntoEditor = (id: string) => {
+    setEditingId(null);
+    setBatchIds(null);
+    setSeedId(id);
+  };
+
+  const cancelMode = () => {
+    setEditingId(null);
+    setBatchIds(null);
+    setSeedId(null);
+  };
+
+  const onWidthHandle = useCallback((event: ReactMouseEvent) => {
     event.preventDefault();
-    dragging.current = true;
+    resizingWidth.current = true;
     document.body.style.cursor = "col-resize";
+  }, []);
+
+  const onHeightHandle = useCallback((event: ReactMouseEvent) => {
+    event.preventDefault();
+    resizingHeight.current = true;
+    document.body.style.cursor = "row-resize";
   }, []);
 
   useEffect(() => {
     const onMouseMove = (event: MouseEvent) => {
-      if (!dragging.current) return;
-      setSidebarWidth(clamp(event.clientX));
+      if (resizingWidth.current) {
+        setSidebarWidth(clampWidth(event.clientX));
+      }
+      if (resizingHeight.current) {
+        const rect = rightRef.current?.getBoundingClientRect();
+        if (rect) setEditorHeight(clampEditor(event.clientY - rect.top, rect.height));
+      }
     };
     const onMouseUp = () => {
-      if (!dragging.current) return;
-      dragging.current = false;
+      if (!resizingWidth.current && !resizingHeight.current) return;
+      resizingWidth.current = false;
+      resizingHeight.current = false;
       document.body.style.cursor = "";
     };
     window.addEventListener("mousemove", onMouseMove);
@@ -90,6 +175,14 @@ export function AppShell() {
         <Button
           variant="icon"
           size="sm"
+          onClick={() => setSettingsOpen(true)}
+          icon={<Settings size={14} />}
+        >
+          设置
+        </Button>
+        <Button
+          variant="icon"
+          size="sm"
           onClick={refresh}
           icon={<RefreshCw size={14} />}
         >
@@ -97,61 +190,66 @@ export function AppShell() {
         </Button>
       </header>
 
+      {/* 发布进度：只读 `UiState.publish`（真源在 Runner），事件只触发重拉。 */}
+      {state?.publish ? (
+        <div className="h-0.5 w-full shrink-0 bg-black/[0.06]">
+          <div
+            className="h-full bg-[var(--color-primary)] transition-[width] duration-300"
+            style={{
+              width: `${(state.publish.done / Math.max(1, state.publish.total)) * 100}%`,
+            }}
+          />
+        </div>
+      ) : null}
+
+      {/* 离线灰条：只读 `UiState.online`；目录 problems 不参与（plan §0.7）。 */}
+      {state && !state.online ? (
+        <div className="flex shrink-0 items-center gap-2 bg-black/[0.04] px-3 py-1 text-[11.5px] text-[var(--color-muted)]">
+          <span className="h-1.5 w-1.5 rounded-full bg-[#8e8e93]" />
+          离线 · 历史记录和待发正常可用，发布需要联网
+        </div>
+      ) : null}
+
+      {state?.paused ? (
+        <div className="flex shrink-0 items-center gap-2 bg-[#ff9f0a]/10 px-3 py-1 text-[11.5px] text-[#a35a00]">
+          <span>队列已暂停：{pauseText(state.paused)}</span>
+          <span className="flex-1" />
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => void resumeQueue().then(refresh).catch(() => refresh())}
+          >
+            继续
+          </Button>
+        </div>
+      ) : null}
+
+      {state?.abnormalExit && !abnormalDismissed ? (
+        <div className="flex shrink-0 items-center gap-2 bg-[var(--color-danger)]/[0.08] px-3 py-1 text-[11.5px] text-[var(--color-danger)]">
+          <span>
+            上次运行异常结束：{state.abnormalExit.rolledBack} 条停在「提交中」，已回退为「排队中」
+            {state.abnormalExit.mayDoubleCharge > 0
+              ? `；其中 ${state.abnormalExit.mayDoubleCharge} 条可能已建单，重提会再扣一次`
+              : ""}
+          </span>
+          <span className="flex-1" />
+          <Button
+            variant="icon"
+            size="sm"
+            icon={<X size={12} />}
+            onClick={() => setAbnormalDismissed(true)}
+          >
+            关闭
+          </Button>
+        </div>
+      ) : null}
+
       <div className="flex min-h-0 flex-1">
         <aside
           className="flex min-h-0 shrink-0 flex-col border-r border-black/[0.06] bg-[var(--color-surface)]"
           style={{ width: sidebarWidth }}
         >
           <div className="flex h-9 shrink-0 items-center justify-between px-3">
-            <span className="text-[11.5px] font-medium tracking-wide text-[var(--color-faint)]">
-              待发
-            </span>
-            {state && state.drafts.length > 0 ? (
-              <span className="text-[11px] text-[var(--color-faint)]">
-                {state.drafts.length}
-              </span>
-            ) : null}
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-            {state && state.drafts.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                {state.drafts.map((draft) => (
-                  <Card key={draft.id} className="px-2.5 py-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <StatusBadge
-                        tone="neutral"
-                        label={draft.statusLabel}
-                        variant="plain"
-                      />
-                      <span className="text-[11px] text-[var(--color-faint)]">
-                        {draft.modelName} · {draft.resolution} · {draft.duration}s
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-[12px] leading-[17px] text-[var(--color-ink)]">
-                      {draft.prompt}
-                    </p>
-                  </Card>
-                ))}
-              </div>
-            ) : (
-              <EmptyState
-                icon={<Inbox size={18} />}
-                title="还没有待发任务"
-                description="写好提示词并加入待发后，这里会按发布顺序列出。"
-              />
-            )}
-          </div>
-        </aside>
-
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          onMouseDown={onMouseDown}
-          className="w-px shrink-0 cursor-col-resize bg-black/[0.06] transition-colors hover:bg-[var(--color-primary)]/40"
-        />
-
-        <main className="flex min-w-0 flex-1 flex-col">
-          <div className="flex h-9 shrink-0 items-center gap-2 border-b border-black/[0.06] px-3">
             <span className="text-[11.5px] font-medium tracking-wide text-[var(--color-faint)]">
               任务中心
             </span>
@@ -161,44 +259,136 @@ export function AppShell() {
               </span>
             ) : null}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            {error ? (
-              <EmptyState
-                tone="error"
-                icon={<ListChecks size={18} />}
-                title="读不到任务列表"
-                description={error.message}
-                action={
-                  <Button variant="secondary" onClick={refresh} icon={<RefreshCw size={13} />}>
-                    重试
-                  </Button>
-                }
-              />
-            ) : loading || !state ? (
-              <EmptyState title="正在载入…" />
-            ) : !state.hasApiKey ? (
-              <EmptyState
-                icon={<KeyRound size={18} />}
-                title="先填 API Key"
-                description="填好之后就能拉取模型目录、开始生成；历史记录仍然可以看。"
-              />
-            ) : state.catalog.models.length === 0 ? (
-              <EmptyState
-                icon={<ListChecks size={18} />}
-                title="目录还没拉到"
-                description="模型列表来自上游，稍等自动刷新，或点右上角重试。"
-                action={
-                  <Button variant="secondary" onClick={refresh} icon={<RefreshCw size={13} />}>
-                    重试
-                  </Button>
-                }
-              />
-            ) : (
-              <Composer state={state} onQueued={refresh} />
-            )}
-          </div>
-        </main>
+          <TaskCenter
+            tasks={published}
+            spentTotal={state?.counts.spentTotal ?? 0}
+            concurrency={state?.config.concurrency ?? 1}
+            onLoadIntoEditor={loadIntoEditor}
+          />
+        </aside>
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onMouseDown={onWidthHandle}
+          className="w-px shrink-0 cursor-col-resize bg-black/[0.06] transition-colors hover:bg-[var(--color-primary)]/40"
+        />
+
+        <div ref={rightRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <section className="flex min-h-0 shrink-0 flex-col" style={{ height: editorHeight }}>
+            <div className="flex h-9 shrink-0 items-center gap-2 border-b border-black/[0.06] px-3">
+              <span className="text-[11.5px] font-medium tracking-wide text-[var(--color-faint)]">
+                {seedTask ? "编辑区 · 从任务载入" : editingId ? "编辑区 · 修改待发" : batchIds ? "编辑区 · 批量改参数" : "编辑区"}
+              </span>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {error ? (
+                <EmptyState
+                  tone="error"
+                  icon={<ListChecks size={18} />}
+                  title="读不到任务列表"
+                  description={error.message}
+                  action={
+                    <Button variant="secondary" onClick={refresh} icon={<RefreshCw size={13} />}>
+                      重试
+                    </Button>
+                  }
+                />
+              ) : loading || !state ? (
+                <EmptyState title="正在载入…" />
+              ) : !state.hasApiKey ? (
+                <EmptyState
+                  icon={<KeyRound size={18} />}
+                  title="先填 API Key"
+                  description="填好之后就能拉取模型目录、开始生成；历史记录仍然可以看。"
+                  action={
+                    <Button
+                      variant="primary"
+                      onClick={() => setSettingsOpen(true)}
+                      icon={<KeyRound size={13} />}
+                    >
+                      填 API Key
+                    </Button>
+                  }
+                />
+              ) : state.catalog.models.length === 0 ? (
+                <div className="flex flex-col gap-2 p-4">
+                  <EmptyState
+                    icon={<ListChecks size={18} />}
+                    title="目录还没拉到"
+                    description="模型列表来自上游；下面是这次拉取的问题，可点重试。"
+                    action={
+                      <Button variant="secondary" onClick={refresh} icon={<RefreshCw size={13} />}>
+                        重试
+                      </Button>
+                    }
+                  />
+                  {state.catalog.problems.length > 0 ? (
+                    <ul className="mx-auto flex w-full max-w-[520px] flex-col gap-1 text-[11.5px] text-[var(--color-danger)]">
+                      {state.catalog.problems.map((problem) => (
+                        <li key={`${problem.at}-${problem.message}`}>· {problem.message}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : (
+                <Composer
+                  key={editingId ?? (batchIds ? "batch" : (seedId ?? "new"))}
+                  state={state}
+                  editing={editingDraft}
+                  batch={batchIds}
+                  seed={seedTask}
+                  onQueued={refresh}
+                  onSaved={() => {
+                    setEditingId(null);
+                    refresh();
+                  }}
+                  onApplied={() => {
+                    setBatchIds(null);
+                    refresh();
+                  }}
+                  onCancelEdit={cancelMode}
+                />
+              )}
+            </div>
+          </section>
+
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            onMouseDown={onHeightHandle}
+            className="h-px shrink-0 cursor-row-resize bg-black/[0.06] transition-colors hover:bg-[var(--color-primary)]/40"
+          />
+
+          <section className="flex min-h-0 flex-1 flex-col">
+            <div className="flex h-9 shrink-0 items-center justify-between px-3">
+              <span className="text-[11.5px] font-medium tracking-wide text-[var(--color-faint)]">
+                待发
+              </span>
+              {state && state.drafts.length > 0 ? (
+                <span className="text-[11px] text-[var(--color-faint)]">
+                  {state.drafts.length}
+                </span>
+              ) : null}
+            </div>
+            <DraftsPanel
+              drafts={state?.drafts ?? []}
+              editingId={editingId}
+              confirmBeforePublish={state?.config.confirmBeforePublish ?? true}
+              onEdit={startEdit}
+              onApplyParams={startBatch}
+            />
+          </section>
+        </div>
       </div>
+
+      {state ? (
+        <SettingsPanel
+          open={settingsOpen}
+          state={state}
+          onClose={() => setSettingsOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }

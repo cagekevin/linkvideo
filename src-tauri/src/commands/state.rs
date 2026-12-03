@@ -3,9 +3,9 @@
 use serde_json::Value;
 use tauri::State;
 
-use crate::commands::{AppError, AppHandles};
+use crate::commands::{AppError, AppHandles, blocking};
 
 #[tauri::command]
-pub fn get_state(handles: State<'_, AppHandles>) -> Result<Value, AppError> {
-    handles.service().ui_state().map_err(AppError::from)
+pub async fn get_state(handles: State<'_, AppHandles>) -> Result<Value, AppError> {
+    blocking(&handles, |service| service.ui_state().map_err(AppError::from)).await
 }

@@ -399,6 +399,13 @@ mod tests {
         assert_eq!(value["filesMissing"], true);
     }
 
+    /// 只在 Unix 跑：本用例靠「路径中间一段是文件」触发 ENOTDIR。
+    ///
+    /// - macOS / Linux：`ENOTDIR` 映射成 `ErrorKind::NotADirectory`（≠ `NotFound`），
+    ///   `present()` 返回 `Err`，断言成立。
+    /// - Windows：`GetFileAttributes` 报 `ERROR_PATH_NOT_FOUND`，`std` 映射成 `NotFound`，
+    ///   `present()` 返回「文件不在」——平台语义差异，不是逻辑回归，所以这里不跑。
+    #[cfg(unix)]
     #[test]
     fn other_io_error_is_not_reported_as_missing() {
         let dir = TempDir::new("view-io-error");

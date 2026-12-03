@@ -1,12 +1,13 @@
 //! 编辑区命令：素材探测、粘贴、报价、换模型收敛、加入待发。
 //!
 //! 只做 DTO ↔ 领域类型转换；校验、算价、准入都在 `Service` / `domain`。
+//! 碰磁盘的命令体走阻塞池；`converge_params` 只在内存里收敛，保持同步。
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::State;
 
-use crate::commands::{AppError, AppHandles};
+use crate::commands::{AppError, AppHandles, blocking};
 use crate::domain::config::Defaults;
 use crate::domain::spec::Spec;
 use crate::domain::validate::{Ratio, Wish};
@@ -40,24 +41,37 @@ impl From<WishDto> for Wish {
 }
 
 #[tauri::command]
-pub fn inspect_assets(
+pub async fn inspect_assets(
     handles: State<'_, AppHandles>,
     paths: Vec<String>,
 ) -> Result<Value, AppError> {
-    let (specs, problems) = handles.service().inspect_assets(paths);
-    Ok(json!({ "specs": specs, "problems": problems }))
+    blocking(&handles, move |service| {
+        let (specs, problems) = service.inspect_assets(paths);
+        Ok(json!({ "specs": specs, "problems": problems }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn paste_image(handles: State<'_, AppHandles>) -> Result<Value, AppError> {
-    let (specs, problems) = handles.service().paste_image();
-    Ok(json!({ "specs": specs, "problems": problems }))
+pub async fn paste_image(handles: State<'_, AppHandles>) -> Result<Value, AppError> {
+    blocking(&handles, |service| {
+        let (specs, problems) = service.paste_image();
+        Ok(json!({ "specs": specs, "problems": problems }))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn quote(handles: State<'_, AppHandles>, wish: WishDto) -> Result<Value, AppError> {
-    let (points, problems) = handles.service().quote(wish.into());
-    Ok(json!({ "points": points, "problems": problems }))
+pub async fn quote(
+    handles: State<'_, AppHandles>,
+    wish: WishDto,
+) -> Result<Value, AppError> {
+    let wish = Wish::from(wish);
+    blocking(&handles, move |service| {
+        let (points, problems) = service.quote(wish);
+        Ok(json!({ "points": points, "problems": problems }))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -74,12 +88,14 @@ pub fn converge_params(
 }
 
 #[tauri::command]
-pub fn create_tasks(
+pub async fn create_tasks(
     handles: State<'_, AppHandles>,
     tasks: Vec<WishDto>,
 ) -> Result<Value, AppError> {
-    let (ids, problems) = handles
-        .service()
-        .create_tasks(tasks.into_iter().map(Wish::from).collect());
-    Ok(json!({ "ids": ids, "problems": problems }))
+    let tasks: Vec<Wish> = tasks.into_iter().map(Wish::from).collect();
+    blocking(&handles, move |service| {
+        let (ids, problems) = service.create_tasks(tasks);
+        Ok(json!({ "ids": ids, "problems": problems }))
+    })
+    .await
 }

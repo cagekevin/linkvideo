@@ -4311,8 +4311,65 @@ pub fn recover(r: &TaskRecord) -> Action {
 
 ```bash
 cd src-tauri && cargo test   # 失败退出码 101
+cd src-tauri && cargo check --all-targets
+npm run typecheck            # tsc --noEmit
+npm test                     # 前端只测纯函数
 npm run build                # tsc + vite build
-npm run tauri build          # 打包，P6 交付时使用
+node scripts/scan.mjs        # 只出事实
+node scripts/probe.mjs --file … --find … --run …   # 决定性检查，跑完自动还原
+npm run tauri build          # 打包
 ```
 
 **编译不是测试。** 全绿只证明「和上次一样」。
+
+---
+
+## 17. P4 界面核心（实现索引）
+
+本节只钉 P4 新增/改变的契约；P1–P3 的规则仍以对应章节为准。
+
+### 17.1 写入口（六个，不许加第七个）
+
+`AppState`：`create_draft` / `create_drafts` / `patch` / `delete` / `reorder_drafts` / `copy_draft`。
+`reorder_drafts` 只置换 `Draft` 自己的 seq（号池 = 现有 draft seq 升序，不碰 `Pending`、不推进 `next_seq`）；`copy_draft` 插在原条之后、从队尾往前每条 +1。两者共用 `write_locked(SeqScope::BatchChecked)` + 一次 `finish_batch`。第七个入口必须证明前六个做不到，并同提交改 `architecture.md` 的这条。
+
+### 17.2 命令（21 条，全部 `snake_case`）
+
+| 模块 | 命令 |
+|---|---|
+| `state` | `get_state` |
+| `composer` | `inspect_assets` / `paste_image` / `quote` / `converge_params` / `create_tasks` |
+| `drafts` | `update_draft` / `copy_draft` / `reorder_drafts` / `apply_draft_params` / `delete_tasks` / `quote_publish` / `publish_drafts` |
+| `tasks` | `retry_task` / `download_task` / `mark_task_lost` / `reveal_task` / `open_output_dir` |
+| `settings` | `set_api_key` / `refresh_catalog` / `resume_queue` |
+
+碰 fs / 网络 / opener 的命令体统一走 `commands::blocking`（`spawn_blocking`，返回契约不变）；`#[tauri::command(async)]` 只把函数丢给运行时 worker，阻塞调用照样占 worker，不许用。只有 `converge_params` / `resume_queue` 是纯内存同步。
+
+### 17.3 事件（一个 variant 一条通道）
+
+`task:changed` / `task:deleted` / `task:bulk_changed` / `publish:progress` / `publish:done` / `queue:paused` / `queue:resumed` / `queue:storage_failed` / `net:online_changed`。
+payload 按 plan §5.2 收窄；前端只当失效通知，收到即重拉 `get_state`。
+
+### 17.4 五条派生真值
+
+| 真值 | 唯一产出 | 消费者 |
+|---|---|---|
+| 动作 | `app::view::actions(record, output_dir, now)` | `view()` 与所有写命令复核；允许单字段读，禁止在 `app` / `commands` 组合 `can_*` |
+| 发布进度 | `Runner::Core.publish`（`publish_progress()`） | `UiState.publish` + `publish:progress`；前端不累计 |
+| 暂停原因 | `Runner::Core.run_state`（`pause_reason()`） | `UiState.paused` + `queue:paused` |
+| 可达性 | `adapters::http::NetStatus`（唯一写者 `Http::observe`） | `UiState.online` + `net:online_changed` |
+| 异常退出 | `finish` 在 `recover` 前数 `Submitting`，只由 `Service` 持有 | `UiState.abnormalExit` |
+
+### 17.5 API Key
+
+真源 `data/.env` 的 `LINKFOX_API_KEY`。`Http` 只存根、每次请求现读；唯一写入口 `write_api_key`（原子写、保留其它行、Unix 0600）；所有投影只出 `hasApiKey`。
+
+### 17.6 播放
+
+`<video>` 只吃 `asset://`；URL 由 `src/api/files.ts` 的 `assetUrl` 生成。静态 scope 写 `$APPDATA/**` 与 macOS 路径，真实输出根在 `setup` 里 `allow_directory`（覆盖便携 / 自定义目录）。
+
+### 17.7 前端口径
+
+- 任务中心 = `tasks` − `drafts` 的 id 集合；分组只走 `stageOf`，颜色只走 `toneOf`，文字用 `statusLabel`。
+- 编辑区一份表单三种模式：新建 / 修改待发（`update_draft`）/ 批量改参数（`apply_draft_params`）/ 从任务载入（种子新建）。
+- 待发顺序只来自 `get_state.drafts`；拖拽提交完整 id 列表（后端要求集合相等）。

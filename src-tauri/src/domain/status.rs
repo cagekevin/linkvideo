@@ -260,6 +260,12 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
         (Failed, Pending),
         (Expired, Pending),
         (NoArtifact, Pending),
+        // P4 手动动作（plan §0.4 / §0.11）：重试把终态拉回队列，补下载把「上游后来给了产物」写成完成。
+        (Done, Pending),
+        (DownloadFailed, Pending),
+        (NoArtifact, Done),
+        (Failed, Done),
+        (Expired, Done),
     ];
 
     LEGAL.contains(&(from, to))
@@ -304,6 +310,16 @@ mod tests {
         assert!(can_transition(TaskStatus::Submitting, TaskStatus::Running));
         assert!(can_transition(TaskStatus::Timeout, TaskStatus::Unresolved));
         assert!(can_transition(TaskStatus::Expired, TaskStatus::Pending));
+        // 手动重试：Done / DownloadFailed 也能回队列（PRD §11「重试不按状态做例外」）。
+        assert!(can_transition(TaskStatus::Done, TaskStatus::Pending));
+        assert!(can_transition(
+            TaskStatus::DownloadFailed,
+            TaskStatus::Pending
+        ));
+        // 手动补下载：上游后来真给了产物。
+        assert!(can_transition(TaskStatus::NoArtifact, TaskStatus::Done));
+        assert!(can_transition(TaskStatus::Failed, TaskStatus::Done));
+        assert!(can_transition(TaskStatus::Expired, TaskStatus::Done));
         assert!(!can_transition(TaskStatus::Done, TaskStatus::Running));
         assert!(!can_transition(TaskStatus::Draft, TaskStatus::Done));
         assert!(!can_transition(TaskStatus::Pending, TaskStatus::Running));

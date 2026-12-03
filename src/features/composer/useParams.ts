@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { convergeParams, type Defaults, type ModelView } from "../../api";
+import { convergeParams, type Defaults, type ModelView, type TaskView } from "../../api";
 
 /**
  * 编辑区参数：模型、分辨率、比例、时长、语音。
@@ -15,27 +15,31 @@ export type Params = {
   voice: boolean;
 };
 
-/** 首次进入按配置默认值落一次；配置里不支持的项退回模型列表首项。 */
+/**
+ * 首次进入落一次初值：新建按配置默认值，修改按待发原值（PRD §7「载入编辑区」）。
+ * 不支持的项退回模型列表首项。
+ */
 export function initialParams(
   models: ModelView[],
   defaults: Defaults,
+  draft?: TaskView | null,
 ): Params | null {
   const available = models.filter((item) => item.available);
-  const model = available.find((item) => item.code === defaults.model) ?? available[0];
+  const wanted = draft ? draft.model : defaults.model;
+  const model = available.find((item) => item.code === wanted) ?? available[0];
   if (!model) return null;
+
+  const resolution = draft ? draft.resolution : defaults.resolution;
+  const ratio = draft ? draft.ratio : defaults.ratio;
+  const duration = draft ? draft.duration : defaults.duration;
   return {
     model: model.code,
-    resolution: model.resolutions.includes(defaults.resolution)
-      ? defaults.resolution
+    resolution: model.resolutions.includes(resolution)
+      ? resolution
       : (model.resolutions[0] ?? ""),
-    ratio:
-      defaults.ratio && model.ratios.includes(defaults.ratio)
-        ? defaults.ratio
-        : (model.ratios[0] ?? null),
-    duration: model.durations.includes(defaults.duration)
-      ? defaults.duration
-      : (model.durations[0] ?? 5),
-    voice: false,
+    ratio: ratio && model.ratios.includes(ratio) ? ratio : (model.ratios[0] ?? null),
+    duration: model.durations.includes(duration) ? duration : (model.durations[0] ?? 5),
+    voice: draft ? draft.voice && model.hasVoice : false,
   };
 }
 

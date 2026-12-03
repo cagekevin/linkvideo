@@ -10,7 +10,7 @@ use adapters::log::Level;
 use app::events::{Event, EventSink};
 use app::notify::NotifySink;
 use serde_json::json;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 /// 事件 → Tauri 通道（plan §0.6 / §5.2）。
@@ -102,6 +102,9 @@ pub fn run() {
     let runner = Arc::clone(&boot.runner);
     let shutdown = Arc::clone(&boot.runner);
     let service = Arc::clone(&boot.service);
+    let scope_service = Arc::clone(&boot.service);
+    let marker_root = boot.root.clone();
+    let marker_log = boot.state.log.clone();
     let notifier = Arc::new(TauriNotifier::default());
     let sink_for_setup = Arc::clone(&sink);
 
@@ -117,10 +120,48 @@ pub fn run() {
             commands::composer::quote,
             commands::composer::converge_params,
             commands::composer::create_tasks,
+            commands::drafts::update_draft,
+            commands::drafts::copy_draft,
+            commands::drafts::reorder_drafts,
+            commands::drafts::apply_draft_params,
+            commands::drafts::delete_tasks,
+            commands::drafts::quote_publish,
+            commands::drafts::publish_drafts,
+            commands::tasks::retry_task,
+            commands::tasks::download_task,
+            commands::tasks::mark_task_lost,
+            commands::tasks::reveal_task,
+            commands::tasks::open_output_dir,
+            commands::settings::set_api_key,
+            commands::settings::refresh_catalog,
+            commands::settings::resume_queue,
         ])
         .setup(move |app| {
             // 事件与通知都等窗口就绪后再装 handle：`boot` 阶段还没有 `AppHandle`。
             let _ = sink_for_setup.handle.set(app.handle().clone());
+
+            // 播放 scope 按真实输出根（plan §0.8）：静态配置表达不了便携/自定义目录。
+            let output = scope_service.output_dir();
+            match std::fs::create_dir_all(&output)
+                .and_then(|()| std::fs::canonicalize(&output))
+            {
+                Ok(dir) => {
+                    if let Err(error) = app.asset_protocol_scope().allow_directory(dir, true) {
+                        log.line(
+                            Level::Warn,
+                            "",
+                            "cleanup",
+                            &[("detail", &format!("播放 scope 授权失败: {error}"))],
+                        );
+                    }
+                }
+                Err(error) => log.line(
+                    Level::Warn,
+                    "",
+                    "cleanup",
+                    &[("detail", &format!("播放 scope 目录不可用: {error}"))],
+                ),
+            }
             // 通知只在队列从「忙」转到「闲」时发；这里把系统通道交给 Runner。
             if notifier.handle.set(app.handle().clone()).is_ok() {
                 runner.set_notify_sink(notifier.clone());
@@ -147,6 +188,8 @@ pub fn run() {
             // 关最后窗口、Cmd+Q、菜单退出都会到这里；最多等正在提交的那条 5 秒。
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 shutdown.shutdown();
+                // 正常退出删标记；删失败只记 WARN（plan §0.12）。
+                app::startup::clear_running_marker(&marker_root, &marker_log);
             }
         });
 }

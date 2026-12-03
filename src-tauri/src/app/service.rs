@@ -3,8 +3,8 @@
 //! 只做「解析 → prepare → preflight → 写 → 发布 / 读投影」；校验、算价、命名都复用已有模块。
 //! `Service` 不改已有记录，状态迁移只由 Runner 与恢复流程做。
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,15 +16,26 @@ use crate::adapters::root::resolve_output;
 use crate::app::catalog::CatalogStore;
 use crate::app::enqueue::prepare;
 use crate::app::preflight::preflight;
-use crate::app::records::{AppState, BulkWriteError, DraftInput};
+use crate::app::records::{AppState, BulkWriteError, Clear, DraftInput, RecordPatch};
 use crate::app::runner::Runner;
 use crate::app::view;
 use crate::domain::catalog::{Catalog, Model, ModelEntry};
 use crate::domain::config::Defaults;
 use crate::domain::problem::{Problem, ProblemKind, Subject};
+use crate::domain::record::{TaskRecord, TaskSnapshot};
 use crate::domain::spec::{MediaKind, Source, Spec};
 use crate::domain::status::{TaskStatus, row};
-use crate::domain::validate::{Plan, Ratio, Wish, canonical_ratio};
+use crate::domain::validate::{Plan, Ratio, Wish, canonical_ratio, collect};
+
+/// 批量改参数的输入：`None` = 这一项不动（不写默认值）。
+#[derive(Debug, Clone, Default)]
+pub struct DraftParams {
+    pub model: Option<String>,
+    pub resolution: Option<String>,
+    pub ratio: Option<String>,
+    pub duration: Option<u32>,
+    pub voice: Option<bool>,
+}
 
 pub struct Service {
     state: Arc<AppState>,
@@ -33,6 +44,10 @@ pub struct Service {
     root: PathBuf,
     ready: Arc<AtomicBool>,
     net: Arc<NetStatus>,
+    /// 目录白名单；重拉时与原启动参数保持一致。
+    codes: Vec<String>,
+    /// 上次异常退出的两个数；正常启动为 `None`。
+    abnormal_exit: Option<crate::app::startup::AbnormalExit>,
 }
 
 impl Service {
@@ -44,6 +59,8 @@ impl Service {
         root: PathBuf,
         ready: Arc<AtomicBool>,
         net: Arc<NetStatus>,
+        codes: Vec<String>,
+        abnormal_exit: Option<crate::app::startup::AbnormalExit>,
     ) -> Arc<Self> {
         Arc::new(Self {
             state,
@@ -52,7 +69,44 @@ impl Service {
             root,
             ready,
             net,
+            codes,
+            abnormal_exit,
         })
+    }
+
+    /// 保存 key：写 `data/.env` 后立刻刷目录；无效 key 把刷新失败原样返回（PRD §16 一）。
+    pub fn set_api_key(&self, key: &str) -> Result<(), Vec<Problem>> {
+        let now = self.now();
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(vec![Problem::missing_at(now, "apiKey", "API Key 不能为空")]);
+        }
+        if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(vec![Problem::invalid_field_at(
+                now,
+                "apiKey",
+                "API Key 不能包含空白或控制字符",
+                Vec::new(),
+            )]);
+        }
+        crate::adapters::http::write_api_key(&self.root, key).map_err(|error| {
+            vec![Problem::storage_at(
+                now,
+                "写入 data/.env 失败",
+                Some(error.to_string()),
+            )]
+        })?;
+        self.refresh_catalog()
+    }
+
+    /// 手动重拉目录：与启动同一条 `CatalogStore::refresh`，只是 force。
+    pub fn refresh_catalog(&self) -> Result<(), Vec<Problem>> {
+        self.catalog.refresh(&self.codes, true, &self.state.log)
+    }
+
+    /// 认证暂停后的「继续」；状态机与事件都在 `Runner`。
+    pub fn resume_queue(&self) {
+        self.runner.resume();
     }
 
     fn now(&self) -> u64 {
@@ -289,7 +343,10 @@ impl Service {
             },
             "hasApiKey": crate::adapters::http::has_api_key(&self.root),
             "paused": paused,
-            "abnormalExit": Value::Null,
+            "abnormalExit": match &self.abnormal_exit {
+                Some(value) => serde_json::to_value(value).unwrap_or(Value::Null),
+                None => Value::Null,
+            },
         }))
     }
 
@@ -421,8 +478,7 @@ impl Service {
     ///
     /// 删除资格只看状态：占并发位的 `submitting/running/timeout` 一律拒绝，一个字节都不写。
     ///
-    /// 判定走 `view::actions`（plan §0.13），因此会顺带 stat 一次产物 —— `can_delete`
-    /// 本身不看文件，但动作只有一个计算点，多一次 stat 换掉「两份条件」。
+    /// 判定走 `view::actions`（plan §0.13），只读单字段，不在命令里组合条件。
     pub fn delete(&self, id: &str) -> Result<(), Problem> {
         let now = self.now();
         let record = self.state.load_one(id)?;
@@ -437,6 +493,419 @@ impl Service {
         }
         self.state.delete(id)
     }
+
+    /// 批量删除：占槽条目进 `skipped`，不算失败；真存储错误整批返回 `Problem`（plan §5.1）。
+    pub fn delete_tasks(&self, ids: &[String]) -> Result<(Vec<String>, Vec<String>), Problem> {
+        let now = self.now();
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        let mut deleted = Vec::new();
+        let mut skipped = Vec::new();
+
+        for id in ids {
+            let record = self.state.load_one(id)?;
+            if !view::actions(&record, &output_dir, now)?.can_delete {
+                skipped.push(id.clone());
+                continue;
+            }
+            self.state.delete(id)?;
+            deleted.push(id.clone());
+        }
+
+        Ok((deleted, skipped))
+    }
+
+    /// 修改一条待发：与入队共用 `prepare`，改在原位、不新增记录（PRD §7）。
+    ///
+    /// 入队时的 `TaskSnapshot` 不动（PRD §16 四：已在待发的按入队时的值跑）。
+    /// `Ok((None, problems))` = 输入校验没过、一个字节没写；资格拒绝走 `Err`。
+    pub fn update_draft(
+        &self,
+        id: &str,
+        wish: Wish,
+    ) -> Result<(Option<String>, Vec<Problem>), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_edit {
+            return Err(draft_only(now, &record, "编辑"));
+        }
+        let catalog = self
+            .catalog()
+            .ok_or_else(|| catalog_problem(now, "目录不可用，不能修改待发"))?;
+        let input = match prepare(&self.state, wish, &catalog) {
+            Ok(input) => input,
+            Err(problems) => return Ok((None, problems)),
+        };
+        let patch = RecordPatch {
+            expected_status: Some(TaskStatus::Draft),
+            prompt: Some(input.prompt),
+            model: Some(input.model),
+            resolution: Some(input.resolution),
+            ratio: input.ratio,
+            duration: Some(input.duration),
+            voice: Some(input.voice),
+            images: Some(input.images),
+            ..Default::default()
+        };
+        match self.state.patch(id, patch) {
+            Ok(Some(record)) => Ok((Some(record.id), Vec::new())),
+            Ok(None) => Err(not_draft_anymore(now, id)),
+            Err(problem) => Err(problem),
+        }
+    }
+
+    /// 复制一条待发：资格只看 `actions`，位置与 seq 由 `AppState::copy_draft` 负责。
+    pub fn copy_draft(&self, id: &str) -> Result<String, Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_edit {
+            return Err(draft_only(now, &record, "复制"));
+        }
+        Ok(self.state.copy_draft(id)?.id)
+    }
+
+    /// 重排待发：先按 `actions` 复核每条都能编辑，集合校验仍由 `AppState` 做。
+    pub fn reorder_drafts(&self, ids: &[String]) -> Result<(), Problem> {
+        let now = self.now();
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        let records = self.state.snapshot.load();
+        let by_id: HashMap<&str, &Arc<crate::domain::record::TaskRecord>> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+        for id in ids {
+            let Some(record) = by_id.get(id.as_str()).copied() else {
+                return Err(Problem::not_found_at(now, format!("任务 {id} 不存在")));
+            };
+            if !view::actions(record.as_ref(), &output_dir, now)?.can_edit {
+                return Err(draft_only(now, record.as_ref(), "排序"));
+            }
+        }
+        self.state.reorder_drafts(ids)
+    }
+
+    /// 批量改参数：逐条按 draft 校验并 patch；非 draft 或参数不合法进 `problems`，不自动改。
+    pub fn apply_draft_params(
+        &self,
+        ids: &[String],
+        params: &DraftParams,
+    ) -> (Vec<String>, Vec<Problem>) {
+        let now = self.now();
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        let Some(catalog) = self.catalog() else {
+            return (Vec::new(), vec![catalog_problem(now, "目录不可用，不能改参数")]);
+        };
+        let mut updated = Vec::new();
+        let mut problems = Vec::new();
+
+        for id in ids {
+            let record = match self.state.load_one(id) {
+                Ok(record) => record,
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
+            };
+            let actions = match view::actions(&record, &output_dir, now) {
+                Ok(actions) => actions,
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
+            };
+            if !actions.can_edit {
+                problems.push(draft_only(now, &record, "改参数"));
+                continue;
+            }
+
+            let model_code = params
+                .model
+                .clone()
+                .unwrap_or_else(|| record.model.clone())
+                .to_uppercase();
+            let Some(model) = find_model(&catalog, &model_code) else {
+                problems.push(with_task(
+                    Problem::invalid_at(now, format!("模型 {model_code} 不在目录里")),
+                    id,
+                ));
+                continue;
+            };
+
+            let resolution = params
+                .resolution
+                .clone()
+                .unwrap_or_else(|| record.resolution.clone());
+            let ratio = params.ratio.clone().or_else(|| record.ratio.clone());
+            let duration = params.duration.unwrap_or(record.duration);
+            let voice = params.voice.unwrap_or(record.voice);
+            // 校验用领域同一套 `collect`：不在这里另写「哪些值合法」。
+            let wish = Wish {
+                images: record.images.clone(),
+                model: Some(model_code.clone()),
+                resolution: Some(resolution.clone()),
+                ratio: ratio.clone().map(Ratio::Value).unwrap_or(Ratio::NotChosen),
+                duration: Some(duration),
+                prompt: Some(record.prompt.clone()),
+                voice: Some(voice),
+            };
+            let mut found = collect(&model, &wish, now);
+            if !found.is_empty() {
+                for problem in &mut found {
+                    problem.subject = Some(Subject::Task(id.clone()));
+                }
+                problems.append(&mut found);
+                continue;
+            }
+
+            let patch = RecordPatch {
+                expected_status: Some(TaskStatus::Draft),
+                model: (model_code != record.model).then(|| model_code.clone()),
+                resolution: (resolution != record.resolution).then(|| resolution.clone()),
+                ratio: match (&ratio, record.ratio.as_ref()) {
+                    (Some(next), Some(current)) if next != current => Some(next.clone()),
+                    (Some(next), None) => Some(next.clone()),
+                    _ => None,
+                },
+                duration: (duration != record.duration).then_some(duration),
+                voice: (voice != record.voice).then_some(voice),
+                ..Default::default()
+            };
+            if patch.model.is_none()
+                && patch.resolution.is_none()
+                && patch.ratio.is_none()
+                && patch.duration.is_none()
+                && patch.voice.is_none()
+            {
+                continue;
+            }
+
+            match self.state.patch(id, patch) {
+                Ok(Some(_)) => updated.push(id.clone()),
+                Ok(None) => problems.push(not_draft_anymore(now, id)),
+                Err(problem) => problems.push(problem),
+            }
+        }
+
+        (updated, problems)
+    }
+
+    /// 发布预估：与发布走同一个 `preflight`，算不出价 / 素材不在都整批拒。
+    pub fn quote_publish(&self, ids: &[String]) -> Result<(Option<u32>, Vec<Problem>), Problem> {
+        let now = self.now();
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        let catalog = self
+            .catalog()
+            .ok_or_else(|| catalog_problem(now, "目录不可用，算不出发布预估"))?;
+        let records = self.draft_records(ids, &output_dir, now)?;
+        if records.is_empty() {
+            return Err(Problem::invalid_at(now, "发布列表为空"));
+        }
+
+        // 价与闸门都只在 `preflight` 里算一次：预估和发布不会给出两个数。
+        let inputs = self.publish_inputs(&records, now);
+        match preflight(
+            &inputs,
+            &catalog,
+            &output_dir,
+            Subject::DraftOrder(0),
+            now,
+        ) {
+            Ok(total) => Ok((Some(total), Vec::new())),
+            Err(problems) => Ok((None, problems)),
+        }
+    }
+
+    /// 发布：资格与预估都由本层复核，迁移与进度由 `Runner::publish` 在后台做。
+    ///
+    /// 失败保留 `Vec<Problem>` 到命令边界：每条原因有自己的 `subject`，不在这里合成一条。
+    pub fn publish_drafts(&self, ids: &[String]) -> Result<String, Vec<Problem>> {
+        let now = self.now();
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        let Some(catalog) = self.catalog() else {
+            return Err(vec![catalog_problem(now, "目录不可用，不能发布")]);
+        };
+        let records = self
+            .draft_records(ids, &output_dir, now)
+            .map_err(|problem| vec![problem])?;
+        if records.is_empty() {
+            return Err(vec![Problem::invalid_at(now, "发布列表为空")]);
+        }
+
+        let inputs = self.publish_inputs(&records, now);
+        preflight(
+            &inputs,
+            &catalog,
+            &output_dir,
+            Subject::DraftOrder(0),
+            now,
+        )?;
+
+        self.runner.publish(ids.to_vec())
+    }
+
+    /// 重试 = 同一条记录回 `pending`（plan §0.4）；`can_retry` 为假一律拒绝，不写一个字节。
+    pub fn retry_task(&self, id: &str) -> Result<(), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_retry {
+            return Err(not_allowed(now, &record, "重试"));
+        }
+        let patch = RecordPatch {
+            status: Some(TaskStatus::Pending),
+            expected_status: Some(record.status),
+            clear: vec![Clear::TaskId, Clear::Seq, Clear::Error],
+            lost: Some(false),
+            attempt_count: Some(0),
+            upload_attempts: Some(0),
+            download_attempts: Some(0),
+            timeout_count: Some(0),
+            gone_count: Some(0),
+            busy_retries: Some(0),
+            ready_at: Some(now),
+            ..Default::default()
+        };
+        match self.state.patch(id, patch) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(state_changed(now, id)),
+            Err(problem) => Err(problem),
+        }
+    }
+
+    /// 手动下载：资格复核在 `Service`，落盘与「成功才写」在 `Runner::download_now`。
+    pub fn download_task(&self, id: &str) -> Result<(), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_download {
+            return Err(not_allowed(now, &record, "下载"));
+        }
+        self.runner.download_now(id)
+    }
+
+    /// 标记丢失：只改 `lost`，不动状态；资格同样只看 `actions`。
+    pub fn mark_task_lost(&self, id: &str) -> Result<(), Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        if !view::actions(&record, &output_dir, now)?.can_mark_lost {
+            return Err(not_allowed(now, &record, "标记为丢失"));
+        }
+        let patch = RecordPatch {
+            lost: Some(true),
+            expected_status: Some(record.status),
+            ..Default::default()
+        };
+        match self.state.patch(id, patch) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(state_changed(now, id)),
+            Err(problem) => Err(problem),
+        }
+    }
+
+    /// 「打开文件夹」要的绝对路径：第一条实际存在的产物。
+    pub fn reveal_target(&self, id: &str) -> Result<PathBuf, Problem> {
+        let now = self.now();
+        let record = self.state.load_one(id)?;
+        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
+        for file in &record.files {
+            let path = output_dir.join(&file.path);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+        Err(with_task(
+            Problem::not_found_at(now, "这条没有可打开的产物"),
+            id,
+        ))
+    }
+
+    /// 「打开输出目录」要的绝对路径。
+    pub fn output_dir(&self) -> PathBuf {
+        resolve_output(&self.root, &self.state.config.get().output_dir)
+    }
+
+    /// 发布的两条路径共用：每个 id 都必须是待发，否则整批拒绝。
+    fn draft_records(
+        &self,
+        ids: &[String],
+        output_dir: &Path,
+        now: u64,
+    ) -> Result<Vec<TaskRecord>, Problem> {
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            let record = self.state.load_one(id)?;
+            if !view::actions(&record, output_dir, now)?.can_edit {
+                return Err(draft_only(now, &record, "发布"));
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    /// 记录 → `preflight` 的输入；快照只是占位，`preflight` 不读它。
+    fn publish_inputs(&self, records: &[TaskRecord], now: u64) -> Vec<DraftInput> {
+        let config = self.state.config.get();
+        records
+            .iter()
+            .map(|record| DraftInput {
+                prompt: record.prompt.clone(),
+                model: record.model.clone(),
+                resolution: record.resolution.clone(),
+                ratio: record.ratio.clone(),
+                duration: record.duration,
+                voice: record.voice,
+                images: record.images.clone(),
+                snapshot: record
+                    .snapshot
+                    .clone()
+                    .unwrap_or_else(|| TaskSnapshot::from(&config, now)),
+            })
+            .collect()
+    }
+}
+
+/// 动作资格不足的单一形状：说清当前状态 + 哪个动作，带 task 主体。
+fn not_allowed(now: u64, record: &TaskRecord, verb: &str) -> Problem {
+    with_task(
+        Problem::invalid_at(
+            now,
+            format!("当前是「{}」，不能{verb}", row(record.status).label),
+        ),
+        &record.id,
+    )
+}
+
+/// CAS 落空（加载后状态刚变过）：提示刷新，不假装动作成功。
+fn state_changed(now: u64, id: &str) -> Problem {
+    with_task(
+        Problem::invalid_at(now, "这条状态刚变过，刷新后再试"),
+        id,
+    )
+}
+
+/// 资格拒绝的单一形状：带 task 主体，命令层映射成 `AppError`。
+fn draft_only(now: u64, record: &crate::domain::record::TaskRecord, verb: &str) -> Problem {
+    let mut problem = Problem::invalid_at(
+        now,
+        format!("只有待发能{verb}，当前是「{}」", row(record.status).label),
+    );
+    problem.subject = Some(Subject::Task(record.id.clone()));
+    problem
+}
+
+/// 给批量结果里的问题标上主体，界面才能定位到具体条目。
+fn with_task(mut problem: Problem, id: &str) -> Problem {
+    problem.subject = Some(Subject::Task(id.to_string()));
+    problem
+}
+
+fn not_draft_anymore(now: u64, id: &str) -> Problem {
+    with_task(
+        Problem::invalid_at(now, "这条已经不是待发了（可能已被发布或删除）"),
+        id,
+    )
 }
 
 impl Handler for Service {
@@ -745,7 +1214,7 @@ mod tests {
     use crate::app::catalog::CatalogStore;
     use crate::app::records::{Clear, DraftInput, RecordPatch};
     use crate::app::runner::Runner;
-    use crate::domain::record::TaskSnapshot;
+    use crate::domain::record::{FileEntry, TaskSnapshot};
     use crate::domain::status::TaskStatus;
 
     const LIVE: &str = include_str!("../../tests/fixtures/catalog/live-2026-12-02.json");
@@ -835,14 +1304,14 @@ mod tests {
         fs::create_dir_all(dir.path().join("logs")).unwrap();
         let log = LogSink::disabled();
         let clock = Arc::new(FakeClock::new(1_000, 0));
-        let codes = codes();
+        let whitelist = codes();
         let catalog = Arc::new(CatalogStore::new(
             dir.path(),
             Arc::new(CatalogFetch(catalog_body())),
             clock.clone(),
-            &codes,
+            &whitelist,
         ));
-        catalog.refresh(&codes, true, &log).unwrap();
+        catalog.refresh(&whitelist, true, &log).unwrap();
         let boot = crate::app::startup::boot_at(dir.path()).unwrap();
         let state = Arc::clone(&boot.state);
         let runner = Runner::new(
@@ -860,6 +1329,8 @@ mod tests {
             dir.path().to_path_buf(),
             ready,
             NetStatus::new(),
+            codes(),
+            None,
         );
         Harness {
             _dir: dir,
@@ -974,6 +1445,36 @@ mod tests {
     }
 
     #[test]
+    fn set_api_key_writes_and_flips_has_api_key() {
+        let harness = harness();
+        assert_eq!(harness.service.ui_state().unwrap()["hasApiKey"], false);
+
+        harness.service.set_api_key("  sk-test  ").unwrap();
+
+        assert_eq!(harness.service.ui_state().unwrap()["hasApiKey"], true);
+        let text = fs::read_to_string(harness._dir.path().join("data/.env")).unwrap();
+        assert!(
+            text.contains("LINKFOX_API_KEY=sk-test"),
+            "写前 trim: {text}"
+        );
+    }
+
+    #[test]
+    fn set_api_key_rejects_blank_without_writing() {
+        let harness = harness();
+
+        let problems = harness.service.set_api_key("   ").unwrap_err();
+
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.field.as_deref() == Some("apiKey")),
+            "{problems:?}"
+        );
+        assert!(!harness._dir.path().join("data/.env").exists());
+    }
+
+    #[test]
     fn inspect_assets_reports_missing_file() {
         let harness = harness();
         let (specs, problems) = harness
@@ -1037,13 +1538,13 @@ mod tests {
         fs::create_dir_all(dir.path().join("data")).unwrap();
         fs::create_dir_all(dir.path().join("logs")).unwrap();
         let clock = Arc::new(FakeClock::new(1_000, 0));
-        let codes = codes();
+        let whitelist = codes();
         // 不 refresh：目录缓存为 None，等同于「ready=true 但目录还没刷新好」。
         let catalog = Arc::new(CatalogStore::new(
             dir.path(),
             Arc::new(CatalogFetch(catalog_body())),
             clock,
-            &codes,
+            &whitelist,
         ));
         let boot = crate::app::startup::boot_at(dir.path()).unwrap();
         let state = Arc::clone(&boot.state);
@@ -1061,6 +1562,8 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(AtomicBool::new(true)),
             NetStatus::new(),
+            codes(),
+            None,
         );
 
         for endpoint in [Endpoint::Drafts, Endpoint::Tasks] {
@@ -1266,6 +1769,463 @@ mod tests {
         assert_eq!(problem.subject, Some(Subject::Task(id.clone())));
         assert_eq!(fs::read(record_file(&harness, &id)).unwrap(), before);
         assert_eq!(harness.state.snapshot.load().len(), 1);
+    }
+
+    #[test]
+    fn update_draft_rewrites_in_place() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        let mut wish = wish_from(&valid_body(&harness, 1));
+        wish.prompt = Some("改过的提示词".into());
+
+        let (saved, problems) = harness.service.update_draft(&id, wish).unwrap();
+
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(saved.as_deref(), Some(id.as_str()));
+        let record = harness.state.load_one(&id).unwrap();
+        assert_eq!(record.prompt, "改过的提示词");
+        assert_eq!(record.status, TaskStatus::Draft);
+        assert_eq!(record.seq, Some(0), "修改不改顺序");
+        assert_eq!(harness.state.snapshot.load().len(), 1, "修改不新增记录");
+    }
+
+    #[test]
+    fn update_draft_keeps_enqueue_snapshot() {
+        let harness = harness();
+        let mut enqueued = TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000);
+        enqueued.max_attempts = 7;
+        let id = harness
+            .state
+            .create_draft(DraftInput {
+                prompt: "镜头推进".into(),
+                model: "SEED_MINI".into(),
+                resolution: "720P".into(),
+                ratio: Some("9:16".into()),
+                duration: 5,
+                voice: false,
+                images: Vec::new(),
+                snapshot: enqueued,
+            })
+            .unwrap()
+            .id;
+
+        let (_, problems) = harness
+            .service
+            .update_draft(&id, wish_from(&valid_body(&harness, 1)))
+            .unwrap();
+
+        assert!(problems.is_empty(), "{problems:?}");
+        let record = harness.state.load_one(&id).unwrap();
+        assert_eq!(
+            record.snapshot.unwrap().max_attempts,
+            7,
+            "已在待发的按入队时的值跑（PRD §16 四）"
+        );
+    }
+
+    #[test]
+    fn update_draft_refuses_non_draft_without_writing() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        advance(&harness, &id, TaskStatus::Pending);
+        let before = fs::read(record_file(&harness, &id)).unwrap();
+
+        let problem = harness
+            .service
+            .update_draft(&id, wish_from(&valid_body(&harness, 1)))
+            .unwrap_err();
+
+        assert!(
+            problem.message.contains("只有待发能编辑"),
+            "实际: {}",
+            problem.message
+        );
+        assert_eq!(problem.subject, Some(Subject::Task(id.clone())));
+        assert_eq!(fs::read(record_file(&harness, &id)).unwrap(), before);
+    }
+
+    #[test]
+    fn copy_draft_lands_next_to_source_and_refuses_non_draft() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+
+        let copy_id = harness.service.copy_draft(&id).unwrap();
+
+        assert_ne!(copy_id, id);
+        let drafts = harness.service.ui_state().unwrap()["drafts"].clone();
+        let ids: Vec<&str> = drafts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|draft| draft["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![id.as_str(), copy_id.as_str()]);
+
+        advance(&harness, &id, TaskStatus::Submitting);
+        let problem = harness.service.copy_draft(&id).unwrap_err();
+        assert!(
+            problem.message.contains("只有待发能复制"),
+            "实际: {}",
+            problem.message
+        );
+    }
+
+    #[test]
+    fn reorder_drafts_moves_to_top_without_adding() {
+        let harness = harness();
+        let first = draft_without_images(&harness);
+        let second = draft_without_images(&harness);
+        let third = draft_without_images(&harness);
+
+        harness
+            .service
+            .reorder_drafts(&[third.clone(), first.clone(), second.clone()])
+            .unwrap();
+
+        let drafts = harness.service.ui_state().unwrap()["drafts"].clone();
+        let ids: Vec<&str> = drafts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|draft| draft["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![third.as_str(), first.as_str(), second.as_str()]);
+        assert_eq!(harness.state.snapshot.load().len(), 3, "排序不产生新记录");
+    }
+
+    #[test]
+    fn reorder_drafts_rejects_incomplete_list_without_writing() {
+        let harness = harness();
+        let first = draft_without_images(&harness);
+        let _second = draft_without_images(&harness);
+        let before = fs::read(record_file(&harness, &first)).unwrap();
+
+        let problem = harness
+            .service
+            .reorder_drafts(&[first.clone()])
+            .unwrap_err();
+
+        assert!(problem.message.contains("待发共 2 条"), "实际: {}", problem.message);
+        assert_eq!(fs::read(record_file(&harness, &first)).unwrap(), before);
+    }
+
+    #[test]
+    fn apply_draft_params_patches_drafts_and_reports_non_drafts() {
+        let harness = harness();
+        let draft = draft_without_images(&harness);
+        let running = draft_without_images(&harness);
+        advance(&harness, &running, TaskStatus::Submitting);
+
+        let (updated, problems) = harness.service.apply_draft_params(
+            &[draft.clone(), running.clone()],
+            &DraftParams {
+                resolution: Some("1080P".into()),
+                duration: Some(10),
+                voice: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(updated, vec![draft.clone()]);
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].message.contains("只有待发能改参数"),
+            "实际: {}",
+            problems[0].message
+        );
+        assert_eq!(problems[0].subject, Some(Subject::Task(running)));
+
+        let record = harness.state.load_one(&draft).unwrap();
+        assert_eq!(record.resolution, "1080P");
+        assert_eq!(record.duration, 10);
+        assert!(record.voice);
+        assert_eq!(record.seq, Some(0), "改参数不改顺序");
+    }
+
+    #[test]
+    fn apply_draft_params_rejects_unsupported_value() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        let before = fs::read(record_file(&harness, &id)).unwrap();
+
+        let (updated, problems) = harness.service.apply_draft_params(
+            &[id.clone()],
+            &DraftParams {
+                resolution: Some("4K".into()),
+                ..Default::default()
+            },
+        );
+
+        assert!(updated.is_empty());
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].message.contains("不支持分辨率 4K"),
+            "实际: {}",
+            problems[0].message
+        );
+        assert_eq!(problems[0].subject, Some(Subject::Task(id.clone())));
+        assert_eq!(fs::read(record_file(&harness, &id)).unwrap(), before);
+    }
+
+    #[test]
+    fn delete_tasks_skips_holds_slot_and_deletes_the_rest() {
+        let harness = harness();
+        let draft = draft_without_images(&harness);
+        let running = draft_without_images(&harness);
+        advance(&harness, &running, TaskStatus::Submitting);
+
+        let (deleted, skipped) = harness
+            .service
+            .delete_tasks(&[draft.clone(), running.clone()])
+            .unwrap();
+
+        assert_eq!(deleted, vec![draft.clone()]);
+        assert_eq!(skipped, vec![running.clone()]);
+        assert!(!record_file(&harness, &draft).exists());
+        assert!(record_file(&harness, &running).exists(), "占槽的条目不能被删");
+    }
+
+    #[test]
+    fn quote_publish_sums_the_same_price_as_quote() {
+        let harness = harness();
+        let (ids, problems) = harness.service.create_tasks(vec![
+            wish_from(&valid_body(&harness, 1)),
+            wish_from(&valid_body(&harness, 1)),
+        ]);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let (total, problems) = harness.service.quote_publish(&ids).unwrap();
+
+        assert!(problems.is_empty(), "{problems:?}");
+        let (unit, problems) = harness.service.quote(wish_from(&valid_body(&harness, 1)));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(total, Some(unit.unwrap() * 2), "发布预估 = 单条价 × 条数");
+    }
+
+    #[test]
+    fn quote_publish_rejects_missing_material() {
+        let harness = harness();
+        let wish = wish_from(&valid_body(&harness, 1));
+        let path = match &wish.images[0].source {
+            Source::Local(path) => path.clone(),
+            _ => panic!("测试素材必须是本地文件"),
+        };
+        let (ids, problems) = harness.service.create_tasks(vec![wish]);
+        assert!(problems.is_empty(), "{problems:?}");
+        fs::remove_file(path).unwrap();
+
+        let (total, problems) = harness.service.quote_publish(&ids).unwrap();
+
+        assert!(total.is_none());
+        assert!(
+            problems.iter().any(|problem| problem.message.contains("找不到")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn publish_moves_drafts_to_pending_and_clears_progress() {
+        let harness = harness();
+        let (ids, problems) = harness.service.create_tasks(vec![
+            wish_from(&valid_body(&harness, 1)),
+            wish_from(&valid_body(&harness, 1)),
+        ]);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let batch_id = harness.service.publish_drafts(&ids).unwrap();
+
+        assert_eq!(batch_id.len(), 8);
+        let records = harness.state.snapshot.load();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.status == TaskStatus::Pending)
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| record.batch_id.as_deref() == Some(batch_id.as_str()))
+        );
+        assert!(
+            harness.service.runner.publish_progress().is_none(),
+            "批次结束必须清空进度"
+        );
+        assert!(
+            harness.service.ui_state().unwrap()["drafts"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "发布后待发清空"
+        );
+    }
+
+    #[test]
+    fn publish_rejects_unpriced_batch_without_writing() {
+        let harness = harness();
+        let id = harness
+            .state
+            .create_draft(DraftInput {
+                prompt: "缺价".into(),
+                model: "NO_PRICE".into(),
+                resolution: "720P".into(),
+                ratio: Some("9:16".into()),
+                duration: 5,
+                voice: false,
+                images: Vec::new(),
+                snapshot: TaskSnapshot::from(&crate::domain::config::Config::default(), 1_000),
+            })
+            .unwrap()
+            .id;
+        let before = fs::read(record_file(&harness, &id)).unwrap();
+
+        let problems = harness.service.publish_drafts(&[id.clone()]).unwrap_err();
+
+        assert!(
+            problems.iter().any(|problem| problem.message.contains("价格")),
+            "实际: {problems:?}"
+        );
+        assert_eq!(fs::read(record_file(&harness, &id)).unwrap(), before);
+        assert_eq!(
+            harness.state.load_one(&id).unwrap().status,
+            TaskStatus::Draft,
+            "整批拒绝时一个字节都不写"
+        );
+    }
+
+    #[test]
+    fn publish_rejects_non_draft_and_empty_list() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        advance(&harness, &id, TaskStatus::Pending);
+
+        let problems = harness.service.publish_drafts(&[id]).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.message.contains("只有待发能发布")),
+            "实际: {problems:?}"
+        );
+
+        let problems = harness.service.publish_drafts(&[]).unwrap_err();
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.message.contains("发布列表为空")),
+            "实际: {problems:?}"
+        );
+    }
+
+    fn output_path(harness: &Harness, relative: &str) -> std::path::PathBuf {
+        crate::adapters::root::resolve_output(
+            harness._dir.path(),
+            &harness.state.config.get().output_dir,
+        )
+        .join(relative)
+    }
+
+    /// 把一条待发推到 Done；`relative` 是记录里的产物路径，文件本身由调用方决定造不造。
+    fn mark_done(harness: &Harness, id: &str, relative: &str) {
+        advance(harness, id, TaskStatus::Submitting);
+        harness
+            .state
+            .patch(
+                id,
+                RecordPatch {
+                    status: Some(TaskStatus::Running),
+                    expected_status: Some(TaskStatus::Submitting),
+                    task_id: Some("2127604932748652544".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("Submitting → Running");
+        harness
+            .state
+            .patch(
+                id,
+                RecordPatch {
+                    status: Some(TaskStatus::Done),
+                    expected_status: Some(TaskStatus::Running),
+                    files: Some(vec![FileEntry {
+                        path: relative.into(),
+                        name: "x.mp4".into(),
+                        bytes: 3,
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .expect("Running → Done");
+    }
+
+    #[test]
+    fn retry_refuses_done_while_file_is_present() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        mark_done(&harness, &id, "2026-12-02/x.mp4");
+        let path = output_path(&harness, "2026-12-02/x.mp4");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"mp4").unwrap();
+        let before = fs::read(record_file(&harness, &id)).unwrap();
+
+        let problem = harness.service.retry_task(&id).unwrap_err();
+
+        assert!(
+            problem.message.contains("不能重试"),
+            "实际: {}",
+            problem.message
+        );
+        assert_eq!(fs::read(record_file(&harness, &id)).unwrap(), before);
+    }
+
+    #[test]
+    fn retry_pulls_done_without_file_back_to_pending() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        mark_done(&harness, &id, "2026-12-02/x.mp4");
+        let before = harness.state.clock.wall_ms();
+
+        harness.service.retry_task(&id).unwrap();
+
+        let record = harness.state.load_one(&id).unwrap();
+        assert_eq!(record.status, TaskStatus::Pending);
+        assert!(record.task_id.is_none());
+        assert!(record.seq.is_none());
+        assert!(record.ready_at >= before, "立刻可提交");
+        assert_eq!(record.attempt_count, 0);
+        assert_eq!(record.download_attempts, 0);
+    }
+
+    #[test]
+    fn mark_lost_requires_missing_video() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        advance(&harness, &id, TaskStatus::Submitting);
+
+        let problem = harness.service.mark_task_lost(&id).unwrap_err();
+        assert!(
+            problem.message.contains("不能标记为丢失"),
+            "实际: {}",
+            problem.message
+        );
+
+        let done = draft_without_images(&harness);
+        mark_done(&harness, &done, "2026-12-02/y.mp4");
+        harness.service.mark_task_lost(&done).unwrap();
+        let record = harness.state.load_one(&done).unwrap();
+        assert!(record.lost);
+        assert_eq!(record.status, TaskStatus::Done, "标记丢失不改状态");
+    }
+
+    #[test]
+    fn download_refuses_record_without_missing_video() {
+        let harness = harness();
+        let id = draft_without_images(&harness);
+        advance(&harness, &id, TaskStatus::Pending);
+
+        let problem = harness.service.download_task(&id).unwrap_err();
+
+        assert!(problem.message.contains("不能下载"), "实际: {}", problem.message);
     }
 
     #[test]
