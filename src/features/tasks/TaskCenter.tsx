@@ -1,19 +1,18 @@
 import { useEffect, useState } from "react";
 import {
   Archive,
+  Copy,
   Download,
   FolderOpen,
   Pencil,
   Play,
   RotateCcw,
   Trash2,
-  TriangleAlert,
 } from "lucide-react";
 import {
   assetUrl,
   deleteTasks,
   downloadTask,
-  markTaskLost,
   retryTask,
   revealTask,
   saveTaskToLibrary,
@@ -108,6 +107,16 @@ export function TaskCenter({
     } finally {
       setBusy(false);
       refresh();
+    }
+  };
+
+  // 复制提示词：剪贴板写失败要明确报错，不能静默当成功。
+  const copyPrompt = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.push("已复制提示词", "success");
+    } catch {
+      toast.push("复制失败", "error");
     }
   };
 
@@ -212,7 +221,18 @@ export function TaskCenter({
                     <span className="truncate">
                       {task.modelName} · {task.resolution} · {task.duration}s
                     </span>
-                    <span className="shrink-0 font-mono">{task.id}</span>
+                    <span className="flex shrink-0 items-center gap-0.5">
+                      <span className="font-mono">{task.id}</span>
+                      <Button
+                        variant="icon"
+                        size="sm"
+                        className="h-5 w-5"
+                        icon={<Copy size={12} />}
+                        onClick={() => void copyPrompt(task.prompt)}
+                      >
+                        复制提示词
+                      </Button>
+                    </span>
                   </div>
 
                   {open ? (
@@ -225,7 +245,6 @@ export function TaskCenter({
                         {task.images.length} 张图 · 比例 {task.ratio ?? "默认"} · 语音{" "}
                         {task.voice ? "开" : "关"}
                       </span>
-                      {task.lost ? <span className="text-[var(--color-danger)]">已标记丢失</span> : null}
                       {task.error ? (
                         <span className="text-[var(--color-danger)]">{task.error.message}</span>
                       ) : null}
@@ -289,22 +308,6 @@ export function TaskCenter({
                         onClick={() => setRetryId(task.id)}
                       >
                         重试
-                      </Button>
-                    ) : null}
-                    {task.actions.canMarkLost ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        disabled={busy}
-                        icon={<TriangleAlert size={13} />}
-                        onClick={() =>
-                          void run(async () => {
-                            await markTaskLost(task.id);
-                            toast.push("已标记丢失", "success");
-                          })
-                        }
-                      >
-                        标记丢失
                       </Button>
                     ) : null}
                     {task.actions.canSaveToLibrary ? (

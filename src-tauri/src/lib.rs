@@ -153,7 +153,6 @@ pub fn run() {
             commands::drafts::publish_drafts,
             commands::tasks::retry_task,
             commands::tasks::download_task,
-            commands::tasks::mark_task_lost,
             commands::tasks::reveal_task,
             commands::tasks::open_output_dir,
             commands::settings::set_api_key,

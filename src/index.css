@@ -9,12 +9,53 @@
   --color-muted: #6e6e73;
   --color-faint: #8e8e93;
   --color-line: rgba(0, 0, 0, 0.07);
+  --color-line-strong: rgba(0, 0, 0, 0.12);
   --color-primary: #007aff;
   --color-primary-hover: #0066d6;
+  --color-primary-soft: rgba(0, 122, 255, 0.08);
   --color-danger: #ff3b30;
+  --color-warning: #a35a00;
+  --color-warning-soft: rgba(255, 159, 10, 0.12);
+
+  /* 三档字号：说明 / 表单标签 / 正文。组件里不再写 text-[11.5px] 这类一次性数值。 */
+  --text-caption: 11.5px;
+  --text-caption--line-height: 16px;
+  --text-label: 12px;
+  --text-label--line-height: 16px;
+  --text-body: 13px;
+  --text-body--line-height: 20px;
 
   --radius-card: 12px;
-  --radius-control: 10px;
+  --radius-control: 8px;
+}
+
+/* 时长滑块的唯一外观：细轨道 + 主色圆点。进度填充由调用方按百分比给背景。 */
+@layer components {
+  .slider {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--color-line-strong);
+    outline: none;
+  }
+
+  .slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--color-primary);
+    border: 2px solid #fff;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+    cursor: pointer;
+  }
+
+  .slider:disabled::-webkit-slider-thumb {
+    background: var(--color-faint);
+    cursor: not-allowed;
+  }
 }
 
 @layer base {

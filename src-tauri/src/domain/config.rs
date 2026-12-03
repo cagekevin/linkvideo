@@ -284,11 +284,13 @@ pub fn converge_defaults(
         }
     }
 
-    if !model.durations.contains(&next.duration) {
+    let (min_duration, max_duration) = model.duration_range();
+    if next.duration < min_duration || next.duration > max_duration {
+        // 越界时回到最短档（PRD §默认参数），不是贴到边界。
         let fallback = if model.durations.contains(&5) {
             5
         } else {
-            *model.durations.iter().min().unwrap_or(&0)
+            min_duration
         };
         hints.push(format!(
             "你选的模型不支持 {}s，已换成 {fallback}s",

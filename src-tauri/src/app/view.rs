@@ -194,7 +194,6 @@ fn actions_json(actions: &Actions) -> Value {
         "canSaveToLibrary": actions.can_save_to_library,
         "canDownload": actions.can_download,
         "canRetry": actions.can_retry,
-        "canMarkLost": actions.can_mark_lost,
     })
 }
 

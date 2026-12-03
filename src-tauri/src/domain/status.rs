@@ -73,7 +73,6 @@ pub struct Actions {
     pub can_save_to_library: bool,
     pub can_download: bool,
     pub can_retry: bool,
-    pub can_mark_lost: bool,
 }
 
 fn expects_video(status: TaskStatus) -> bool {
@@ -105,7 +104,6 @@ pub fn actions(record: &TaskRecord, files_present: bool, _now: u64) -> Actions {
         can_save_to_library: has_file,
         can_download: missing_video && record.task_id.is_some(),
         can_retry: missing_video,
-        can_mark_lost: missing_video,
     }
 }
 
@@ -421,7 +419,6 @@ mod tests {
         assert!(with_file.can_delete);
         assert!(!with_file.can_download);
         assert!(!with_file.can_retry);
-        assert!(!with_file.can_mark_lost);
 
         let missing_file = actions(
             &record(TaskStatus::Done, Some("2127604932748652544")),
@@ -430,7 +427,6 @@ mod tests {
         );
         assert!(missing_file.can_download);
         assert!(missing_file.can_retry);
-        assert!(missing_file.can_mark_lost);
         assert!(!missing_file.can_play);
 
         let failed_without_task = actions(&record(TaskStatus::Failed, None), false, 0);

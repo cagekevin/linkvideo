@@ -773,26 +773,6 @@ impl Service {
         self.runner.download_now(id)
     }
 
-    /// 标记丢失：只改 `lost`，不动状态；资格同样只看 `actions`。
-    pub fn mark_task_lost(&self, id: &str) -> Result<(), Problem> {
-        let now = self.now();
-        let record = self.state.load_one(id)?;
-        let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
-        if !view::actions(&record, &output_dir, now)?.can_mark_lost {
-            return Err(not_allowed(now, &record, "标记为丢失"));
-        }
-        let patch = RecordPatch {
-            lost: Some(true),
-            expected_status: Some(record.status),
-            ..Default::default()
-        };
-        match self.state.patch(id, patch) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(state_changed(now, id)),
-            Err(problem) => Err(problem),
-        }
-    }
-
     /// 「打开文件夹」要的绝对路径：第一条实际存在的产物。
     pub fn reveal_target(&self, id: &str) -> Result<PathBuf, Problem> {
         let now = self.now();
@@ -2610,27 +2590,6 @@ mod tests {
         assert!(record.ready_at >= before, "立刻可提交");
         assert_eq!(record.attempt_count, 0);
         assert_eq!(record.download_attempts, 0);
-    }
-
-    #[test]
-    fn mark_lost_requires_missing_video() {
-        let harness = harness();
-        let id = draft_without_images(&harness);
-        advance(&harness, &id, TaskStatus::Submitting);
-
-        let problem = harness.service.mark_task_lost(&id).unwrap_err();
-        assert!(
-            problem.message.contains("不能标记为丢失"),
-            "实际: {}",
-            problem.message
-        );
-
-        let done = draft_without_images(&harness);
-        mark_done(&harness, &done, "2026-12-02/y.mp4");
-        harness.service.mark_task_lost(&done).unwrap();
-        let record = harness.state.load_one(&done).unwrap();
-        assert!(record.lost);
-        assert_eq!(record.status, TaskStatus::Done, "标记丢失不改状态");
     }
 
     #[test]

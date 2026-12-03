@@ -31,6 +31,17 @@ pub struct Model {
     pub pricing: Pricing,
 }
 
+impl Model {
+    /// 时长是连续区间，不是枚举：上游价格表按秒逐档覆盖，`durations` 只是推荐档位，
+    /// 取首尾做边界。空列表按 0..=0 处理（目录解析已挡掉空时长，这里只兜底）。
+    pub fn duration_range(&self) -> (u32, u32) {
+        match (self.durations.iter().min(), self.durations.iter().max()) {
+            (Some(min), Some(max)) => (*min, *max),
+            _ => (0, 0),
+        }
+    }
+}
+
 /// 白名单里一个模型的两态；不可用原因是可直接显示的文案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelEntry {

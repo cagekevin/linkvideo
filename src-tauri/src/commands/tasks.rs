@@ -42,18 +42,6 @@ pub async fn download_task(
 }
 
 #[tauri::command]
-pub async fn mark_task_lost(
-    handles: State<'_, AppHandles>,
-    id: String,
-) -> Result<Value, AppError> {
-    blocking(&handles, move |service| {
-        service.mark_task_lost(&id).map_err(AppError::from)?;
-        Ok(json!({}))
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn reveal_task(
     app: tauri::AppHandle,
     handles: State<'_, AppHandles>,

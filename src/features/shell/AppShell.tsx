@@ -308,11 +308,6 @@ export function AppShell() {
 
         <div ref={rightRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
           <section className="flex min-h-0 shrink-0 flex-col" style={{ height: editorHeight }}>
-            <div className="flex h-9 shrink-0 items-center gap-2 border-b border-black/[0.06] px-3">
-              <span className="text-[11.5px] font-medium tracking-wide text-[var(--color-faint)]">
-                {seedTask ? "编辑区 · 从任务载入" : editingId ? "编辑区 · 修改待发" : batchIds ? "编辑区 · 批量改参数" : "编辑区"}
-              </span>
-            </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               {error ? (
                 <EmptyState

@@ -41,7 +41,6 @@ function task(status: string, submittedAt: number | null, stateSinceWall = 0): T
       canSaveToLibrary: false,
       canDownload: false,
       canRetry: false,
-      canMarkLost: false,
     },
   };
 }

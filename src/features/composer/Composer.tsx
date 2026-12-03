@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Bookmark, Check, ClipboardPaste, Images, Plus } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Bookmark, Check, ChevronDown, ChevronUp, Ellipsis, Images, Plus } from "lucide-react";
 import {
   applyDraftParams,
   createTasks,
@@ -14,21 +14,21 @@ import {
 } from "../../api";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
-import { CONTROL_CLASS, Field } from "../../components/ui/Field";
+import { CONTROL_CLASS } from "../../components/ui/Field";
 import { useToast } from "../../components/ui/Toast";
 import { ImageGrid } from "../../components/media/ImageGrid";
-import { insertReference, parse, removeImage } from "../../lib/prompt";
-import { formatBytes } from "../../lib/format";
+import { insertReference, removeImage } from "../../lib/prompt";
 import { useWindowDrop } from "../../hooks/useWindowDrop";
 import { useAssetIntake } from "./useAssetIntake";
 import { initialParams, useParams } from "./useParams";
 import { useQuote } from "./useQuote";
 
 /**
- * 编辑区：素材槽 + 提示词 + 参数 + 单价 + 加入待发。
+ * 编辑区：素材 + 提示词 + 参数，底栏一行收口。
  *
  * 校验与算价都来自 Rust：`quote` 返回 `points` 与 `problems`，界面只渲染。
  * 素材入口（粘贴）在 `useAssetIntake`，报价防抖在 `useQuote`。
+ * 版面只有三层：素材行（固定 64）、提示词（吃掉剩余高度）、底栏（固定一行）。
  */
 
 /** 编辑区此刻的参数：导入提示词清单要用它（PRD：不是设置里的默认值）。 */
@@ -68,32 +68,18 @@ export type ComposerProps = {
   onSavePreset: () => void;
 };
 
-/** 引用预览：只负责显示；越界的红色提示与 Rust 的 `problems` 同源规则。 */
-function PromptPreview({ prompt, imageCount }: { prompt: string; imageCount: number }) {
-  const references = parse(prompt).filter((chunk) => chunk.type === "ref");
-  if (references.length === 0) return null;
+/** 底栏里的行内参数：标签在左，控件吃掉该格剩余宽度。 */
+function InlineParam({ label, width, children }: { label: string; width: number; children: ReactNode }) {
   return (
-    <div className="mt-1 flex flex-wrap items-center gap-1">
-      {references.map((chunk, position) =>
-        chunk.type === "ref" ? (
-          <span
-            key={`${chunk.index}-${position}`}
-            className={`rounded-[6px] px-1.5 py-0.5 text-[11px] ${
-              chunk.index < 1 || chunk.index > imageCount
-                ? "bg-[#ff3b30]/10 text-[var(--color-danger)]"
-                : "bg-black/[0.05] text-[var(--color-muted)]"
-            }`}
-          >
-            图 {chunk.index}
-          </span>
-        ) : null,
-      )}
-    </div>
+    <label
+      className="flex min-w-0 items-center gap-1.5 text-caption text-[var(--color-muted)]"
+      style={{ width }}
+    >
+      <span className="shrink-0">{label}</span>
+      {children}
+    </label>
   );
 }
-
-
-
 
 export function Composer({
   state,
@@ -148,6 +134,20 @@ export function Composer({
   // 目录里不可用的模型也要能显示原因，所以模型下拉读的是 `models` 而不是 `available`。
   const modelHint = options.available ? undefined : "该模型当前不可用";
 
+  // 时长是连续区间：上游价格表按秒逐档覆盖，`durations` 只取首尾当范围。
+  const durationMin = options.durations.length > 0 ? Math.min(...options.durations) : 0;
+  const durationMax = options.durations.length > 0 ? Math.max(...options.durations) : 0;
+  const durationPercent =
+    durationMax > durationMin ? ((duration - durationMin) / (durationMax - durationMin)) * 100 : 0;
+  const stepDuration = (delta: number) => {
+    setParam("duration", Math.min(durationMax, Math.max(durationMin, duration + delta)));
+  };
+  // 刻度是标尺：档位少时全标，多了只标最小值 / 数值中点 / 最大值。
+  const durationTicks =
+    options.durations.length <= 6
+      ? options.durations
+      : [durationMin, Math.round((durationMin + durationMax) / 2), durationMax];
+
   // 批量模式只改参数，素材与提示词各条保留原值。
   const wish: Wish | null =
     !isBatch && model && resolution && duration > 0
@@ -156,6 +156,12 @@ export function Composer({
 
   const { points, problems, pending } = useQuote(wish);
   const shownProblems = problems.length > 0 ? problems : intakeProblems;
+
+  // 「必填」类（kind = missing）不常驻显示：按钮已经灰着，红字只是噪音。
+  // 超限、越界、格式错照常显示；提交判据仍读原始 `shownProblems`，不因隐藏而放宽。
+  const visibleProblems = shownProblems.filter((problem) => problem.kind !== "missing");
+  const promptError = visibleProblems.find((problem) => problem.field === "prompt")?.message;
+  const otherProblems = visibleProblems.filter((problem) => problem.field !== "prompt");
 
   const onModelChange = async (code: string) => {
     setHints([]);
@@ -182,7 +188,8 @@ export function Composer({
     [addSpecs],
   );
 
-  const { onPasteImage } = useAssetIntake(addSpecs);
+  // 粘贴的唯一入口是窗口级 Cmd/Ctrl+V（焦点不在输入框时），不再额外放一个按钮。
+  useAssetIntake(addSpecs);
 
   const pickFiles = async () => {
     const picked = await pickImages();
@@ -291,13 +298,11 @@ export function Composer({
   };
 
   return (
-    <div
-      ref={composerRef}
-      className="mx-auto flex w-full max-w-[720px] flex-col gap-3 px-4 py-4"
-    >
+    <div ref={composerRef} className="flex h-full w-full flex-col gap-2 p-2">
       {batch || editing ? (
-        <div className="flex items-center justify-between gap-2 rounded-[10px] bg-[var(--color-primary)]/[0.06] px-3 py-1.5">
-          <span className="text-[11.5px] text-[var(--color-muted)]">
+        <div className="flex shrink-0 items-center justify-between gap-2 rounded-[var(--radius-control)] bg-[var(--color-primary-soft)] px-2.5 py-1">
+          <span className="flex min-w-0 items-center gap-1.5 text-caption text-[var(--color-ink)]">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-primary)]" />
             {batch ? (
               <>正在批量改选中的 {batch.length} 条的参数</>
             ) : (
@@ -311,62 +316,129 @@ export function Composer({
           </Button>
         </div>
       ) : null}
-      <div className="flex items-center gap-2">
-        <Button variant="secondary" size="sm" onClick={onOpenLibrary} icon={<Images size={13} />}>
-          素材库
-        </Button>
-        <Button variant="secondary" size="sm" onClick={onOpenPresets} icon={<Bookmark size={13} />}>
-          预设
-        </Button>
-        {isBatch ? null : (
-          <Button variant="ghost" size="sm" className="ml-auto" onClick={onSavePreset}>
-            存为预设
-          </Button>
-        )}
-      </div>
 
-      <Card className="flex flex-col gap-3 p-3">
+      <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {isBatch ? null : (
-          <Field label="素材" hint="点击槽位把图片引用插到提示词；拖入或粘贴也可加图。">
-            <ImageGrid
-              images={images}
-              onRemove={removeAt}
-              onInsert={insertAt}
-              onPick={() => void pickFiles()}
-              disabled={busy}
-            />
-          </Field>
+          <div className="flex shrink-0 items-start gap-2 px-3 pt-3">
+            <div className="min-w-0 flex-1">
+              <ImageGrid
+                images={images}
+                onRemove={removeAt}
+                onInsert={insertAt}
+                onPick={() => void pickFiles()}
+                disabled={busy}
+              />
+            </div>
+            <div className="flex shrink-0 items-center">
+              <Button variant="ghost" size="sm" onClick={onOpenLibrary} icon={<Images size={13} />}>
+                素材库
+              </Button>
+              <Button variant="ghost" size="sm" onClick={onOpenPresets} icon={<Bookmark size={13} />}>
+                预设
+              </Button>
+              <Button
+                variant="icon"
+                size="sm"
+                onClick={onSavePreset}
+                title="存为预设"
+                icon={<Ellipsis size={15} />}
+              >
+                存为预设
+              </Button>
+            </div>
+          </div>
         )}
 
         {isBatch ? null : (
-          <Field
-            label="提示词"
-            error={shownProblems.find((item) => item.field === "prompt")?.message}
-          >
+          <div className="flex min-h-0 flex-1 flex-col gap-1 px-3 py-2">
             <textarea
               ref={promptRef}
               value={prompt}
-              rows={4}
-              placeholder="用 [img=N] 引用第 N 张图，例如：商品主体是 [img=N]"
+              placeholder="用 [img=N] 引用第 N 张图，例如：商品主体是 [img=1]"
               onChange={(event) => setPrompt(event.target.value)}
               onSelect={(event) => {
                 caret.current = event.currentTarget.selectionStart;
               }}
-              className={`${CONTROL_CLASS} resize-none leading-[19px]`}
+              className="min-h-[96px] w-full flex-1 resize-none border-0 bg-transparent p-0 text-body leading-[22px] text-[var(--color-ink)] placeholder:text-[var(--color-faint)] focus:outline-none focus-visible:outline-none"
             />
-            <PromptPreview prompt={prompt} imageCount={images.length} />
-          </Field>
+            {promptError ? (
+              <p className="shrink-0 text-caption text-[var(--color-danger)]">{promptError}</p>
+            ) : null}
+          </div>
         )}
 
-        <div className="flex flex-wrap items-end gap-2">
-          <Field
-            label="模型"
-            hint={modelHint}
-          >
+        {otherProblems.length > 0 ? (
+          <div className="flex shrink-0 flex-col gap-0.5 px-3 pb-1">
+            {otherProblems.map((problem) => (
+              <span key={problem.message} className="text-caption text-[var(--color-danger)]">
+                {problem.message}
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        {hints.length > 0 ? (
+          <ul className="flex shrink-0 flex-col gap-0.5 px-3 pb-1 text-caption text-[var(--color-warning)]">
+            {hints.map((hint) => (
+              <li key={hint}>· {hint}</li>
+            ))}
+          </ul>
+        ) : null}
+
+        <div className="flex shrink-0 flex-col gap-1.5 border-t border-[var(--color-line)] px-3 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-caption text-[var(--color-muted)]">拖动选择时长</span>
+            <div className="flex items-stretch overflow-hidden rounded-[6px] border border-[var(--color-line-strong)] bg-white">
+              <span className="flex min-w-[56px] items-center justify-center px-2 text-label text-[var(--color-ink)]">
+                {duration} 秒
+              </span>
+              <div className="flex flex-col border-l border-[var(--color-line)]">
+                <button
+                  type="button"
+                  onClick={() => stepDuration(-1)}
+                  disabled={duration <= durationMin}
+                  className="flex h-3.5 w-6 items-center justify-center text-[var(--color-muted)] hover:bg-black/[0.04] disabled:opacity-30"
+                >
+                  <ChevronUp size={11} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepDuration(1)}
+                  disabled={duration >= durationMax}
+                  className="flex h-3.5 w-6 items-center justify-center border-t border-[var(--color-line)] text-[var(--color-muted)] hover:bg-black/[0.04] disabled:opacity-30"
+                >
+                  <ChevronDown size={11} />
+                </button>
+              </div>
+            </div>
+          </div>
+          <input
+            type="range"
+            min={durationMin}
+            max={durationMax}
+            step={1}
+            value={duration}
+            disabled={durationMax <= durationMin}
+            onChange={(event) => setParam("duration", Number(event.target.value))}
+            className="slider w-full"
+            style={{
+              background: `linear-gradient(to right, var(--color-primary) ${durationPercent}%, var(--color-line-strong) ${durationPercent}%)`,
+            }}
+          />
+          <div className="flex justify-between text-[10px] leading-[14px] text-[var(--color-faint)]">
+            {durationTicks.map((item) => (
+              <span key={item}>{item}</span>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[var(--color-line)] px-3 py-2">
+          <InlineParam label="模型" width={168}>
             <select
               value={model}
               onChange={(event) => void onModelChange(event.target.value)}
-              className={`${CONTROL_CLASS} min-w-[180px]`}
+              title={modelHint}
+              className={`${CONTROL_CLASS} min-w-0 flex-1`}
             >
               {models.map((item) => (
                 <option key={item.code} value={item.code} disabled={!item.available}>
@@ -375,116 +447,62 @@ export function Composer({
                 </option>
               ))}
             </select>
-          </Field>
+          </InlineParam>
 
-          <Field label="分辨率">
+          <InlineParam label="分辨率" width={120}>
             <select
               value={resolution}
               onChange={(event) => setParam("resolution", event.target.value)}
-              className={`${CONTROL_CLASS} min-w-[92px]`}
+              className={`${CONTROL_CLASS} min-w-0 flex-1`}
             >
-              {(options.resolutions).map((item) => (
+              {options.resolutions.map((item) => (
                 <option key={item} value={item}>
                   {item}
                 </option>
               ))}
             </select>
-          </Field>
+          </InlineParam>
 
-          <Field label="比例">
+          <InlineParam label="比例" width={100}>
             <select
               value={ratio ?? ""}
               onChange={(event) => setParam("ratio", event.target.value || null)}
-              className={`${CONTROL_CLASS} min-w-[84px]`}
+              className={`${CONTROL_CLASS} min-w-0 flex-1`}
             >
-              {(options.ratios).map((item) => (
+              {options.ratios.map((item) => (
                 <option key={item} value={item}>
                   {item}
                 </option>
               ))}
             </select>
-          </Field>
+          </InlineParam>
 
-          <Field label="时长">
-            <select
-              value={duration}
-              onChange={(event) => setParam("duration", Number(event.target.value))}
-              className={`${CONTROL_CLASS} min-w-[72px]`}
-            >
-              {(options.durations).map((item) => (
-                <option key={item} value={item}>
-                  {item}s
-                </option>
-              ))}
-            </select>
-          </Field>
-
-          <label className="flex h-8 items-center gap-1.5 text-[12px] text-[var(--color-muted)]">
+          <label className="flex shrink-0 items-center gap-1 text-caption text-[var(--color-muted)]">
             <input
               type="checkbox"
               checked={voice}
               disabled={!options.hasVoice}
               onChange={(event) => setParam("voice", event.target.checked)}
+              className="h-3.5 w-3.5 accent-[var(--color-primary)]"
             />
             语音
           </label>
-        </div>
 
-        {hints.length > 0 ? (
-          <ul className="flex flex-col gap-0.5 text-[11.5px] text-[#a35a00]">
-            {hints.map((hint) => (
-              <li key={hint}>· {hint}</li>
-            ))}
-          </ul>
-        ) : null}
-
-        <div className="flex items-center justify-between gap-3 border-t border-black/[0.06] pt-2.5">
-          <div className="flex min-w-0 flex-col gap-1">
-            {isBatch ? null : (
-              <span className="text-[12px] text-[var(--color-muted)]">
-                单价 {pending ? "…" : points == null ? "价格未知" : `${points} 点`}
-                {images.length > 0 ? (
-                  <span className="ml-2 text-[11px] text-[var(--color-faint)]">
-                    素材合计{" "}
-                    {formatBytes(images.reduce((sum, spec) => sum + (spec.sizeAtAdmit ?? 0), 0))}
-                  </span>
-                ) : null}
+          <Button
+            variant="primary"
+            className="ml-auto"
+            disabled={!canSubmit}
+            onClick={() => void submit()}
+            icon={isBatch || editing ? <Check size={14} /> : <Plus size={14} />}
+          >
+            {isBatch ? "应用到选中" : editing ? "保存修改" : "加入待发"}
+            {isBatch || editing ? null : (
+              <span className="flex items-center gap-1.5 tabular-nums opacity-80">
+                <span className="h-3 w-px bg-white/40" />
+                {pending ? "…" : points == null ? "价格未知" : `${points} 点`}
               </span>
             )}
-            {shownProblems.some((problem) => problem.field !== "prompt") ? (
-              <div className="flex max-h-24 flex-col gap-0.5 overflow-y-auto">
-                {shownProblems
-                  .filter((problem) => problem.field !== "prompt")
-                  .map((problem) => (
-                    <span
-                      key={problem.message}
-                      className="text-[11.5px] text-[var(--color-danger)]"
-                    >
-                      {problem.message}
-                    </span>
-                  ))}
-              </div>
-            ) : null}
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {isBatch ? null : (
-              <Button
-                variant="ghost"
-                onClick={() => void onPasteImage()}
-                icon={<ClipboardPaste size={13} />}
-              >
-                粘贴图片
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              disabled={!canSubmit}
-              onClick={() => void submit()}
-              icon={isBatch || editing ? <Check size={14} /> : <Plus size={14} />}
-            >
-              {isBatch ? "应用到选中" : editing ? "保存修改" : "加入待发"}
-            </Button>
-          </div>
+          </Button>
         </div>
       </Card>
     </div>

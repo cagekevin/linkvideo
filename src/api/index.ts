@@ -19,7 +19,6 @@ export {
   listLibrary,
   listPresets,
   loadExample,
-  markTaskLost,
   openOutputDir,
   pasteImage,
   previewRequest,

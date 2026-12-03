@@ -103,10 +103,6 @@ export function downloadTask(id: string): Promise<Record<string, never>> {
   return invoke("download_task", { id });
 }
 
-export function markTaskLost(id: string): Promise<Record<string, never>> {
-  return invoke("mark_task_lost", { id });
-}
-
 export function revealTask(id: string): Promise<Record<string, never>> {
   return invoke("reveal_task", { id });
 }

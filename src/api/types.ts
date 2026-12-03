@@ -51,7 +51,6 @@ export type Actions = {
   canSaveToLibrary: boolean;
   canDownload: boolean;
   canRetry: boolean;
-  canMarkLost: boolean;
 };
 
 export type SpecSource =

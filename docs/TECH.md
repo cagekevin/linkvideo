@@ -340,7 +340,6 @@ pub struct Actions {
     pub can_save_to_library: bool,
     pub can_download: bool,
     pub can_retry: bool,
-    pub can_mark_lost: bool,
 }
 
 pub fn actions(record: &TaskRecord, files_present: bool, now: u64) -> Actions { ... }
@@ -4388,7 +4387,7 @@ npm run tauri build          # 打包
 | `state` | `get_state` |
 | `composer` | `inspect_assets` / `paste_image` / `quote` / `converge_params` / `create_tasks` / `preview_request` / `load_example` |
 | `drafts` | `update_draft` / `copy_draft` / `reorder_drafts` / `apply_draft_params` / `delete_tasks` / `quote_publish` / `publish_drafts` |
-| `tasks` | `retry_task` / `download_task` / `mark_task_lost` / `reveal_task` / `open_output_dir` |
+| `tasks` | `retry_task` / `download_task` / `reveal_task` / `open_output_dir` |
 | `settings` | `set_api_key` / `refresh_catalog` / `resume_queue` / `update_settings` |
 | `library` | `list_library` / `library_thumbs` / `add_to_library` / `delete_library_item` / `save_task_to_library` / `clear_thumb_cache` |
 | `presets` | `list_presets` / `save_preset` / `delete_preset` / `apply_preset` |

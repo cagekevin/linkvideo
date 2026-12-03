@@ -153,7 +153,8 @@ fn filter_duration(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Prob
     match wish.duration {
         None => problems.push(Problem::missing_at(now, FIELD_DURATION, "没选时长")),
         Some(value) => {
-            if !model.durations.contains(&value) {
+            let (min, max) = model.duration_range();
+            if value < min || value > max {
                 let allowed = model
                     .durations
                     .iter()
@@ -162,7 +163,7 @@ fn filter_duration(model: &Model, wish: &Wish, now: u64, problems: &mut Vec<Prob
                 problems.push(Problem::invalid_field_at(
                     now,
                     FIELD_DURATION,
-                    format!("{} 不支持时长 {value}s", model.name),
+                    format!("{} 的时长范围是 {min}–{max}s，你给了 {value}s", model.name),
                     allowed,
                 ));
             }
