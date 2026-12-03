@@ -419,13 +419,13 @@ impl Service {
 
     /// 单删唯一入口（P4 命令用；P3 不开 HTTP 删除端点）。
     ///
-    /// 删除资格只看状态：占并发位的 `submitting/running/timeout` 一律拒绝，
-    /// 一个字节都不写。不 stat 产物文件 —— 文件在不在不影响能不能删。
+    /// 删除资格只看状态：占并发位的 `submitting/running/timeout` 一律拒绝，一个字节都不写。
+    ///
+    /// 判定走 `view::actions`（plan §0.13），因此会顺带 stat 一次产物 —— `can_delete`
+    /// 本身不看文件，但动作只有一个计算点，多一次 stat 换掉「两份条件」。
     pub fn delete(&self, id: &str) -> Result<(), Problem> {
         let now = self.now();
         let record = self.state.load_one(id)?;
-        // `can_delete` 只看状态；动作判定统一走 `view::actions`（plan §0.13），
-        // 代价是单条任务多一次 stat，换来「只有一个计算点」。
         let output_dir = resolve_output(&self.root, &self.state.config.get().output_dir);
         if !view::actions(&record, &output_dir, now)?.can_delete {
             let mut problem = Problem::invalid_at(

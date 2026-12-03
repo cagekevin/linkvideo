@@ -119,6 +119,8 @@ domain ◀── app ──▶ adapters
 - 超过几十毫秒的命令（`import`、`plan`、`publish`、`recover`）必须 `spawn_blocking` 或后台队列后立即返回。违反时：`commands/` 里出现同步跑网络/磁盘循环的命令体。
 - Rust 领域不依赖 Tauri / HTTP / fs。违反时：`domain/` 出现 `use tauri::`、`reqwest` 或 `std::fs`。
 - 适配器不反向依赖应用层。违反时：`adapters/` 出现 `use crate::app` 或 `use crate::domain`。
+- 适配器要回调应用层时只走端口：`adapters` 定义窄 trait（`OnlineListener`），实现与装配在 `startup::finish`。违反时：`adapters/` 里出现 `Event`、`Service`、`AppState` 的名字；或同一件事有两个实现类（例如第二个「谁把翻转转成事件」的地方）。
+- 动作只有一个计算点：`app::view::actions`。违反时：`app` / `commands` 里出现 `can_*` 组合判断，或 `domain::status::actions` 在 `view.rs` 之外被调用。
 
 ### 地基不变量（2026-12-02 加固后）
 

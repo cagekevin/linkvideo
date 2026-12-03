@@ -64,7 +64,7 @@ link-video 是一个桌面应用：Tauri 2 外壳 + React/Vite 前端（TypeScri
 
 只有当测试的期望值来自独立于代码的来源（需求、验收标准、成文契约或领域规则，并在实现之前写下），这个测试才值得维护。从实现反推出来的测试只是复述代码，什么也抓不到。
 
-测试边界：Rust 纯逻辑写单测；React 只测组件行为和纯函数；跨层调用不在前端 mock 里断言，必须走真实 Tauri 窗口。
+测试边界：Rust 纯逻辑写单测；前端**只测纯函数**（`src/lib/*.ts` 这类「输入 → 输出」的解析、格式化、估算），组件、渲染、样式、DOM 一律不写测试 —— 那些用 `npm run tauri dev` 走窗口验。跨层调用不在前端 mock 里断言，必须走真实 Tauri 窗口。别为「界面上有没有这个按钮」写测试：它复述 JSX，改一次布局就红一次，抓不到任何回归。
 
 Rust 测试的临时目录固定在 `src-tauri/target/test-tmp`（`adapters::test_support::TempDir`），不读系统 `%TEMP%` / `$TMPDIR`。测试不得依赖目录 ACL 或完整性级别；Windows 上也不要为跑测试去改机器设置。
 

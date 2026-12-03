@@ -423,6 +423,8 @@ pub fn can_transition(from: TaskStatus, to: TaskStatus) -> bool {
 
 **动作不进状态表。** `actions(record, files_present, now)` 从事实算：本地文件在不在、有没有 `task_id`、是不是终态。状态表只回答「这条记录现在是什么」，不回答「用户能点什么」。
 
+**动作只有一个计算点**：`app::view::actions(record, output_dir, now)` 自己 stat 后转交 `domain::status::actions`。`view()` 输出 `actions` 走它（用已算出的 present，不二次 stat），`Service` 的写命令复核也走它。`app` / `commands` 里不许出现 `can_*` 的组合判断 —— 拼法一分叉，`can_play` 就会在界面为真、在命令里为假。
+
 **单条删除按 `holds_slot` 拦。** `submitting / running / timeout` 占着并发位：删掉记录会让 `slots_in_use` 立刻少一格，而上游那条还在跑、还在扣点，实际并发超过设定值。所以 `can_delete = !holds_slot`，单删与 P5 批量用同一个判据。`running` 不是唯一要拦的——`submitting` 阶段 `task_id` 还没落盘，删了连凭据都不剩；`timeout` 上游仍在跑且 `job = Recheck` 在跟进。
 
 `match` 穷尽 —— 加状态编译器直接报错。
@@ -1512,6 +1514,24 @@ pub enum Event {
 ```
 
 `#[serde(rename_all = "camelCase")]` 放在 enum 上只改 variant，不改字段；`PublishProgress` / `PublishDone` 的 `batch_id` 必须单独写 `rename = "batchId"`。P0 的 `create_drafts` 成功/部分成功后发一次 `BulkChanged`，不逐条发 `Changed`。
+
+**通道与 payload（P4）**：`lib.rs` 的 `TauriSink` 是唯一映射点，一个 variant 只发一条通道。
+
+| Event | 通道 | payload |
+|---|---|---|
+| `Changed` | `task:changed` | `{ type, id }` —— **不带 `status`**，界面拿不到业务值就不会自己推动作 |
+| `Deleted` | `task:deleted` | `{ type, id }` |
+| `BulkChanged` | `task:bulk_changed` | `{ type }` |
+| `PublishProgress` | `publish:progress` | `{ type, batchId, done, total }` |
+| `PublishDone` | `publish:done` | `{ type, batchId }` |
+| `Paused` | `queue:paused` | `{ type, reason }` |
+| `Resumed` | `queue:resumed` | `{ type }` |
+| `StorageFailed` | `queue:storage_failed` | `{ type, problem }` |
+| `OnlineChanged` | `net:online_changed` | `{ type, online }` |
+
+事件只当失效通知：界面收到任何一条都重拉 `get_state`（`publish:progress` 也一样，进度真值在 `Runner::Core.publish`，见 §5.2）。窗口就绪前的事件丢弃，挂载时的 `get_state` 补齐。
+
+**发布进度的真源是 `Runner::Core.publish`** —— 受理时写 `done = 0 / total = n`，每成功迁移一条 `+1`，`PublishDone` 后清空；`UiState.publish` 读它。界面不累计 `done`，否则进度真值会长到前端。
 
 | 情况 | 合并成 |
 |---|---|

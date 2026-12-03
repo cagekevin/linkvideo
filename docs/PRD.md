@@ -1520,6 +1520,9 @@ Authorization: Bearer <token>
 | `tasks[].status` | 机器名：`draft` / `pending` / `submitting` / `running` / `timeout` / `unresolved` / `download_failed` / `done` / `no_artifact` / `failed` / `expired` |
 | `tasks[].files[].path` | **相对输出目录**，如 `2026-12-01/a3f9c1e2.mp4` |
 | `tasks[].files[].present` | 文件现在还在不在 |
+| `tasks[].files[].absPath` | 绝对路径，供播放器与「打开文件夹」用；`path` 为空时为 `null` |
+| `tasks[].timeoutCount` | 累计超时次数。**判断「是否超过时」看它，不看 `status`**：超时后回到生成中会重置 `stateSinceWall` |
+| `tasks[].actions` | 这条现在能做什么：`canPlay` / `canOpenFolder` / `canLoadIntoEditor` / `canSaveToLibrary` / `canDownload` / `canRetry` / `canMarkLost` / `canDelete` / `canEdit`。界面只渲染，不自己按状态推 |
 | `tasks[].unitCost` | 最后一次尝试的单价 |
 | `tasks[].spent` | 这条累计花了多少（重试会累加） |
 

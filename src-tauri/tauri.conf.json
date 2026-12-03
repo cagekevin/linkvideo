@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "tauri-app",
+  "productName": "link-video",
   "version": "0.1.0",
   "identifier": "com.cagekevin.linkvideo",
   "build": {
@@ -20,7 +20,11 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["$APPDATA/**", "$HOME/Library/Application Support/link-video/**"]
+      }
     }
   },
   "bundle": {
