@@ -109,10 +109,6 @@ mod tests {
         assert_eq!(config.max_attempts, 3);
         assert_eq!(config.download_retries, 3);
         assert_eq!(config.rate_limit_alert_hours, 6);
-        assert_eq!(
-            config.models,
-            vec!["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"]
-        );
         assert_eq!(config.defaults.model, "GEMINI_OMNI_FLASH_1_1");
         assert_eq!(config.defaults.resolution, "720P");
         assert_eq!(config.defaults.ratio.as_deref(), Some("9:16"));
@@ -134,10 +130,10 @@ mod tests {
     #[test]
     fn config_partial_edit_uses_defaults() {
         let (dir, _) = store();
-        write_config(&dir, r#"{"models":["SEED_MINI"]}"#);
+        write_config(&dir, r#"{"notifyOnFinish":false}"#);
         let config = ConfigStore::load(dir.path()).unwrap().get();
 
-        assert_eq!(config.models, vec!["SEED_MINI"]);
+        assert!(!config.notify_on_finish);
         assert_eq!(config.concurrency, 10);
         assert_eq!(config.defaults.resolution, "720P");
         assert_eq!(config.sound_on_finish, SoundOnFinish::Off);
@@ -170,6 +166,10 @@ mod tests {
         write_config(&dir, r#"{"concurreny":2}"#);
         let error = ConfigStore::load(dir.path()).err().unwrap();
         assert!(error.message.contains("unknown field") || error.message.contains("concurreny"));
+
+        write_config(&dir, r#"{"models":["SEED_MINI"]}"#);
+        let error = ConfigStore::load(dir.path()).err().unwrap();
+        assert!(error.message.contains("models"), "{}", error.message);
     }
 
     #[test]

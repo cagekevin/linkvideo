@@ -1,12 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
-import {
-  inspectAssets,
-  pickImages,
-  type PresetView,
-  type Problem,
-  type Spec,
-} from "../../api";
+import { type PresetView, type Problem, type Spec } from "../../api";
 import { ImageGrid } from "../../components/media/ImageGrid";
 import { Thumb } from "../../components/media/Thumb";
 import { Button } from "../../components/ui/Button";
@@ -14,8 +8,8 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { CONTROL_CLASS, Field } from "../../components/ui/Field";
 import { ConfirmFooter, Modal } from "../../components/ui/Modal";
 import { useToast } from "../../components/ui/Toast";
-import { useAssetIntake } from "../../hooks/useAssetIntake";
-import { useWindowDrop } from "../../hooks/useWindowDrop";
+import { useImageIntake } from "../../hooks/useImageIntake";
+import { moveItem } from "../../lib/intake";
 import { usePresets } from "./usePresets";
 
 /**
@@ -83,19 +77,12 @@ export function PresetsPanel({
     [toast],
   );
 
-  const addPaths = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
-      const { specs, problems } = await inspectAssets(paths);
-      addSpecs(specs, problems);
-    },
-    [addSpecs],
-  );
-
-  // 与编辑区同一条链路：粘贴、拖入、文件框最后都落到 `addSpecs`。
+  // 与编辑区同一条链路：文件框、粘贴、拖入最后都落到 `addSpecs`。
   // 只在弹窗打开时参与抢粘贴 —— 关着的时候编辑区说了算。
-  useAssetIntake(addSpecs, open);
-  useWindowDrop(editingRef, (paths) => void addPaths(paths));
+  const { onPick, onPasteInText } = useImageIntake(addSpecs, {
+    enabled: open,
+    dropTarget: editingRef,
+  });
 
   // 打开时读一次清单。
   useEffect(() => {
@@ -134,11 +121,6 @@ export function PresetsPanel({
       return;
     }
     void usePreset(preset);
-  };
-
-  const addImages = async () => {
-    if (!editing) return;
-    await addPaths(await pickImages());
   };
 
   const saveEditing = async () => {
@@ -206,15 +188,7 @@ export function PresetsPanel({
     >
       {editing ? (
         <div ref={editingRef} className="flex flex-col gap-3 pr-1">
-          <Field label="名字" hint="留空时用正文首行前 16 字">
-            <input
-              className={CONTROL_CLASS}
-              value={editing.name}
-              onChange={(event) => setEditing({ ...editing, name: event.target.value })}
-              placeholder="开箱视频"
-            />
-          </Field>
-          <Field label="素材" hint="点「加图」、直接粘贴（⌘V）或拖进来；跟提示词一起存，套用时缺的会跳过">
+          <Field label="素材" hint="点「加图」、粘贴（⌘V）或拖进来；拖动缩略图可排序，跟提示词一起存">
             <ImageGrid
               images={editing.images}
               onRemove={(index) =>
@@ -223,7 +197,12 @@ export function PresetsPanel({
                   images: editing.images.filter((_, position) => position !== index),
                 })
               }
-              onPick={() => void addImages()}
+              onReorder={(from, to) =>
+                setEditing((current) =>
+                  current ? { ...current, images: moveItem(current.images, from, to) } : current,
+                )
+              }
+              onPick={() => void onPick()}
               disabled={busy}
             />
           </Field>
@@ -232,7 +211,16 @@ export function PresetsPanel({
               className={`${CONTROL_CLASS} min-h-[120px] resize-y`}
               value={editing.text}
               onChange={(event) => setEditing({ ...editing, text: event.target.value })}
+              onPaste={onPasteInText}
               placeholder="镜头缓慢推进，人物转头看镜头，自然光"
+            />
+          </Field>
+          <Field label="名字" hint="留空时用正文首行前 16 字">
+            <input
+              className={CONTROL_CLASS}
+              value={editing.name}
+              onChange={(event) => setEditing({ ...editing, name: event.target.value })}
+              placeholder="开箱视频"
             />
           </Field>
         </div>

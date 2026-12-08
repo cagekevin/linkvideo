@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::adapters::http::NetStatus;
 use crate::adapters::local_http::{Endpoint, Handler, LocalRequest, LocalResponse};
+use crate::adapters::transfer::{ImportLimits, ReadError};
 use crate::adapters::root::{resolve_output, thumbs as thumbs_dir};
 use crate::app::catalog::CatalogStore;
 use crate::app::enqueue::prepare;
@@ -28,7 +29,7 @@ use crate::domain::problem::{Problem, ProblemKind, Subject};
 use crate::domain::record::{TaskRecord, TaskSnapshot};
 use crate::domain::spec::{MediaKind, Source, Spec};
 use crate::domain::status::{TaskStatus, row};
-use crate::domain::transfer::{Format, Params};
+use crate::domain::transfer::{Format, MAX_IMPORT_BYTES, MAX_IMPORT_LINES, Params};
 use crate::domain::validate::{Plan, Ratio, Wish, canonical_ratio, collect};
 
 /// 批量改参数的输入：`None` = 这一项不动（不写默认值）。
@@ -48,8 +49,6 @@ pub struct Service {
     root: PathBuf,
     ready: Arc<AtomicBool>,
     net: Arc<NetStatus>,
-    /// 目录白名单；重拉时与原启动参数保持一致。
-    codes: Vec<String>,
     /// 上次异常退出的两个数；正常启动为 `None`。
     abnormal_exit: Option<crate::app::startup::AbnormalExit>,
     /// 本机脚本接口状态：`(running, 未运行的原因)`，会话态、不落盘。
@@ -66,7 +65,6 @@ impl Service {
         root: PathBuf,
         ready: Arc<AtomicBool>,
         net: Arc<NetStatus>,
-        codes: Vec<String>,
         abnormal_exit: Option<crate::app::startup::AbnormalExit>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -76,7 +74,6 @@ impl Service {
             root,
             ready,
             net,
-            codes,
             abnormal_exit,
             local_http: Mutex::new((false, "未启动".to_string())),
         })
@@ -109,7 +106,7 @@ impl Service {
 
     /// 手动重拉目录：与启动同一条 `CatalogStore::refresh`，只是 force。
     pub fn refresh_catalog(&self) -> Result<(), Vec<Problem>> {
-        self.catalog.refresh(&self.codes, true, &self.state.log)
+        self.catalog.refresh(true, &self.state.log)
     }
 
     /// 认证暂停后的「继续」；状态机与事件都在 `Runner`。
@@ -1173,7 +1170,21 @@ impl Service {
     ) -> Result<(Vec<String>, Format, Vec<Problem>), Problem> {
         let now = self.now();
         let path = PathBuf::from(path);
-        let lines = crate::adapters::transfer::read_lines(&path, now)?;
+        let limits = ImportLimits {
+            max_bytes: MAX_IMPORT_BYTES,
+            max_lines: MAX_IMPORT_LINES,
+        };
+        let lines = crate::adapters::transfer::read_lines(&path, &limits).map_err(|error| {
+            match error {
+                ReadError::Storage { message, detail } => {
+                    Problem::storage_at(now, message, Some(detail))
+                }
+                ReadError::TooLarge { message } => Problem {
+                    kind: ProblemKind::TooLarge,
+                    ..Problem::invalid_at(now, message)
+                },
+            }
+        })?;
         let base = path
             .parent()
             .map(|parent| parent.to_path_buf())
@@ -1856,8 +1867,23 @@ mod tests {
         state: Arc<AppState>,
     }
 
-    fn codes() -> Vec<String> {
-        vec!["SEED_MINI".into(), "NO_PRICE".into()]
+    fn locals() -> Vec<crate::domain::catalog::LocalModel> {
+        use crate::domain::catalog::default_local_models;
+        let mut models: Vec<crate::domain::catalog::LocalModel> = default_local_models()
+            .models
+            .into_iter()
+            .filter(|model| model.code == "SEED_MINI")
+            .collect();
+        models.push(crate::domain::catalog::LocalModel {
+            code: "NO_PRICE".into(),
+            name: "No Price".into(),
+            resolutions: vec!["720P".into(), "1080P".into()],
+            ratios: vec!["9:16".into()],
+            durations: vec![5],
+            max_images: 9,
+            has_voice: true,
+        });
+        models
     }
 
     fn catalog_body() -> String {
@@ -1883,14 +1909,14 @@ mod tests {
         fs::create_dir_all(dir.path().join("logs")).unwrap();
         let log = LogSink::disabled();
         let clock = Arc::new(FakeClock::new(1_000, 0));
-        let whitelist = codes();
+        let local_models = locals();
         let catalog = Arc::new(CatalogStore::new(
             dir.path(),
             Arc::new(CatalogFetch(catalog_body())),
             clock.clone(),
-            &whitelist,
+            &local_models,
         ));
-        catalog.refresh(&whitelist, true, &log).unwrap();
+        catalog.refresh(true, &log).unwrap();
         let boot = crate::app::startup::boot_at(dir.path()).unwrap();
         let state = Arc::clone(&boot.state);
         let runner = Runner::new(
@@ -1908,7 +1934,6 @@ mod tests {
             dir.path().to_path_buf(),
             ready,
             NetStatus::new(),
-            codes(),
             None,
         );
         Harness {
@@ -2126,13 +2151,13 @@ mod tests {
         fs::create_dir_all(dir.path().join("data")).unwrap();
         fs::create_dir_all(dir.path().join("logs")).unwrap();
         let clock = Arc::new(FakeClock::new(1_000, 0));
-        let whitelist = codes();
+        let local_models = locals();
         // 不 refresh：目录缓存为 None，等同于「ready=true 但目录还没刷新好」。
         let catalog = Arc::new(CatalogStore::new(
             dir.path(),
             Arc::new(CatalogFetch(catalog_body())),
             clock,
-            &whitelist,
+            &local_models,
         ));
         let boot = crate::app::startup::boot_at(dir.path()).unwrap();
         let state = Arc::clone(&boot.state);
@@ -2150,7 +2175,6 @@ mod tests {
             dir.path().to_path_buf(),
             Arc::new(AtomicBool::new(true)),
             NetStatus::new(),
-            codes(),
             None,
         );
 

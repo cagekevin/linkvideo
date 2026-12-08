@@ -3128,7 +3128,7 @@ export default function App() {
               <pre className="p-3.5 rounded-xl bg-[#F5F5F7] border border-black/[0.07] text-[11.5px] font-mono text-[#1D1D1F] leading-relaxed overflow-x-auto select-text">
 {`link-video 0.1.0 · macOS 15.1 (Apple Silicon) · 运行 3 小时 12 分
 API Key: ${config.apiKey ? config.apiKey.slice(0, 7) + '****（有效）' : '未配置'}
-本机 HTTP: 127.0.0.1:17863 (Bearer Token 已就绪)
+本机 HTTP: 127.0.0.1:17864 (Bearer Token 已就绪)
 模型目录: 4 个可用，缓存 2 分钟前
 
 队列: ${queueCounts.total} 条 · ${queueCounts.running} 在跑 · ${queueCounts.queued} 排队 · ${queueCounts.finished} 已结束 · 已花约 ${queueCounts.spentTotal} 点

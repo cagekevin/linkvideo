@@ -3,8 +3,6 @@ import { Bookmark, Check, ChevronDown, ChevronUp, Ellipsis, Images, Plus } from 
 import {
   applyDraftParams,
   createTasks,
-  inspectAssets,
-  pickImages,
   updateDraft,
   type Problem,
   type Spec,
@@ -17,9 +15,8 @@ import { Card } from "../../components/ui/Card";
 import { CONTROL_CLASS } from "../../components/ui/Field";
 import { useToast } from "../../components/ui/Toast";
 import { ImageGrid } from "../../components/media/ImageGrid";
-import { insertReference, removeImage } from "../../lib/prompt";
-import { useWindowDrop } from "../../hooks/useWindowDrop";
-import { useAssetIntake } from "../../hooks/useAssetIntake";
+import { insertReference, removeImage, reorderImages } from "../../lib/prompt";
+import { useImageIntake } from "../../hooks/useImageIntake";
 import { initialParams, useParams } from "./useParams";
 import { useQuote } from "./useQuote";
 
@@ -183,27 +180,17 @@ export function Composer({
     setIntakeProblems(found);
   }, []);
 
-  const addPaths = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
-      // 不过滤扩展名：能不能用由 Rust 的 `admit` 判（plan 09 §0.1）。
-      // 前端自己筛会把「拖错了」变成静默丢弃，比报错更坏。
-      const response = await inspectAssets(paths);
-      addSpecs(response.specs, response.problems);
-    },
-    [addSpecs],
-  );
+  // 文件框 / 粘贴 / 拖入三条入口共用这一个汇合点；扩展名交给 Rust `admit` 判。
+  const { onPick, onPasteInText } = useImageIntake(addSpecs, {
+    enabled: intakeEnabled,
+    dropTarget: composerRef,
+  });
 
-  // 粘贴的唯一入口是窗口级 Cmd/Ctrl+V（焦点不在输入框时），不再额外放一个按钮。
-  useAssetIntake(addSpecs, intakeEnabled);
-
-  const pickFiles = async () => {
-    const picked = await pickImages();
-    if (picked.length === 0) return;
-    await addPaths(picked);
+  const reorderAt = (from: number, to: number) => {
+    const next = reorderImages(prompt, images, from, to);
+    setPrompt(next.text);
+    setImages(next.images);
   };
-
-  useWindowDrop(composerRef, addPaths);
 
   // 编辑区是参数的唯一持有者；外层只在导入那一刻读一次。
   useEffect(() => {
@@ -331,7 +318,8 @@ export function Composer({
                 images={images}
                 onRemove={removeAt}
                 onInsert={insertAt}
-                onPick={() => void pickFiles()}
+                onReorder={reorderAt}
+                onPick={() => void onPick()}
                 disabled={busy}
               />
             </div>
@@ -362,6 +350,7 @@ export function Composer({
               value={prompt}
               placeholder="用 [img=N] 引用第 N 张图，例如：商品主体是 [img=1]"
               onChange={(event) => setPrompt(event.target.value)}
+              onPaste={onPasteInText}
               onSelect={(event) => {
                 caret.current = event.currentTarget.selectionStart;
               }}

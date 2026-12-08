@@ -1,23 +1,168 @@
-//! 模型目录：白名单、上游解析、两态模型。目录的唯一读入口在 `app::catalog`。
+//! 模型能力的唯一真源是本机清单；目录只把上游的 `apiCode` / 价格 / 维护态接到能力上。
 //!
-//! 本模块只做纯逻辑，不碰 fs / env / HTTP / Tauri：`parse_catalog` 从已拿到的响应体解析，
-//! `effective_models` 从已读到的配置与 env 字符串生成白名单。
+//! 本模块只做纯逻辑，不碰 fs / env / HTTP / Tauri：`parse_catalog` 从已拿到的响应体与
+//! 本地清单组装目录；`validate_local_models` 是清单的唯一点校验。
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::domain::pricing::Pricing;
 use crate::domain::problem::{Problem, ProblemKind};
 
-/// 有效模型标识；`codes` 已去空、转大写、去重，`problems` 只装被丢弃的无效项。
-#[derive(Debug, Clone)]
-pub struct Whitelist {
-    pub codes: Vec<String>,
-    pub problems: Vec<Problem>,
+pub const LOCAL_LIST_VERSION: u32 = 1;
+
+/// 本地清单里的一项：一个下拉项的全部能力，价格不在这里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalModel {
+    pub code: String,
+    pub name: String,
+    pub resolutions: Vec<String>,
+    pub ratios: Vec<String>,
+    pub durations: Vec<u32>,
+    pub max_images: u32,
+    pub has_voice: bool,
 }
 
-/// 一个可选择模型的全部能力。
+/// `data/models.json` 的形状；缺文件时由 `app::model_list` 写入 `default_local_models()`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalModelList {
+    pub schema_version: u32,
+    pub models: Vec<LocalModel>,
+}
+
+/// 内置 5 个模型：比例只保留 9:16 / 16:9，H3 另加 adaptive。
+pub fn default_local_models() -> LocalModelList {
+    let model = |code: &str, name: &str, resolutions: &[&str], ratios: &[&str], durations: &[u32], max_images: u32, has_voice: bool| LocalModel {
+        code: code.into(),
+        name: name.into(),
+        resolutions: resolutions.iter().map(|item| (*item).into()).collect(),
+        ratios: ratios.iter().map(|item| (*item).into()).collect(),
+        durations: durations.to_vec(),
+        max_images,
+        has_voice,
+    };
+
+    LocalModelList {
+        schema_version: LOCAL_LIST_VERSION,
+        models: vec![
+            model(
+                "GEMINI_OMNI_FLASH_1_1",
+                "Omni Flash 1.2",
+                &["720P", "1080P", "4K"],
+                &["16:9", "9:16"],
+                &[5, 10, 15],
+                10,
+                false,
+            ),
+            model(
+                "SEED_MINI",
+                "Seedance 2.0 mini",
+                &["480P", "720P", "1080P"],
+                &["9:16", "16:9"],
+                &[5, 10, 15],
+                9,
+                true,
+            ),
+            model(
+                "SEED_V25",
+                "Seedance 2.5",
+                &["480P", "720P", "1080P"],
+                &["9:16", "16:9"],
+                &[5, 10, 15, 20, 25, 30],
+                30,
+                true,
+            ),
+            model(
+                "SEED",
+                "Seedance 2.0",
+                &["480P", "720P", "1080P"],
+                &["9:16", "16:9"],
+                &[5, 10, 15],
+                9,
+                true,
+            ),
+            model(
+                "AIGC_MINIMAX_H3",
+                "MiniMax H3",
+                &["720P", "768P", "1080P"],
+                &["adaptive", "9:16", "16:9"],
+                &[5, 10, 15],
+                9,
+                false,
+            ),
+        ],
+    }
+}
+
+/// 清单是启动输入：任一项坏就停启动，不静默丢项、不用默认值补。
+pub fn validate_local_models(list: &LocalModelList, now: u64) -> Result<(), Vec<Problem>> {
+    let mut problems = Vec::new();
+    if list.schema_version != LOCAL_LIST_VERSION {
+        problems.push(Problem::invalid_at(
+            now,
+            format!(
+                "schemaVersion 无法识别: {}，应为 {LOCAL_LIST_VERSION}",
+                list.schema_version
+            ),
+        ));
+    }
+    if list.models.is_empty() {
+        problems.push(Problem::invalid_at(now, "models 不能为空"));
+    }
+
+    let mut seen = HashSet::new();
+    for item in &list.models {
+        let label = if item.code.is_empty() {
+            "<空标识>"
+        } else {
+            item.code.as_str()
+        };
+        if item.code.is_empty() {
+            problems.push(Problem::invalid_at(now, "模型标识不能为空"));
+        } else if !seen.insert(item.code.to_uppercase()) {
+            problems.push(Problem::invalid_at(
+                now,
+                format!("模型标识重复: {}", item.code),
+            ));
+        }
+        if item.name.is_empty() {
+            problems.push(Problem::invalid_at(now, format!("{label}: name 不能为空")));
+        }
+        if item.resolutions.is_empty() {
+            problems.push(Problem::invalid_at(
+                now,
+                format!("{label}: resolutions 不能为空"),
+            ));
+        }
+        if item.ratios.is_empty() {
+            problems.push(Problem::invalid_at(now, format!("{label}: ratios 不能为空")));
+        }
+        if item.durations.is_empty() {
+            problems.push(Problem::invalid_at(
+                now,
+                format!("{label}: durations 不能为空"),
+            ));
+        }
+        if item.max_images == 0 {
+            problems.push(Problem::invalid_at(
+                now,
+                format!("{label}: maxImages 必须大于 0"),
+            ));
+        }
+    }
+
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+/// 一个可选择模型的全部能力；`api_code` / `pricing` 来自上游，其余来自本地清单。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     pub code: String,
@@ -33,7 +178,7 @@ pub struct Model {
 
 impl Model {
     /// 时长是连续区间，不是枚举：上游价格表按秒逐档覆盖，`durations` 只是推荐档位，
-    /// 取首尾做边界。空列表按 0..=0 处理（目录解析已挡掉空时长，这里只兜底）。
+    /// 取首尾做边界。空列表按 0..=0 处理（清单校验已挡掉空时长，这里只兜底）。
     pub fn duration_range(&self) -> (u32, u32) {
         match (self.durations.iter().min(), self.durations.iter().max()) {
             (Some(min), Some(max)) => (*min, *max),
@@ -42,7 +187,7 @@ impl Model {
     }
 }
 
-/// 白名单里一个模型的两态；不可用原因是可直接显示的文案。
+/// 清单里一个模型的两态；不可用原因是可直接显示的文案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelEntry {
     Available(Model),
@@ -58,59 +203,17 @@ impl ModelEntry {
     }
 }
 
-/// 一次解析出的目录；`entries` 与白名单一一对应、同序。
+/// 一次解析出的目录；`entries` 与本地清单一一对应、同序。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
     pub entries: Vec<ModelEntry>,
     pub fetched_at: u64,
 }
 
-/// 白名单：env 优先于 config，只在入口读一次。
-pub fn effective_models(
-    config_models: &[String],
-    env_override: Option<&str>,
-    now: u64,
-) -> Result<Whitelist, Vec<Problem>> {
-    let raw: Vec<&str> = match env_override {
-        Some(value) => value.split(',').collect(),
-        None => config_models.iter().map(String::as_str).collect(),
-    };
-
-    let mut codes = Vec::new();
-    let mut problems = Vec::new();
-    let mut seen = HashSet::new();
-
-    for item in raw {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            problems.push(Problem::invalid_at(now, "模型标识不能为空"));
-            continue;
-        }
-        let upper = trimmed.to_uppercase();
-        if !seen.insert(upper.clone()) {
-            problems.push(Problem::invalid_at(
-                now,
-                format!("模型标识重复，已忽略: {upper}"),
-            ));
-            continue;
-        }
-        codes.push(upper);
-    }
-
-    if codes.is_empty() {
-        if problems.is_empty() {
-            problems.push(Problem::invalid_at(now, "没有任何有效模型"));
-        }
-        return Err(problems);
-    }
-
-    Ok(Whitelist { codes, problems })
-}
-
-/// 把上游原始响应解析成目录。顶层结构坏 ⇒ `Err`；单条坏只让那条 `Unavailable`。
+/// 把上游原始响应接到本地清单上。顶层结构坏 ⇒ `Err`；单模型坏只让那条 `Unavailable`。
 pub fn parse_catalog(
     body: &str,
-    codes: &[String],
+    locals: &[LocalModel],
     fetched_at: u64,
     now: u64,
 ) -> Result<Catalog, Vec<Problem>> {
@@ -143,18 +246,18 @@ pub fn parse_catalog(
         .filter(|rows| !rows.is_empty())
         .ok_or_else(|| vec![upstream_problem(now, "目录 data 不是非空数组".into())])?;
 
-    let mut entries = Vec::with_capacity(codes.len());
-    for code in codes {
+    let mut entries = Vec::with_capacity(locals.len());
+    for local in locals {
         let row = rows.iter().find(|row| {
             row.get("code")
                 .and_then(|value| value.as_str())
-                .map(|text| text.eq_ignore_ascii_case(code))
+                .map(|text| text.eq_ignore_ascii_case(&local.code))
                 .unwrap_or(false)
         });
         entries.push(match row {
-            Some(row) => parse_entry(row, code),
+            Some(row) => parse_entry(row, local),
             None => ModelEntry::Unavailable {
-                code: code.clone(),
+                code: local.code.clone(),
                 reason: "上游未提供".into(),
             },
         });
@@ -166,9 +269,9 @@ pub fn parse_catalog(
     })
 }
 
-fn parse_entry(row: &Value, code: &str) -> ModelEntry {
+fn parse_entry(row: &Value, local: &LocalModel) -> ModelEntry {
     let unavailable = |reason: &str| ModelEntry::Unavailable {
-        code: code.to_string(),
+        code: local.code.clone(),
         reason: reason.to_string(),
     };
 
@@ -189,44 +292,6 @@ fn parse_entry(row: &Value, code: &str) -> ModelEntry {
         None => return unavailable("字段不完整：缺少 apiCode"),
     };
 
-    let name = row
-        .get("name")
-        .and_then(|value| value.as_str())
-        .filter(|text| !text.is_empty())
-        .unwrap_or(code)
-        .to_string();
-
-    let resolutions = match string_list(row.get("supportedResolutions")) {
-        Some(values) if !values.is_empty() => values,
-        _ => return unavailable("字段不完整：缺少分辨率"),
-    };
-
-    let ratios = match string_list(row.get("supportedRatios")) {
-        Some(values) if !values.is_empty() => values,
-        _ => return unavailable("字段不完整：缺少比例"),
-    };
-
-    let durations = match duration_list(row.get("supportedDurations")) {
-        Some(values) if !values.is_empty() => values,
-        _ => return unavailable("字段不完整：缺少时长"),
-    };
-
-    // 2026-12-02 的真实响应里 `refImageCount` 是 JSON number、`supportVoice` 是 JSON boolean；
-    // 这里只接受这两种类型，数字字符串 / 0/1 不宽松转换，由测试钉住。
-    let max_images = match row.get("refImageCount") {
-        None => 0,
-        Some(value) => match value.as_u64() {
-            Some(number) if number <= u32::MAX as u64 => number as u32,
-            _ => return unavailable("字段不完整：参考图数量无法识别"),
-        },
-    };
-
-    let has_voice = match row.get("supportVoice") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => return unavailable("voice 支持类型无法识别"),
-    };
-
     let pricing = match row.get("pricing") {
         Some(value) => match Pricing::from_json(value) {
             Some(pricing) => pricing,
@@ -236,44 +301,16 @@ fn parse_entry(row: &Value, code: &str) -> ModelEntry {
     };
 
     ModelEntry::Available(Model {
-        code: code.to_string(),
+        code: local.code.clone(),
         api_code,
-        name,
-        resolutions,
-        ratios,
-        durations,
-        max_images,
-        has_voice,
+        name: local.name.clone(),
+        resolutions: local.resolutions.clone(),
+        ratios: local.ratios.clone(),
+        durations: local.durations.clone(),
+        max_images: local.max_images,
+        has_voice: local.has_voice,
         pricing,
     })
-}
-
-fn string_list(value: Option<&Value>) -> Option<Vec<String>> {
-    let array = value?.as_array()?;
-    let mut out = Vec::with_capacity(array.len());
-    for item in array {
-        let text = item.as_str()?;
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
-        }
-    }
-    Some(out)
-}
-
-fn duration_list(value: Option<&Value>) -> Option<Vec<u32>> {
-    let array = value?.as_array()?;
-    let mut out = Vec::with_capacity(array.len());
-    for item in array {
-        let number = item
-            .as_u64()
-            .or_else(|| item.as_str().and_then(|text| text.parse::<u64>().ok()))?;
-        if number > u32::MAX as u64 {
-            return None;
-        }
-        out.push(number as u32);
-    }
-    Some(out)
 }
 
 fn upstream_problem(now: u64, message: String) -> Problem {

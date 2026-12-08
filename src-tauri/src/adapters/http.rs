@@ -765,6 +765,8 @@ mod tests {
         let two = create_body(&request(vec!["https://a", "https://b"]));
         assert!(two.get("imageUrl").is_none());
         assert_eq!(two["imageList"].as_array().unwrap().len(), 2);
+        assert_eq!(two["imageList"][0], "https://a");
+        assert_eq!(two["imageList"][1], "https://b");
     }
 
     #[test]

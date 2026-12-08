@@ -17,7 +17,13 @@ fn live_catalog_shape() {
     assert_eq!(rows.len(), 13, "上游返回 13 个模型");
 
     let codes: Vec<&str> = rows.iter().filter_map(|row| row["code"].as_str()).collect();
-    for expected in ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"] {
+    for expected in [
+        "SEED_MINI",
+        "SEED_V25",
+        "SEED",
+        "GEMINI_OMNI_FLASH_1_1",
+        "AIGC_MINIMAX_H3",
+    ] {
         assert!(
             codes.contains(&expected),
             "白名单模型 {expected} 不在目录里: {codes:?}"
@@ -30,7 +36,13 @@ fn live_catalog_white_model_pricing_is_by_duration() {
     let payload: Value = serde_json::from_str(LIVE).unwrap();
     let rows = payload["data"].as_array().unwrap();
 
-    for code in ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"] {
+    for code in [
+        "SEED_MINI",
+        "SEED_V25",
+        "SEED",
+        "GEMINI_OMNI_FLASH_1_1",
+        "AIGC_MINIMAX_H3",
+    ] {
         let row = rows
             .iter()
             .find(|row| row["code"] == code)
@@ -71,7 +83,13 @@ fn live_get_matches_saved_shape() {
     let rows = live["data"].as_array().expect("data 不是数组");
     assert_eq!(rows.len(), 13);
     let codes: Vec<&str> = rows.iter().filter_map(|row| row["code"].as_str()).collect();
-    for expected in ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"] {
+    for expected in [
+        "SEED_MINI",
+        "SEED_V25",
+        "SEED",
+        "GEMINI_OMNI_FLASH_1_1",
+        "AIGC_MINIMAX_H3",
+    ] {
         assert!(codes.contains(&expected), "缺 {expected}");
     }
 }

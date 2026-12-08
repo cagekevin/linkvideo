@@ -1,9 +1,10 @@
-import { ImagePlus, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { X } from "lucide-react";
 import { assetUrl, type Spec } from "../../api";
-import { Button } from "../ui/Button";
+import { ImageAddButton } from "./ImageAddButton";
 
 /**
- * 素材槽：缩略图 + 删除 + 右上角角标 + 「+」入口。
+ * 素材槽：缩略图 + 删除 + 编号 + 拖拽排序 + 公共「加图」块。
  * 只渲染 `Spec[]`；文件是否存在、格式、大小都来自 `inspect_assets` / `admit` 的结果。
  * 空槽与加图块同尺寸 —— 两种状态不各写一套视觉。
  */
@@ -13,6 +14,8 @@ export type ImageGridProps = {
   onRemove: (index: number) => void;
   /** 点击槽位：把 `[img=n]` 插到光标处；不传就只是缩略图（预设编辑态没有光标）。 */
   onInsert?: (index: number) => void;
+  /** 拖拽排序：from / to 都是从 0 数的槽位；不传就不给拖。 */
+  onReorder?: (from: number, to: number) => void;
   onPick: () => void;
   disabled?: boolean;
 };
@@ -37,13 +40,53 @@ function SlotBody({ path }: { path: string | null }) {
   );
 }
 
-export function ImageGrid({ images, onRemove, onInsert, onPick, disabled = false }: ImageGridProps) {
+export function ImageGrid({
+  images,
+  onRemove,
+  onInsert,
+  onReorder,
+  onPick,
+  disabled = false,
+}: ImageGridProps) {
+  const [dragging, setDragging] = useState<number | null>(null);
+  const dragIndex = useRef<number | null>(null);
+  const draggable = Boolean(onReorder) && !disabled;
+
   return (
     <div className="flex flex-wrap items-start gap-2">
       {images.map((spec, index) => {
         const path = localPath(spec);
         return (
-          <div key={`${index}-${path ?? "url"}`} className="group relative">
+          <div
+            key={`${index}-${path ?? "url"}`}
+            draggable={draggable}
+            onDragStart={(event) => {
+              dragIndex.current = index;
+              setDragging(index);
+              // Chromium 需要 dataTransfer 才稳定地把这次手势当拖拽。
+              event.dataTransfer.effectAllowed = "move";
+              event.dataTransfer.setData("text/plain", String(index));
+            }}
+            onDragEnd={() => {
+              dragIndex.current = null;
+              setDragging(null);
+            }}
+            onDragOver={(event) => {
+              if (!draggable) return;
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+            }}
+            onDrop={(event) => {
+              if (!draggable) return;
+              event.preventDefault();
+              const from = dragIndex.current;
+              dragIndex.current = null;
+              setDragging(null);
+              if (from !== null) onReorder?.(from, index);
+            }}
+            title={draggable ? "拖到其他槽位调整顺序" : undefined}
+            className={`group relative ${dragging === index ? "opacity-40" : ""}`}
+          >
             {onInsert ? (
               <button
                 type="button"
@@ -61,31 +104,21 @@ export function ImageGrid({ images, onRemove, onInsert, onPick, disabled = false
             <span className="pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-black/55 px-1 text-[10px] leading-[14px] text-white">
               {index + 1}
             </span>
-            <span className="absolute right-1 top-1 opacity-0 transition-opacity group-hover:opacity-100">
-              <Button
-                variant="icon"
-                size="sm"
-                disabled={disabled}
-                onClick={() => onRemove(index)}
-                icon={<X size={12} />}
-                className="h-5 w-5 rounded-full bg-black/55 text-white hover:bg-black/70 hover:text-white"
-              >
-                删除第 {index + 1} 张
-              </Button>
-            </span>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => onRemove(index)}
+              title={`删除第 ${index + 1} 张`}
+              className="absolute -right-0.5 -top-0.5 z-10 flex h-4 w-4 items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity hover:bg-black/70 group-hover:opacity-100 disabled:opacity-40"
+            >
+              <X size={10} />
+              <span className="sr-only">删除第 {index + 1} 张</span>
+            </button>
           </div>
         );
       })}
 
-      <button
-        type="button"
-        onClick={onPick}
-        disabled={disabled}
-        className="flex h-16 w-16 flex-col items-center justify-center gap-0.5 rounded-[var(--radius-control)] border border-dashed border-[var(--color-line-strong)] text-caption text-[var(--color-faint)] transition-colors hover:border-[var(--color-primary)]/50 hover:bg-[var(--color-primary-soft)] hover:text-[var(--color-primary)] disabled:opacity-40"
-      >
-        <ImagePlus size={16} />
-        加图
-      </button>
+      <ImageAddButton onPick={onPick} disabled={disabled} />
     </div>
   );
 }

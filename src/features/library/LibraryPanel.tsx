@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
-import { Plus, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import {
   inspectAssets,
-  pickImages,
   type LibraryItem,
+  type Problem,
   type Spec,
 } from "../../api";
 import { LibraryGrid } from "../../components/media/LibraryGrid";
@@ -12,6 +12,8 @@ import { EmptyState } from "../../components/ui/EmptyState";
 import { CONTROL_CLASS } from "../../components/ui/Field";
 import { ConfirmFooter, Modal } from "../../components/ui/Modal";
 import { useToast } from "../../components/ui/Toast";
+import { useImageIntake } from "../../hooks/useImageIntake";
+import { specPaths } from "../../lib/intake";
 import { filterByName } from "../../lib/library";
 import { useLibrary } from "./useLibrary";
 
@@ -46,18 +48,29 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
     [library.items, query],
   );
 
-  const pickAdd = async () => {
-    const paths = await pickImages();
-    if (paths.length === 0) return;
-    setBusy(true);
-    try {
-      const problems = await library.add(paths);
+  const onSpecs = useCallback(
+    async (specs: Spec[], problems: Problem[]) => {
       for (const problem of problems) toast.push(problem.message, "error");
-      if (problems.length === 0) toast.push(`已加进素材库 ${paths.length} 张`, "success");
-    } finally {
-      setBusy(false);
-    }
-  };
+      const paths = specPaths(specs);
+      if (paths.length === 0) return;
+      setBusy(true);
+      try {
+        const found = await library.add(paths);
+        for (const problem of found) toast.push(problem.message, "error");
+        if (found.length === 0) toast.push(`已加进素材库 ${paths.length} 张`, "success");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [library.add, toast],
+  );
+  const intakeSpecs = useCallback(
+    (specs: Spec[], problems: Problem[]) => void onSpecs(specs, problems),
+    [onSpecs],
+  );
+
+  // 素材库不显示「加图」块：只接粘贴与拖入，再由既有 library.add 复制进库。
+  const { targetRef } = useImageIntake(intakeSpecs, { enabled: open });
 
   const use = async (item: LibraryItem) => {
     if (!item.usable) return;
@@ -94,13 +107,10 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
           <Button variant="secondary" onClick={() => void library.reload()} icon={<RefreshCw size={14} />}>
             重读
           </Button>
-          <Button variant="primary" onClick={() => void pickAdd()} disabled={busy} icon={<Plus size={14} />}>
-            加图
-          </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-3">
+      <div ref={targetRef} className="flex flex-col gap-3">
         <input
           className={CONTROL_CLASS}
           value={query}
@@ -125,7 +135,7 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
             description={
               query
                 ? "换个关键词试试。"
-                : "点「加图」放几张进来，或者直接把文件拖进 data/library/。"
+                : "点「加图」选文件、粘贴剪贴板图片，或把图片拖进面板。"
             }
           />
         ) : (

@@ -150,7 +150,6 @@ pub fn run() {
     install_panic_hook(boot.root.clone());
 
     let catalog = Arc::clone(&boot.catalog);
-    let codes = boot.catalog_codes.clone();
     let log = boot.state.log.clone();
     let runner = Arc::clone(&boot.runner);
     let shutdown = Arc::clone(&boot.runner);
@@ -246,7 +245,7 @@ pub fn run() {
 
             // 窗口起来后只刷一次；不阻塞启动，不自动重试。
             std::thread::spawn(move || {
-                if let Err(problems) = catalog.refresh(&codes, true, &log) {
+                if let Err(problems) = catalog.refresh(true, &log) {
                     for problem in problems {
                         log.line(
                             Level::Warn,

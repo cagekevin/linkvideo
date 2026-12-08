@@ -24,7 +24,6 @@ use crate::app::events::{Event, EventSink, Events, NoopSink};
 use crate::app::records::{self, AppState, BootLoad, SkippedRecord};
 use crate::app::runner::Runner;
 use crate::app::service::Service;
-use crate::domain::catalog::effective_models;
 use crate::domain::problem::Problem;
 
 /// 进程启动时刻：诊断里「运行 X 小时 Y 分」的唯一来源，会话态、不落盘。
@@ -63,8 +62,6 @@ pub struct Boot {
     pub(crate) root: PathBuf,
     /// 目录的持有者；后台刷新与 P4 都只经它读写。
     pub(crate) catalog: Arc<CatalogStore>,
-    /// 当前白名单；改白名单后必须用新 codes 调 `refresh(force = true)`。
-    pub(crate) catalog_codes: Vec<String>,
     /// 启动时被跳过的记录。诊断的唯一载体，不再由别的模块二次扫描推导。
     pub skipped: Vec<SkippedRecord>,
     /// 后台执行者；线程自己持有 `Arc`。`lib.rs` 在窗口 `setup` 后用它安装通知通道。
@@ -127,7 +124,6 @@ pub fn boot() -> Result<Boot, BootFailure> {
 pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
     let candidates = root_candidates();
     let root = resolve_root(&candidates)?;
-    let env_models = std::env::var("LINK_VIDEO_MODELS").ok();
 
     let prepared = prepare(&root)?;
     // 先看上次留下的标记，再写本进程的标记：否则自己刚写的会被当成崩溃。
@@ -166,7 +162,6 @@ pub fn boot_with_events(sink: Arc<dyn EventSink>) -> Result<Boot, BootFailure> {
     finish(
         prepared,
         slot,
-        env_models.as_deref(),
         http,
         http_problem,
         true,
@@ -198,7 +193,20 @@ pub fn resolve_root(candidates: &[PathBuf]) -> Result<PathBuf, BootFailure> {
 
 /// 测试入口：不探测 root、不读 env、不启动 HTTP / 线程，保持 P0 行为。
 pub fn boot_at(root: &Path) -> Result<Boot, BootFailure> {
-    boot_at_with_env(root, None)
+    mark_started();
+    let prepared = prepare(root)?;
+    // 测试入口只读不写：避免测试之间互相留下「上次异常退出」。
+    let was_running = running_marker(root).exists();
+    let slot: HandlerSlot = Arc::new(OnceLock::new());
+    finish(
+        prepared,
+        slot,
+        None,
+        None,
+        false,
+        Arc::new(NoopSink),
+        was_running,
+    )
 }
 
 /// 测试入口：与 `boot_at` 相同，只多一个可观测的 sink。
@@ -209,25 +217,7 @@ pub fn boot_at_with_events(
     let prepared = prepare(root)?;
     let was_running = running_marker(root).exists();
     let slot: HandlerSlot = Arc::new(OnceLock::new());
-    finish(prepared, slot, None, None, None, false, sink, was_running)
-}
-
-fn boot_at_with_env(root: &Path, env_models: Option<&str>) -> Result<Boot, BootFailure> {
-    mark_started();
-    let prepared = prepare(root)?;
-    // 测试入口只读不写：避免测试之间互相留下「上次异常退出」。
-    let was_running = running_marker(root).exists();
-    let slot: HandlerSlot = Arc::new(OnceLock::new());
-    finish(
-        prepared,
-        slot,
-        env_models,
-        None,
-        None,
-        false,
-        Arc::new(NoopSink),
-        was_running,
-    )
+    finish(prepared, slot, None, None, false, sink, was_running)
 }
 
 fn running_marker(root: &Path) -> PathBuf {
@@ -348,7 +338,6 @@ pub fn prepare(root: &Path) -> Result<Prepared, BootFailure> {
 fn finish(
     prepared: Prepared,
     slot: HandlerSlot,
-    env_models: Option<&str>,
     http: Option<LocalHttp>,
     http_problem: Option<String>,
     start_runner: bool,
@@ -389,21 +378,8 @@ fn finish(
     // 锁已持有、本进程还没开始下载：删掉上次崩溃或强退留下的半成品。
     cleanup_outputs(&root, &config, &log);
 
-    let models = config.get();
-    let whitelist = effective_models(&models.models, env_models, now).map_err(|problems| {
-        let detail = problems
-            .iter()
-            .map(|problem| problem.message.as_str())
-            .collect::<Vec<_>>()
-            .join("；");
-        let message = if detail.is_empty() {
-            "没有任何有效模型".to_string()
-        } else {
-            format!("没有任何有效模型：{detail}")
-        };
-        BootFailure::new("models", Problem::invalid_at(now, message), 5)
-    })?;
-    let catalog_codes = whitelist.codes.clone();
+    let model_list = crate::app::model_list::ModelListStore::load(&root)
+        .map_err(|problem| BootFailure::new("models", problem, 5))?;
 
     // 先建发射器与网络状态，再让任何请求开跑：listener 只在启动时装一次（plan §0.7）。
     let events = Events::new(sink);
@@ -416,7 +392,7 @@ fn finish(
         &root,
         catalog_transport,
         Arc::new(RealClock),
-        &catalog_codes,
+        model_list.models(),
     ));
 
     let state = Arc::new(AppState::new(
@@ -442,7 +418,6 @@ fn finish(
         root.clone(),
         Arc::clone(&ready),
         net,
-        catalog_codes.clone(),
         abnormal_exit,
     );
     service.set_local_http(
@@ -480,14 +455,7 @@ fn finish(
 
     // 缩略图缓存启动清一次：只按容量淘汰，不阻塞 ready（目录扫描是毫秒级）。
     let thumb_dir = crate::adapters::root::thumbs(&root);
-    if let Err(error) = crate::adapters::thumbs::evict(&thumb_dir) {
-        log.line(
-            Level::Warn,
-            "",
-            "cleanup",
-            &[("detail", &format!("缩略图淘汰失败: {error}"))],
-        );
-    }
+    crate::app::thumbs::evict(&thumb_dir);
 
     ready.store(true, Ordering::SeqCst);
     if start_runner {
@@ -498,7 +466,6 @@ fn finish(
         state,
         root,
         catalog,
-        catalog_codes,
         skipped: report.skipped,
         runner,
         service,
@@ -625,6 +592,7 @@ mod tests {
     use super::*;
     use crate::adapters::test_support::TempDir;
     use crate::app::records::{Clear, DraftInput, RecordPatch, SkipReason};
+    use crate::domain::catalog::default_local_models;
 
     struct RecordingSink(Arc<Mutex<Vec<Event>>>);
 
@@ -866,22 +834,48 @@ mod tests {
     }
 
     #[test]
-    fn empty_effective_models_blocks_boot() {
-        let dir = TempDir::new("boot-models-empty");
+    fn bad_model_list_blocks_boot() {
+        let dir = TempDir::new("boot-models-bad");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        fs::write(
+            dir.path().join("data/models.json"),
+            br#"{"schemaVersion":99,"models":[]}"#,
+        )
+        .unwrap();
 
-        let failure = boot_at_with_env(dir.path(), Some(" , ")).err().unwrap();
+        let failure = boot_at(dir.path()).err().unwrap();
 
         assert_eq!((failure.step, failure.exit_code), ("models", 5));
-        assert!(failure.report().contains("没有任何有效模型"));
+        assert!(failure.report().contains("schemaVersion"));
     }
 
     #[test]
-    fn env_models_replace_config_whitelist() {
-        let dir = TempDir::new("boot-models-env");
+    fn local_model_list_drives_catalog() {
+        let dir = TempDir::new("boot-models-local");
+        fs::create_dir_all(dir.path().join("data")).unwrap();
+        let mut list = default_local_models();
+        list.models.retain(|model| model.code == "AIGC_MINIMAX_H3");
+        fs::write(
+            dir.path().join("data/models.json"),
+            serde_json::to_vec(&list).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("data/cache")).unwrap();
+        let cache = serde_json::json!({
+            "schemaVersion": 1,
+            "fetchedAt": 1_000,
+            "body": include_str!("../../tests/fixtures/catalog/live-2026-12-02.json"),
+        });
+        fs::write(
+            dir.path().join("data/cache/catalog.json"),
+            serde_json::to_vec(&cache).unwrap(),
+        )
+        .unwrap();
 
-        let boot = boot_at_with_env(dir.path(), Some("seed, SEED_V25")).unwrap();
-
-        assert_eq!(boot.catalog_codes, vec!["SEED", "SEED_V25"]);
+        let boot = boot_at(dir.path()).unwrap();
+        let catalog = boot.catalog.snapshot().catalog.expect("目录应载入");
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(catalog.entries[0].code(), "AIGC_MINIMAX_H3");
     }
 
     #[test]

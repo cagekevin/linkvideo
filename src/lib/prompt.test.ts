@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
+import type { Spec } from "../api";
 import {
   insertReference,
   outOfRange,
   parse,
   referencedIndexes,
   removeImage,
+  reorderImages,
 } from "./prompt";
 
 describe("parse", () => {
@@ -68,6 +70,36 @@ describe("removeImage", () => {
     const before = "[img=1] A [img=2] B [img=3]";
     const after = removeImage(before, 2);
     expect(referencedIndexes(after)).toEqual([1, 2]);
+  });
+});
+
+describe("reorderImages", () => {
+  const images: Spec[] = [1, 2, 3].map((index) => ({
+    source: { type: "local", path: `D:/${index}.png` },
+    kind: "image",
+    sizeAtAdmit: null,
+  }));
+
+  it("数组顺序和引用编号一起重排", () => {
+    const result = reorderImages("[img=1] A [img=2] B [img=3]", images, 0, 2);
+    expect(result.text).toBe("[img=3] A [img=1] B [img=2]");
+    expect(result.images.map((spec) => spec.source.type === "local" && spec.source.path)).toEqual([
+      "D:/2.png",
+      "D:/3.png",
+      "D:/1.png",
+    ]);
+  });
+
+  it("越界引用原样保留", () => {
+    expect(reorderImages("[img=9]", images, 0, 1).text).toBe("[img=9]");
+  });
+
+  it("没有引用时只动数组", () => {
+    expect(reorderImages("镜头推进", images, 0, 1).text).toBe("镜头推进");
+  });
+
+  it("原位拖动返回原对象", () => {
+    expect(reorderImages("[img=1]", images, 1, 1)).toEqual({ text: "[img=1]", images });
   });
 });
 

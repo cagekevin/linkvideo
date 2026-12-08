@@ -12,12 +12,32 @@ use std::path::{Path, PathBuf};
 
 use crate::adapters::root;
 use crate::adapters::thumbs as store;
-use crate::domain::cache::{self, THUMB_MAX_DECODE_PIXELS, THUMB_MAX_EDGE};
+use crate::domain::cache::{
+    self, THUMB_CACHE_MAX_BYTES, THUMB_CACHE_MAX_FILES, THUMB_MAX_DECODE_PIXELS, THUMB_MAX_EDGE,
+};
 
 const IMAGE_EXTENSIONS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 
 /// 一次最多取多少个缩略图。超过整批拒绝，不静默截断。
 pub const MAX_BATCH: usize = 200;
+
+/// 按容量淘汰一次：策略来自 `domain::cache`，适配器只给 fs 事实并执行删除。
+pub fn evict(dir: &Path) {
+    let stats = match store::scan(dir) {
+        Ok(stats) => stats,
+        Err(_) => return,
+    };
+    let entries: Vec<cache::CacheEntry> = stats
+        .into_iter()
+        .map(|stat| cache::CacheEntry {
+            path: stat.path,
+            bytes: stat.bytes,
+            last_used: cache::last_used(stat.accessed, stat.modified),
+        })
+        .collect();
+    let plan = cache::evict_plan(&entries, THUMB_CACHE_MAX_BYTES, THUMB_CACHE_MAX_FILES);
+    let _ = store::remove(&plan);
+}
 
 /// 取缩略图路径；没有就生成。失败一律 `None` —— 界面给占位图，不弹错。
 ///
@@ -69,9 +89,7 @@ pub fn thumb(root: &Path, source: &Path) -> Option<PathBuf> {
 /// 名字先过 `library::item_path`（拒绝 `../`）：同一条「库内名字」判据只写一处。
 /// 淘汰在整批结束后做**一次** —— 放在 `thumb()` 里就是每张扫一遍目录（5000 缓存时 200 张 = 100 万次 stat）。
 pub fn thumbs_for(root: &Path, names: &[String], now: u64) -> Vec<(String, Option<PathBuf>)> {
-    thumbs_for_with(root, names, now, |dir| {
-        let _ = store::evict(dir);
-    })
+    thumbs_for_with(root, names, now, evict)
 }
 
 /// 同上，但淘汰动作由调用方注入：测试要数「淘汰了几次」，生产用真的 `evict`。

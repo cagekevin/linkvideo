@@ -2429,13 +2429,18 @@ mod tests {
 
         let clock = Arc::new(FakeClock::new(1_000, 1_000));
         let log = LogSink::disabled();
+        let local_models: Vec<crate::domain::catalog::LocalModel> = crate::domain::catalog::default_local_models()
+            .models
+            .into_iter()
+            .filter(|model| model.code == "SEED_MINI")
+            .collect();
         let catalog = Arc::new(CatalogStore::new(
             dir.path(),
             Arc::new(FakeCatalog),
             clock.clone(),
-            &["SEED_MINI".into()],
+            &local_models,
         ));
-        catalog.refresh(&["SEED_MINI".into()], true, &log).unwrap();
+        catalog.refresh(true, &log).unwrap();
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let state = Arc::new(AppState::new(

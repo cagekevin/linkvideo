@@ -10,7 +10,8 @@
     "test": "vitest run",
     "preview": "vite preview",
     "tauri": "tauri",
-    "pack": "node scripts/pack.mjs"
+    "pack": "node scripts/pack.mjs",
+    "deploy:win": "node scripts/deploy-win.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

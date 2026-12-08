@@ -1,9 +1,9 @@
-//! 缩略图目录的 fs 侧：扫描、淘汰、清空、落盘。
+//! 缩略图目录的 fs 侧：扫描、清空、落盘、按路径删除。
 //!
-//! 为什么存在：`data/cache/thumbs/` 会一直长，需要有人按容量上限删最旧的。
-//! 淘汰「删哪些」是 `domain::cache::evict_plan` 的纯计算，这里只执行。
+//! 为什么存在：`data/cache/thumbs/` 会一直长，应用侧按容量算出删除表后交给这里执行。
+//! 淘汰「删哪些」是 `domain::cache::evict_plan` 的纯计算，在 `app::thumbs` 调用。
 //!
-//! 不做什么：不解码图片、不管图片格式（`app::thumbs` 做）。
+//! 不做什么：不解码图片、不管图片格式、不认识 `CacheEntry`（`app::thumbs` 做转换）。
 //! 边界：目录由 `adapters::root::thumbs` 给出；只删这个目录里的普通文件。
 
 use std::fs;
@@ -12,7 +12,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::adapters::fs as afs;
-use crate::domain::cache::{self, CacheEntry, THUMB_CACHE_MAX_BYTES, THUMB_CACHE_MAX_FILES};
+
+/// 从 fs 读到的原始事实；「最久没被读过」的判定留给 `domain::cache::last_used`。
+pub struct FileStat {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub modified: SystemTime,
+    pub accessed: Option<SystemTime>,
+}
 
 /// 目录不存在就建；已存在不动。
 pub fn ensure(dir: &Path) -> io::Result<()> {
@@ -20,7 +27,7 @@ pub fn ensure(dir: &Path) -> io::Result<()> {
 }
 
 /// 目录里的普通文件清单。目录不存在按空处理（第一次跑就是这样）。
-pub fn scan(dir: &Path) -> io::Result<Vec<CacheEntry>> {
+pub fn scan(dir: &Path) -> io::Result<Vec<FileStat>> {
     let mut entries = Vec::new();
     let reader = match fs::read_dir(dir) {
         Ok(reader) => reader,
@@ -35,27 +42,22 @@ pub fn scan(dir: &Path) -> io::Result<Vec<CacheEntry>> {
         if !metadata.is_file() {
             continue;
         }
-        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        entries.push(CacheEntry {
+        entries.push(FileStat {
             path: entry.path(),
             bytes: metadata.len(),
-            last_used: cache::last_used(metadata.accessed().ok(), modified),
+            modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            accessed: metadata.accessed().ok(),
         });
     }
     Ok(entries)
 }
 
-/// 按容量上限淘汰；返回删掉的文件数。删不掉的跳过（下次还会再试）。
-pub fn evict(dir: &Path) -> io::Result<usize> {
-    let entries = scan(dir)?;
-    let plan = cache::evict_plan(&entries, THUMB_CACHE_MAX_BYTES, THUMB_CACHE_MAX_FILES);
-    let mut removed = 0;
-    for path in plan {
-        if fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-    Ok(removed)
+/// 按应用侧给出的路径删除；删不掉的跳过（下次还会再试）。
+pub fn remove(paths: &[PathBuf]) -> usize {
+    paths
+        .iter()
+        .filter(|path| fs::remove_file(path).is_ok())
+        .count()
 }
 
 /// 清空目录内容，保留目录本身（下一次生成直接写进来）。
@@ -87,9 +89,6 @@ pub fn write(dir: &Path, key: &str, bytes: &[u8]) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::thread::sleep;
-    use std::time::Duration;
-
     use super::*;
     use crate::adapters::test_support::TempDir;
 
@@ -129,20 +128,15 @@ mod tests {
     }
 
     #[test]
-    fn write_lands_under_key_and_evict_drops_oldest() {
+    fn write_lands_under_key_and_remove_deletes_only_listed_paths() {
         let dir = TempDir::new("thumbs-write");
         let first = write(dir.path(), "aaaa", b"first").unwrap();
+        let second = write(dir.path(), "bbbb", b"second").unwrap();
+
         assert!(first.ends_with("aaaa.png"));
         assert_eq!(fs::read(&first).unwrap(), b"first");
-
-        // 把 aaaa 改旧，再塞一个认真计算的「超限」场景：直接调纯策略已覆盖，
-        // 这里只验证 evict 在目录上能跑通且不误删新文件。
-        sleep(Duration::from_millis(10));
-        write(dir.path(), "bbbb", b"second").unwrap();
-
-        let removed = evict(dir.path()).unwrap();
-
-        assert_eq!(removed, 0, "未超限不动任何文件");
-        assert_eq!(scan(dir.path()).unwrap().len(), 2);
+        assert_eq!(remove(&[first.clone()]), 1);
+        assert!(!first.exists());
+        assert!(second.exists());
     }
 }

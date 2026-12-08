@@ -1,62 +1,73 @@
-//! 第 2 步：目录解析契约。预期值来自真实上游响应与 plan §9.2 的行为表。
+//! 目录解析契约：能力来自本地清单，上游只供 apiCode / 价格 / 维护态。
+//! 预期值来自真实上游响应与 `docs/PRD.md` §3。
 
-use serde_json::json;
+use serde_json::{Value, json};
 
-use link_video_lib::domain::catalog::{ModelEntry, effective_models, parse_catalog};
+use link_video_lib::domain::catalog::{
+    LocalModel, LocalModelList, ModelEntry, default_local_models, parse_catalog,
+    validate_local_models,
+};
 use link_video_lib::domain::pricing::Pricing;
 use link_video_lib::domain::problem::ProblemKind;
 
 const LIVE: &str = include_str!("fixtures/catalog/live-2026-12-02.json");
 
-fn white() -> Vec<String> {
-    ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"]
-        .iter()
-        .map(|value| value.to_string())
-        .collect()
-}
-
-fn body(data: serde_json::Value) -> String {
+fn body(data: Value) -> String {
     json!({ "code": 200, "msg": "ok", "data": data }).to_string()
 }
 
-fn full_row(code: &str) -> serde_json::Value {
+fn row(code: &str, api_code: &str) -> Value {
     json!({
         "code": code,
-        "apiCode": format!("api-{code}"),
-        "name": code,
-        "supportedResolutions": ["720P"],
-        "supportedRatios": ["9:16"],
-        "supportedDurations": [5],
-        "refImageCount": 2,
-        "supportVoice": false,
-        "isMaintenance": false,
+        "apiCode": api_code,
+        "name": "上游名字",
         "pricing": { "720P": { "5": 100 } }
     })
 }
 
 #[test]
-fn live_parses_into_four_entries_in_whitelist_order() {
-    let codes = white();
-    let catalog = parse_catalog(LIVE, &codes, 1_000, 2_000).unwrap();
+fn live_parses_into_local_model_order() {
+    let locals = default_local_models().models;
+    let catalog = parse_catalog(LIVE, &locals, 1_000, 2_000).unwrap();
 
-    assert_eq!(catalog.entries.len(), 4);
     assert_eq!(catalog.fetched_at, 1_000);
-    let entry_codes: Vec<&str> = catalog.entries.iter().map(ModelEntry::code).collect();
-    assert_eq!(entry_codes, codes);
+    assert_eq!(catalog.entries.len(), 5);
+    let codes: Vec<&str> = catalog.entries.iter().map(ModelEntry::code).collect();
+    assert_eq!(
+        codes,
+        vec![
+            "GEMINI_OMNI_FLASH_1_1",
+            "SEED_MINI",
+            "SEED_V25",
+            "SEED",
+            "AIGC_MINIMAX_H3"
+        ]
+    );
 
-    let seed_mini = catalog
+    let h3 = catalog
         .entries
         .iter()
-        .find(|entry| entry.code() == "SEED_MINI")
+        .find(|entry| entry.code() == "AIGC_MINIMAX_H3")
         .unwrap();
-    match seed_mini {
+    match h3 {
         ModelEntry::Available(model) => {
-            assert_eq!(model.api_code, "doubao-seedance-2-0-mini");
-            assert_eq!(model.resolutions, vec!["480P", "720P", "1080P"]);
-            assert!(model.durations.contains(&5));
+            assert_eq!(model.api_code, "minimax-h3-lite");
+            assert_eq!(model.name, "MiniMax H3");
+            assert_eq!(model.resolutions, vec!["720P", "768P", "1080P"]);
+            assert_eq!(model.ratios, vec!["adaptive", "9:16", "16:9"]);
+            assert_eq!(model.durations, vec![5, 10, 15]);
             assert_eq!(model.max_images, 9);
-            assert!(model.has_voice);
+            assert!(!model.has_voice);
             assert!(matches!(model.pricing, Pricing::ByDuration(_)));
+        }
+        other => panic!("AIGC_MINIMAX_H3 应 Available: {other:?}"),
+    }
+
+    let mini = &catalog.entries[1];
+    match mini {
+        ModelEntry::Available(model) => {
+            assert_eq!(model.ratios, vec!["9:16", "16:9"]);
+            assert_eq!(model.max_images, 9);
         }
         other => panic!("SEED_MINI 应 Available: {other:?}"),
     }
@@ -64,13 +75,12 @@ fn live_parses_into_four_entries_in_whitelist_order() {
 
 #[test]
 fn maintenance_is_unavailable_but_kept_in_order() {
-    let mut row = full_row("SEED_MINI");
-    row["isMaintenance"] = json!(true);
-    let payload = body(json!([row]));
+    let mut bad = row("SEED_MINI", "api-mini");
+    bad["isMaintenance"] = json!(true);
+    let catalog = parse_catalog(&body(json!([bad])), &default_local_models().models, 0, 0).unwrap();
 
-    let catalog = parse_catalog(&payload, &["SEED_MINI".to_string()], 0, 0).unwrap();
-    assert_eq!(catalog.entries.len(), 1);
-    match &catalog.entries[0] {
+    assert_eq!(catalog.entries.len(), 5);
+    match &catalog.entries[1] {
         ModelEntry::Unavailable { code, reason } => {
             assert_eq!(code, "SEED_MINI");
             assert_eq!(reason, "维护中");
@@ -80,12 +90,18 @@ fn maintenance_is_unavailable_but_kept_in_order() {
 }
 
 #[test]
-fn missing_whitelist_code_is_unavailable() {
-    let payload = body(json!([full_row("SEED")]));
-    let catalog = parse_catalog(&payload, &["SEED_MINI".to_string()], 0, 0).unwrap();
+fn missing_upstream_row_is_unavailable() {
+    let catalog = parse_catalog(
+        &body(json!([row("OTHER", "api-other")])),
+        &default_local_models().models,
+        0,
+        0,
+    )
+    .unwrap();
+
     match &catalog.entries[0] {
         ModelEntry::Unavailable { code, reason } => {
-            assert_eq!(code, "SEED_MINI");
+            assert_eq!(code, "GEMINI_OMNI_FLASH_1_1");
             assert_eq!(reason, "上游未提供");
         }
         other => panic!("应 Unavailable: {other:?}"),
@@ -94,110 +110,108 @@ fn missing_whitelist_code_is_unavailable() {
 
 #[test]
 fn bad_pricing_is_unavailable_without_breaking_others() {
-    let mut bad = full_row("SEED_MINI");
+    let mut bad = row("SEED_MINI", "api-mini");
     bad["pricing"] = json!({ "720P": "not-a-price" });
-    let payload = body(json!([bad, full_row("SEED")]));
+    let payload = body(json!([bad, row("SEED", "api-seed")]));
+    let catalog = parse_catalog(&payload, &default_local_models().models, 0, 0).unwrap();
 
-    let catalog = parse_catalog(
-        &payload,
-        &["SEED_MINI".to_string(), "SEED".to_string()],
-        0,
-        0,
-    )
-    .unwrap();
-    match &catalog.entries[0] {
+    match &catalog.entries[1] {
         ModelEntry::Unavailable { reason, .. } => assert_eq!(reason, "价格结构无法识别"),
         other => panic!("坏价格应 Unavailable: {other:?}"),
     }
-    assert!(matches!(catalog.entries[1], ModelEntry::Available(_)));
+    assert!(matches!(catalog.entries[3], ModelEntry::Available(_)));
 }
 
 #[test]
-fn duplicate_upstream_code_uses_first_row() {
-    let mut first = full_row("SEED_MINI");
-    first["name"] = json!("first");
-    let mut second = full_row("SEED_MINI");
-    second["name"] = json!("second");
-    let payload = body(json!([first, second]));
-
-    let catalog = parse_catalog(&payload, &["SEED_MINI".to_string()], 0, 0).unwrap();
-    match &catalog.entries[0] {
-        ModelEntry::Available(model) => assert_eq!(model.name, "first"),
-        other => panic!("应取第一条: {other:?}"),
-    }
-}
-
-#[test]
-fn live_ref_image_count_and_support_voice_have_stable_json_types() {
-    let payload: serde_json::Value = serde_json::from_str(LIVE).unwrap();
-    let rows = payload["data"].as_array().unwrap();
-
-    for row in rows {
-        let code = row["code"].as_str().unwrap();
-        assert!(
-            row["refImageCount"].is_u64(),
-            "{code} 的 refImageCount 不是 JSON number"
-        );
-        assert!(
-            row["supportVoice"].is_boolean(),
-            "{code} 的 supportVoice 不是 JSON boolean"
-        );
-    }
-}
-
-#[test]
-fn non_native_ref_image_count_and_voice_types_are_unavailable() {
-    let mut string_count = full_row("SEED_MINI");
-    string_count["refImageCount"] = json!("9");
-    let mut numeric_voice = full_row("SEED_V25");
-    numeric_voice["supportVoice"] = json!(1);
-    let payload = body(json!([string_count, numeric_voice]));
-
+fn local_name_wins_over_upstream_name() {
     let catalog = parse_catalog(
-        &payload,
-        &["SEED_MINI".to_string(), "SEED_V25".to_string()],
+        &body(json!([row("SEED_MINI", "api-mini")])),
+        &default_local_models().models,
         0,
         0,
     )
     .unwrap();
 
-    let reasons: Vec<&str> = catalog
-        .entries
-        .iter()
-        .map(|entry| match entry {
-            ModelEntry::Unavailable { reason, .. } => reason.as_str(),
-            other => panic!("应 Unavailable: {other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        reasons,
-        vec!["字段不完整：参考图数量无法识别", "voice 支持类型无法识别"]
-    );
+    match &catalog.entries[1] {
+        ModelEntry::Available(model) => assert_eq!(model.name, "Seedance 2.0 mini"),
+        other => panic!("应 Available: {other:?}"),
+    }
+}
+
+#[test]
+fn upstream_capability_fields_do_not_override_local_list() {
+    let mut upstream = row("SEED_MINI", "api-mini");
+    upstream["supportedRatios"] = json!(["1:1", "4:3", "3:4", "21:9"]);
+    upstream["supportedResolutions"] = json!(["480P"]);
+    upstream["refImageCount"] = json!(1);
+    upstream["supportVoice"] = json!(false);
+    let catalog = parse_catalog(
+        &body(json!([upstream])),
+        &default_local_models().models,
+        0,
+        0,
+    )
+    .unwrap();
+
+    match &catalog.entries[1] {
+        ModelEntry::Available(model) => {
+            assert_eq!(model.ratios, vec!["9:16", "16:9"]);
+            assert_eq!(model.resolutions, vec!["480P", "720P", "1080P"]);
+            assert_eq!(model.max_images, 9);
+            assert!(model.has_voice);
+        }
+        other => panic!("应 Available: {other:?}"),
+    }
+}
+
+#[test]
+fn missing_or_empty_api_code_is_unavailable() {
+    let mut empty = row("SEED_MINI", "api-mini");
+    empty["apiCode"] = json!("");
+    let mut absent = row("SEED", "api-seed");
+    absent.as_object_mut().unwrap().remove("apiCode");
+    let catalog = parse_catalog(
+        &body(json!([empty, absent])),
+        &default_local_models().models,
+        0,
+        0,
+    )
+    .unwrap();
+
+    for index in [1, 3] {
+        match &catalog.entries[index] {
+            ModelEntry::Unavailable { reason, .. } => {
+                assert_eq!(reason, "字段不完整：缺少 apiCode")
+            }
+            other => panic!("第 {index} 项应 Unavailable: {other:?}"),
+        }
+    }
 }
 
 #[test]
 fn first_bad_duplicate_row_is_not_overwritten_by_later_good_row() {
-    let mut bad = full_row("SEED_MINI");
-    bad.as_object_mut().unwrap().remove("supportedResolutions");
-    let payload = body(json!([bad, full_row("SEED_MINI")]));
+    let mut bad = row("SEED_MINI", "api-mini");
+    bad["pricing"] = json!({});
+    let payload = body(json!([bad, row("SEED_MINI", "api-mini")]));
+    let catalog = parse_catalog(&payload, &default_local_models().models, 0, 0).unwrap();
 
-    let catalog = parse_catalog(&payload, &["SEED_MINI".to_string()], 0, 0).unwrap();
-
-    match &catalog.entries[0] {
-        ModelEntry::Unavailable { reason, .. } => {
-            assert_eq!(reason, "字段不完整：缺少分辨率");
-        }
+    match &catalog.entries[1] {
+        ModelEntry::Unavailable { reason, .. } => assert_eq!(reason, "价格结构无法识别"),
         other => panic!("第一条坏不能被第二条好覆盖: {other:?}"),
     }
 }
 
 #[test]
 fn all_unavailable_is_still_ok() {
-    let payload = body(json!([full_row("SEED")]));
-    let codes = vec!["SEED_MINI".to_string(), "SEED_V25".to_string()];
-    let catalog = parse_catalog(&payload, &codes, 0, 0).unwrap();
+    let catalog = parse_catalog(
+        &body(json!([row("OTHER", "api-other")])),
+        &default_local_models().models,
+        0,
+        0,
+    )
+    .unwrap();
 
-    assert_eq!(catalog.entries.len(), 2);
+    assert_eq!(catalog.entries.len(), 5);
     assert!(
         catalog
             .entries
@@ -207,84 +221,41 @@ fn all_unavailable_is_still_ok() {
 }
 
 #[test]
-fn missing_required_fields_are_unavailable() {
-    let mut no_resolution = full_row("SEED_MINI");
-    no_resolution
-        .as_object_mut()
-        .unwrap()
-        .remove("supportedResolutions");
-    let mut no_duration = full_row("SEED_V25");
-    no_duration
-        .as_object_mut()
-        .unwrap()
-        .remove("supportedDurations");
-    let payload = body(json!([no_resolution, no_duration]));
-
-    let catalog = parse_catalog(
-        &payload,
-        &["SEED_MINI".to_string(), "SEED_V25".to_string()],
-        0,
-        0,
-    )
-    .unwrap();
-
-    let reasons: Vec<&str> = catalog
-        .entries
-        .iter()
-        .map(|entry| match entry {
-            ModelEntry::Unavailable { reason, .. } => reason.as_str(),
-            other => panic!("应 Unavailable: {other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        reasons,
-        vec!["字段不完整：缺少分辨率", "字段不完整：缺少时长"]
-    );
-}
-
-#[test]
 fn top_level_failures_are_err() {
+    let locals = default_local_models().models;
     for raw in [
         "not json",
         r#"{"code":500,"data":[]}"#,
         r#"{"code":200,"data":[]}"#,
     ] {
-        let problems = parse_catalog(raw, &["SEED".to_string()], 0, 0).unwrap_err();
+        let problems = parse_catalog(raw, &locals, 0, 0).unwrap_err();
         assert_eq!(problems.len(), 1, "raw={raw}");
         assert_eq!(problems[0].kind, ProblemKind::Upstream4xx, "raw={raw}");
     }
 }
 
 #[test]
-fn effective_models_env_overrides_config() {
-    let whitelist =
-        effective_models(&["SEED_MINI".to_string()], Some("seed_v25, SEED"), 42).unwrap();
-
-    assert_eq!(whitelist.codes, vec!["SEED_V25", "SEED"]);
-    assert!(whitelist.problems.is_empty());
+fn default_local_model_list_is_valid() {
+    assert!(validate_local_models(&default_local_models(), 0).is_ok());
 }
 
 #[test]
-fn effective_models_reports_invalid_and_duplicate() {
-    let whitelist = effective_models(&[], Some("SEED,,seed"), 42).unwrap();
+fn bad_local_model_list_reports_each_problem() {
+    let mut model: LocalModel = default_local_models().models.remove(0);
+    model.code.clear();
+    model.ratios.clear();
+    model.max_images = 0;
+    let mut duplicate = model.clone();
+    duplicate.code = "SEED_MINI".into();
+    let list = LocalModelList {
+        schema_version: 9,
+        models: vec![model, duplicate],
+    };
 
-    assert_eq!(whitelist.codes, vec!["SEED"]);
-    assert_eq!(whitelist.problems.len(), 2);
-    assert!(
-        whitelist
-            .problems
-            .iter()
-            .all(|problem| problem.kind == ProblemKind::Invalid)
-    );
-}
-
-#[test]
-fn effective_models_empty_is_err() {
-    let problems = effective_models(&[], Some(" , "), 42).unwrap_err();
-    assert!(!problems.is_empty());
-    assert!(
-        problems
-            .iter()
-            .all(|problem| problem.kind == ProblemKind::Invalid)
-    );
+    let problems = validate_local_models(&list, 0).unwrap_err();
+    let messages: Vec<&str> = problems.iter().map(|problem| problem.message.as_str()).collect();
+    assert!(messages.iter().any(|message| message.contains("schemaVersion")));
+    assert!(messages.iter().any(|message| message.contains("模型标识不能为空")));
+    assert!(messages.iter().any(|message| message.contains("ratios")));
+    assert!(messages.iter().any(|message| message.contains("maxImages")));
 }

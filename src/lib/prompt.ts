@@ -5,6 +5,9 @@
  * 只认 `[img=N]`，N 为十进制、无空格、无前导 `+`；大小写不敏感；N 从 1 数。
  */
 
+import type { Spec } from "../api";
+import { moveItem } from "./intake";
+
 const REFERENCE = /\[img=(\d+)\]/gi;
 
 export type Chunk =
@@ -66,6 +69,40 @@ export function removeImage(text: string, removedIndex: number): string {
     out.push(chunk.raw);
   }
   return out.join("");
+}
+
+/**
+ * 拖拽排序：图片数组与 `[img=N]` 一起变，保证引用仍指向同一张图。
+ *
+ * `from` / `to` 是从 0 数的槽位；越界交给 `moveItem` 原样返回。
+ */
+export function reorderImages(
+  text: string,
+  images: Spec[],
+  from: number,
+  to: number,
+): { text: string; images: Spec[] } {
+  const nextImages = moveItem(images, from, to);
+  if (nextImages === images) return { text, images };
+
+  const order = moveItem(
+    Array.from({ length: images.length }, (_, index) => index + 1),
+    from,
+    to,
+  );
+  const remap = new Map<number, number>();
+  order.forEach((oldIndex, position) => remap.set(oldIndex, position + 1));
+
+  const out: string[] = [];
+  for (const chunk of parse(text)) {
+    if (chunk.type === "text") {
+      out.push(chunk.text);
+      continue;
+    }
+    const next = remap.get(chunk.index);
+    out.push(next === undefined ? chunk.raw : `[img=${next}]`);
+  }
+  return { text: out.join(""), images: nextImages };
 }
 
 /** 在光标处插入引用；`selectionStart` 无效时追加到末尾。 */

@@ -433,6 +433,7 @@ export function SettingsPanel({ open, state, onClose }: SettingsPanelProps) {
               ? ` · ${new Date(state.catalog.fetchedAt).toLocaleString()}`
               : ""}
           </div>
+          <div className="mt-0.5">模型清单：改 data/models.json 可增删，重启生效。</div>
           <div className="mt-0.5 break-all font-mono text-[10.5px] text-[var(--color-faint)]">
             输出：{state.config.outputDir}
           </div>

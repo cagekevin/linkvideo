@@ -12,7 +12,7 @@ use crate::adapters::clock::Clock;
 use crate::adapters::fs::{long_path, write_atomic};
 use crate::adapters::http::{CatalogTransport, HttpError};
 use crate::adapters::log::{Level, LogSink};
-use crate::domain::catalog::{Catalog, parse_catalog};
+use crate::domain::catalog::{Catalog, LocalModel, parse_catalog};
 use crate::domain::problem::{Problem, ProblemKind};
 
 const TTL_MS: u64 = 10 * 60 * 1000;
@@ -32,6 +32,8 @@ pub struct CatalogStore {
     cache_path: PathBuf,
     transport: Arc<dyn CatalogTransport>,
     clock: Arc<dyn Clock>,
+    /// 本地清单是能力真源；上游只补 `apiCode` / 价格 / 维护态。
+    locals: Vec<LocalModel>,
     state: RwLock<CatalogSnapshot>,
     /// 刷新串行化：网络请求不能在状态锁里跑，也不能让两次刷新互相覆盖。
     refresh_lock: Mutex<()>,
@@ -42,15 +44,16 @@ impl CatalogStore {
         root: &Path,
         transport: Arc<dyn CatalogTransport>,
         clock: Arc<dyn Clock>,
-        codes: &[String],
+        locals: &[LocalModel],
     ) -> Self {
         let cache_path = catalog_cache(root);
         let now = clock.wall_ms();
-        let (catalog, problems) = load_cache(&cache_path, codes, now);
+        let (catalog, problems) = load_cache(&cache_path, locals, now);
         Self {
             cache_path,
             transport,
             clock,
+            locals: locals.to_vec(),
             state: RwLock::new(CatalogSnapshot { catalog, problems }),
             refresh_lock: Mutex::new(()),
         }
@@ -64,12 +67,7 @@ impl CatalogStore {
     }
 
     /// `force = false` 且缓存未过 TTL 时直接返回；拉取 / 解析失败保留旧目录并记 `problems`。
-    pub fn refresh(
-        &self,
-        codes: &[String],
-        force: bool,
-        log: &LogSink,
-    ) -> Result<(), Vec<Problem>> {
+    pub fn refresh(&self, force: bool, log: &LogSink) -> Result<(), Vec<Problem>> {
         let _refreshing = self
             .refresh_lock
             .lock()
@@ -94,7 +92,7 @@ impl CatalogStore {
             }
         };
 
-        let catalog = match parse_catalog(&body, codes, now, now) {
+        let catalog = match parse_catalog(&body, &self.locals, now, now) {
             Ok(catalog) => catalog,
             Err(problems) => {
                 self.set_problems(problems.clone());
@@ -138,7 +136,7 @@ struct CatalogCache {
     body: String,
 }
 
-fn load_cache(path: &Path, codes: &[String], now: u64) -> (Option<Arc<Catalog>>, Vec<Problem>) {
+fn load_cache(path: &Path, locals: &[LocalModel], now: u64) -> (Option<Arc<Catalog>>, Vec<Problem>) {
     let text = match std::fs::read_to_string(long_path(path)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (None, Vec::new()),
@@ -179,7 +177,7 @@ fn load_cache(path: &Path, codes: &[String], now: u64) -> (Option<Arc<Catalog>>,
         );
     }
 
-    match parse_catalog(&cache.body, codes, cache.fetched_at, now) {
+    match parse_catalog(&cache.body, locals, cache.fetched_at, now) {
         Ok(catalog) => (Some(Arc::new(catalog)), Vec::new()),
         Err(problems) => {
             let detail = problems
@@ -276,15 +274,12 @@ mod tests {
     use super::*;
     use crate::adapters::clock::FakeClock;
     use crate::adapters::test_support::TempDir;
-    use crate::domain::catalog::ModelEntry;
+    use crate::domain::catalog::{ModelEntry, default_local_models};
 
     const LIVE: &str = include_str!("../../tests/fixtures/catalog/live-2026-12-02.json");
 
-    fn codes() -> Vec<String> {
-        ["SEED_MINI", "SEED_V25", "SEED", "GEMINI_OMNI_FLASH_1_1"]
-            .iter()
-            .map(|value| value.to_string())
-            .collect()
+    fn locals() -> Vec<crate::domain::catalog::LocalModel> {
+        default_local_models().models
     }
 
     struct FakeTransport {
@@ -336,7 +331,7 @@ mod tests {
             root,
             transport as Arc<dyn CatalogTransport>,
             clock as Arc<dyn Clock>,
-            &codes(),
+            &locals(),
         )
     }
 
@@ -353,7 +348,7 @@ mod tests {
         assert!(snapshot.problems.is_empty());
         let catalog = snapshot.catalog.expect("缓存应能载入");
         assert_eq!(catalog.fetched_at, 1_000);
-        assert_eq!(catalog.entries.len(), 4);
+        assert_eq!(catalog.entries.len(), 5);
         assert_eq!(transport.calls(), 0);
     }
 
@@ -399,11 +394,11 @@ mod tests {
         let store = store_with(dir.path(), Arc::clone(&transport), clock);
         assert!(store.snapshot().catalog.is_none());
 
-        store.refresh(&codes(), true, &LogSink::disabled()).unwrap();
+        store.refresh(true, &LogSink::disabled()).unwrap();
 
         let snapshot = store.snapshot();
         assert!(snapshot.problems.is_empty());
-        assert_eq!(snapshot.catalog.unwrap().entries.len(), 4);
+        assert_eq!(snapshot.catalog.unwrap().entries.len(), 5);
         assert_eq!(transport.calls(), 1);
 
         let cached: serde_json::Value =
@@ -423,7 +418,7 @@ mod tests {
         let store = store_with(dir.path(), Arc::clone(&transport), clock);
 
         let problems = store
-            .refresh(&codes(), true, &LogSink::disabled())
+            .refresh(true, &LogSink::disabled())
             .unwrap_err();
 
         assert_eq!(problems.len(), 1);
@@ -445,7 +440,7 @@ mod tests {
         let store = store_with(dir.path(), transport, clock);
 
         let problems = store
-            .refresh(&codes(), true, &LogSink::disabled())
+            .refresh(true, &LogSink::disabled())
             .unwrap_err();
 
         assert_eq!(problems[0].kind, ProblemKind::Upstream4xx);
@@ -461,10 +456,10 @@ mod tests {
         let store = store_with(dir.path(), Arc::clone(&transport), clock);
         let log = LogSink::disabled();
 
-        store.refresh(&codes(), false, &log).unwrap();
+        store.refresh(false, &log).unwrap();
         assert_eq!(transport.calls(), 0);
 
-        store.refresh(&codes(), true, &log).unwrap();
+        store.refresh(true, &log).unwrap();
         assert_eq!(transport.calls(), 1);
     }
 
@@ -487,11 +482,11 @@ mod tests {
         let clock = Arc::new(FakeClock::new(2_000, 0));
         let store = store_with(dir.path(), transport, clock);
 
-        store.refresh(&codes(), true, &LogSink::disabled()).unwrap();
+        store.refresh(true, &LogSink::disabled()).unwrap();
 
         let snapshot = store.snapshot();
         let catalog = snapshot.catalog.expect("零可用也应替换成有效目录");
-        assert_eq!(catalog.entries.len(), 4);
+        assert_eq!(catalog.entries.len(), 5);
         assert!(
             catalog
                 .entries

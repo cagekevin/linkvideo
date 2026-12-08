@@ -6,6 +6,7 @@ pub mod config;
 pub mod enqueue;
 pub mod events;
 pub mod library;
+pub mod model_list;
 pub mod notify;
 pub mod paste;
 pub mod preflight;

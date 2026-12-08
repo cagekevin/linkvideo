@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-pub const DEFAULT_PORT: u16 = 17863;
+pub const DEFAULT_PORT: u16 = 17864;
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

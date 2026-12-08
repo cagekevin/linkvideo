@@ -1,7 +1,5 @@
 //! 配置形状。字段名走 camelCase；缺字段用默认值，未知键报错。
 
-use std::collections::HashSet;
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::domain::problem::Problem;
@@ -17,7 +15,6 @@ pub struct Config {
     pub max_attempts: u32,
     pub download_retries: u32,
     pub rate_limit_alert_hours: u32,
-    pub models: Vec<String>,
     pub defaults: Defaults,
     pub output_dir: String,
     pub previous_output_dir: Option<String>,
@@ -44,12 +41,6 @@ impl Default for Config {
             max_attempts: 3,
             download_retries: 3,
             rate_limit_alert_hours: 6,
-            models: vec![
-                "SEED_MINI".into(),
-                "SEED_V25".into(),
-                "SEED".into(),
-                "GEMINI_OMNI_FLASH_1_1".into(),
-            ],
             defaults: Defaults::default(),
             output_dir: "output".into(),
             previous_output_dir: None,
@@ -90,18 +81,6 @@ impl Config {
         }
         if self.max_attempts > 10 {
             return invalid("maxAttempts", "必须在 0–10");
-        }
-        if self.models.is_empty() {
-            return invalid("models", "至少一个模型");
-        }
-        let mut seen = HashSet::new();
-        for model in &self.models {
-            if model.is_empty() {
-                return invalid("models", "模型标识不能为空");
-            }
-            if !seen.insert(model) {
-                return invalid("models", "模型标识不能重复");
-            }
         }
         if self.defaults.model.is_empty() {
             return invalid("defaults.model", "不能为空");
