@@ -242,7 +242,6 @@ export function DraftsPanel({
           <EmptyState
             icon={<Inbox size={18} />}
             title="待发为空"
-            description="在右边填好一条，点「加入待发」。"
           />
         ) : (
           <div className="flex flex-col gap-1.5">
@@ -419,7 +418,6 @@ export function DraftsPanel({
       <Modal
         open={preview !== null}
         title="将发出的请求体"
-        description="与提交共用同一个构造点；图片地址在提交时才上传。"
         onClose={() => setPreview(null)}
         footer={
           <Button variant="ghost" onClick={() => setPreview(null)}>

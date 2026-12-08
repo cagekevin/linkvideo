@@ -289,7 +289,6 @@ export function AppShell() {
                 <EmptyState
                   icon={<KeyRound size={18} />}
                   title="先填 API Key"
-                  description="填好之后就能拉取模型目录、开始生成；历史记录仍然可以看。"
                   action={
                     <Button
                       variant="primary"
@@ -305,7 +304,6 @@ export function AppShell() {
                   <EmptyState
                     icon={<ListChecks size={18} />}
                     title="目录还没拉到"
-                    description="模型列表来自上游；下面是这次拉取的问题，可点重试。"
                     action={
                       <Button variant="secondary" onClick={refresh} icon={<RefreshCw size={13} />}>
                         重试

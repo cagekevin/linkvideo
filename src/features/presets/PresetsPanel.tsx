@@ -60,7 +60,6 @@ export function PresetsPanel({
     seed ? { name: "", text: seed.text, images: seed.images } : null,
   );
   const [pendingApply, setPendingApply] = useState<PresetView | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<PresetView | null>(null);
   const [busy, setBusy] = useState(false);
   const notice = presets.view?.notice;
   // 编辑态才是拖入落点：列表态没有可加的素材。
@@ -143,18 +142,15 @@ export function PresetsPanel({
     }
   };
 
-  const confirmDelete = async () => {
-    if (!pendingDelete) return;
-    const problems = await presets.remove(pendingDelete.id);
+  const deletePreset = async (preset: PresetView) => {
+    const problems = await presets.remove(preset.id);
     for (const problem of problems) toast.push(problem.message, "error");
-    setPendingDelete(null);
   };
 
   return (
     <Modal
       open={open}
       title={editing ? (editing.id ? "修改预设" : "新建预设") : "预设"}
-      description={editing ? "正文必填；名字可以留空。" : "点一张 = 把正文和素材一起填进编辑区。"}
       onClose={onClose}
       size="panel"
       footer={
@@ -188,7 +184,7 @@ export function PresetsPanel({
     >
       {editing ? (
         <div ref={editingRef} className="flex flex-col gap-3 pr-1">
-          <Field label="素材" hint="点「加图」、粘贴（⌘V）或拖进来；拖动缩略图可排序，跟提示词一起存">
+          <Field label="素材">
             <ImageGrid
               images={editing.images}
               onRemove={(index) =>
@@ -212,15 +208,15 @@ export function PresetsPanel({
               value={editing.text}
               onChange={(event) => setEditing({ ...editing, text: event.target.value })}
               onPaste={onPasteInText}
-              placeholder="镜头缓慢推进，人物转头看镜头，自然光"
+              placeholder="提示词"
             />
           </Field>
-          <Field label="名字" hint="留空时用正文首行前 16 字">
+          <Field label="名字">
             <input
               className={CONTROL_CLASS}
               value={editing.name}
               onChange={(event) => setEditing({ ...editing, name: event.target.value })}
-              placeholder="开箱视频"
+              placeholder="名字"
             />
           </Field>
         </div>
@@ -263,7 +259,7 @@ export function PresetsPanel({
                   size="sm"
                   className="h-6 w-6 bg-black/55 text-white hover:bg-black/70"
                   icon={<Trash2 size={11} />}
-                  onClick={() => setPendingDelete(preset)}
+                  onClick={() => void deletePreset(preset)}
                 >
                   删除
                 </Button>
@@ -274,7 +270,6 @@ export function PresetsPanel({
       ) : (
         <EmptyState
           title="还没有预设"
-          description="把常用的镜头语言存下来，下次一键取用。"
           action={
             <Button variant="primary" onClick={() => setEditing({ name: "", text: "", images: [] })}>
               新建
@@ -302,25 +297,6 @@ export function PresetsPanel({
       >
         <p className="text-[13px] text-[var(--color-muted)]">
           可以在设置里关掉这个确认。
-        </p>
-      </Modal>
-
-      <Modal
-        open={pendingDelete !== null}
-        title="删除预设"
-        description={pendingDelete ? `「${pendingDelete.displayName}」会被删掉，素材副本一起删。` : ""}
-        onClose={() => setPendingDelete(null)}
-        footer={
-          <ConfirmFooter
-            confirmLabel="删除"
-            danger
-            onCancel={() => setPendingDelete(null)}
-            onConfirm={() => void confirmDelete()}
-          />
-        }
-      >
-        <p className="text-[13px] text-[var(--color-muted)]">
-          已经加进待发或发布过的任务不受影响。
         </p>
       </Modal>
     </Modal>

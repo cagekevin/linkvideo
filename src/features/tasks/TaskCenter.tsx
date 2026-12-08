@@ -162,7 +162,7 @@ export function TaskCenter({
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索提示词 / 短码 / 模型"
+            placeholder="搜索"
             className="ml-auto w-36 rounded-[8px] border border-black/[0.1] bg-white px-2 py-1 text-[11.5px] placeholder:text-[var(--color-faint)] focus:border-[var(--color-primary)]/60 focus:outline-none"
           />
         </div>
@@ -172,11 +172,6 @@ export function TaskCenter({
         {visible.length === 0 ? (
           <EmptyState
             title={tasks.length === 0 ? "还没有任务" : "没有匹配的任务"}
-            description={
-              tasks.length === 0
-                ? "在右边填好一条，点「发布」后会出现在这里。"
-                : "换个筛选或关键词试试。"
-            }
             action={
               tasks.length === 0 && onLoadExample ? (
                 <Button variant="secondary" onClick={onLoadExample}>
@@ -375,7 +370,7 @@ export function TaskCenter({
       <Modal
         open={retryId !== null}
         title="重试这条任务"
-        description="重试会再提交一次、再扣一次点数。已完成但文件没了的任务也走这里。"
+        description="会再提交一次，再扣一次点数。"
         dismissible={!busy}
         onClose={() => setRetryId(null)}
         footer={

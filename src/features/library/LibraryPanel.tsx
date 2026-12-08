@@ -10,7 +10,7 @@ import { LibraryGrid } from "../../components/media/LibraryGrid";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { CONTROL_CLASS } from "../../components/ui/Field";
-import { ConfirmFooter, Modal } from "../../components/ui/Modal";
+import { Modal } from "../../components/ui/Modal";
 import { useToast } from "../../components/ui/Toast";
 import { useImageIntake } from "../../hooks/useImageIntake";
 import { specPaths } from "../../lib/intake";
@@ -36,7 +36,6 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
   const library = useLibrary();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
-  const [pendingDelete, setPendingDelete] = useState<LibraryItem | null>(null);
 
   useEffect(() => {
     if (open) void library.reload();
@@ -83,18 +82,15 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
     }
   };
 
-  const confirmDelete = async () => {
-    if (!pendingDelete) return;
-    const problems = await library.remove(pendingDelete.name);
+  const deleteItem = async (item: LibraryItem) => {
+    const problems = await library.remove(item.name);
     for (const problem of problems) toast.push(problem.message, "error");
-    setPendingDelete(null);
   };
 
   return (
     <Modal
       open={open}
       title="素材库"
-      description="放进去的图片，以后任何一条任务都能直接取。"
       onClose={onClose}
       size="panel"
       footer={
@@ -115,7 +111,7 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
           className={CONTROL_CLASS}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="按文件名过滤"
+          placeholder="过滤"
         />
 
         {library.error ? (
@@ -130,42 +126,19 @@ export function LibraryPanel({ open, onClose, onPickSpec }: LibraryPanelProps) {
             }
           />
         ) : visible.length === 0 ? (
-          <EmptyState
-            title={query ? "没有匹配的文件" : "素材库是空的"}
-            description={
-              query
-                ? "换个关键词试试。"
-                : "点「加图」选文件、粘贴剪贴板图片，或把图片拖进面板。"
-            }
-          />
+          <EmptyState title={query ? "没有匹配的文件" : "素材库是空的"} />
         ) : (
           <div className="pr-1">
             <LibraryGrid
               items={visible}
               thumbs={library.thumbs}
               onPick={(item) => void use(item)}
-              onDelete={(item) => setPendingDelete(item)}
+              onDelete={(item) => void deleteItem(item)}
               busy={busy}
             />
           </div>
         )}
       </div>
-
-      <Modal
-        open={pendingDelete !== null}
-        title="从素材库删掉"
-        description={
-          pendingDelete
-            ? `${pendingDelete.name} 会被删掉。正在用它编辑的那条会显示破图。`
-            : ""
-        }
-        onClose={() => setPendingDelete(null)}
-        footer={<ConfirmFooter confirmLabel="删掉" danger onCancel={() => setPendingDelete(null)} onConfirm={() => void confirmDelete()} />}
-      >
-        <p className="text-[13px] text-[var(--color-muted)]">
-          不会检查还有没有任务在用 —— 编辑区里那张会变破图，你一眼能看见。
-        </p>
-      </Modal>
     </Modal>
   );
 }

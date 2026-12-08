@@ -69,7 +69,6 @@ export function HelpPanel({ open, onClose }: { open: boolean; onClose: () => voi
     <Modal
       open={open}
       title="帮助"
-      description="贴诊断信息就能开始排查；日志里每条记录都带 8 位短码。"
       onClose={onClose}
       width={560}
       footer={

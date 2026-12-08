@@ -324,11 +324,11 @@ export function Composer({
               />
             </div>
             <div className="flex shrink-0 items-center">
-              <Button variant="ghost" size="sm" onClick={onOpenLibrary} icon={<Images size={13} />}>
-                素材库
-              </Button>
               <Button variant="ghost" size="sm" onClick={onOpenPresets} icon={<Bookmark size={13} />}>
                 预设
+              </Button>
+              <Button variant="ghost" size="sm" onClick={onOpenLibrary} icon={<Images size={13} />}>
+                素材库
               </Button>
               <Button
                 variant="icon"
@@ -348,7 +348,7 @@ export function Composer({
             <textarea
               ref={promptRef}
               value={prompt}
-              placeholder="用 [img=N] 引用第 N 张图，例如：商品主体是 [img=1]"
+              placeholder="[img=N] 引用图片"
               onChange={(event) => setPrompt(event.target.value)}
               onPaste={onPasteInText}
               onSelect={(event) => {
@@ -382,7 +382,7 @@ export function Composer({
 
         <div className="flex shrink-0 flex-col gap-1.5 border-t border-[var(--color-line)] px-3 py-2">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-caption text-[var(--color-muted)]">拖动选择时长</span>
+            <span className="text-caption text-[var(--color-muted)]">时长</span>
             <div className="flex items-stretch overflow-hidden rounded-[6px] border border-[var(--color-line-strong)] bg-white">
               <span className="flex min-w-[56px] items-center justify-center px-2 text-label text-[var(--color-ink)]">
                 {duration} 秒

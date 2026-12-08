@@ -141,7 +141,6 @@ export function SettingsPanel({ open, state, onClose }: SettingsPanelProps) {
     <Modal
       open={open}
       title="设置"
-      description="key 只写进 data/.env，界面不回显；其余写入 data/config.json。"
       dismissible={!busy}
       onClose={onClose}
       footer={
@@ -161,12 +160,12 @@ export function SettingsPanel({ open, state, onClose }: SettingsPanelProps) {
           <div className="text-[11.5px] text-[var(--color-muted)]">
             {state.hasApiKey ? "已配置 API Key" : "还没有 API Key"}
           </div>
-          <Field label="API Key" hint="粘贴后点「保存并验证」；无效 key 会当场报错。">
+          <Field label="API Key">
             <input
               type="password"
               value={key}
               onChange={(event) => setKey(event.target.value)}
-              placeholder={state.hasApiKey ? "输入新 key 以替换" : "粘贴 API Key"}
+              placeholder="API Key"
               className={CONTROL_CLASS}
               autoComplete="off"
             />
@@ -411,7 +410,7 @@ export function SettingsPanel({ open, state, onClose }: SettingsPanelProps) {
             <Button variant="secondary" size="sm" disabled={busy} onClick={clearThumbs}>
               清空缩略图缓存
             </Button>
-            <span className="text-[11px] text-[var(--color-faint)]">随时可清，程序会重建。</span>
+
           </div>
         </section>
 

@@ -84,7 +84,7 @@ export function ImageGrid({
               setDragging(null);
               if (from !== null) onReorder?.(from, index);
             }}
-            title={draggable ? "拖到其他槽位调整顺序" : undefined}
+            title={draggable ? "拖动排序" : undefined}
             className={`group relative ${dragging === index ? "opacity-40" : ""}`}
           >
             {onInsert ? (

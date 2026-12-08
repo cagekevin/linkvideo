@@ -66,7 +66,7 @@ export function Modal({
         aria-label={title}
         className={
           panel
-            ? "flex max-h-[calc(100vh-64px)] w-[min(1040px,calc(100vw-64px))] flex-col overflow-hidden rounded-[14px] bg-[var(--color-surface)] shadow-[0_18px_50px_rgba(0,0,0,0.22)]"
+            ? "flex min-h-[75vh] min-w-[75vw] max-h-[calc(100vh-64px)] w-[min(1040px,calc(100vw-64px))] flex-col overflow-hidden rounded-[14px] bg-[var(--color-surface)] shadow-[0_18px_50px_rgba(0,0,0,0.22)]"
             : "w-full overflow-hidden rounded-[14px] bg-[var(--color-surface)] shadow-[0_18px_50px_rgba(0,0,0,0.22)]"
         }
         style={panel ? undefined : { maxWidth: width }}

@@ -19,7 +19,7 @@ export function ImageAddButton({ onPick, disabled = false, className = "" }: Ima
       type="button"
       onClick={onPick}
       disabled={disabled}
-      title="加图：选文件 / ⌘V 粘贴 / 拖进面板"
+      title="加图"
       className={`flex h-16 w-16 shrink-0 flex-col items-center justify-center gap-0.5 rounded-[var(--radius-control)] border border-dashed border-[var(--color-line-strong)] text-caption text-[var(--color-faint)] transition-colors hover:border-[var(--color-primary)]/50 hover:bg-[var(--color-primary-soft)] hover:text-[var(--color-primary)] disabled:opacity-40 ${className}`}
     >
       <ImagePlus size={16} />
