@@ -13,7 +13,16 @@ import { useViewer } from "./Viewer";
  * 还没生成（含待发）什么都不显示 —— 不拿占位冒充产物。
  */
 
-export function CardRefs({ images, compact = false }: { images: Spec[]; compact?: boolean }) {
+export function CardRefs({
+  images,
+  compact = false,
+  prompt,
+}: {
+  images: Spec[];
+  compact?: boolean;
+  /** 有提示词时，大图工具栏多一个「复制提示词」。 */
+  prompt?: string;
+}) {
   const viewer = useViewer();
   const [broken, setBroken] = useState<Record<number, boolean>>({});
   const shown = compact ? images.slice(0, 1) : images;
@@ -33,7 +42,13 @@ export function CardRefs({ images, compact = false }: { images: Spec[]; compact?
             type="button"
             title={src ? `${label}（点击看大图）` : label}
             onClick={() => {
-              if (src) viewer.open({ src, title: label });
+              if (!src) return;
+              viewer.open({
+                src,
+                kind: "image",
+                prompt,
+                absPath: spec.source.type === "local" ? spec.source.path : null,
+              });
             }}
             className={box}
           >

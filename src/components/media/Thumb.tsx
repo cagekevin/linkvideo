@@ -34,7 +34,7 @@ export function Thumb({ absPath, kind, className = "" }: ThumbProps) {
   const zoom = (event: { preventDefault: () => void; stopPropagation: () => void }) => {
     event.preventDefault();
     event.stopPropagation();
-    viewer.open({ src: url, title: "图片" });
+    viewer.open({ src: url, kind: "image", absPath });
   };
 
   return (

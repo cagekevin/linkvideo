@@ -290,7 +290,7 @@ export function DraftsPanel({
                       aria-label="选择这条待发"
                       className="mt-1 shrink-0"
                     />
-                    <CardRefs images={draft.images} compact />
+                    <CardRefs images={draft.images} compact prompt={draft.prompt} />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <StatusBadge

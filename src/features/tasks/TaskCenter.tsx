@@ -10,6 +10,7 @@ import {
   type TaskView,
 } from "../../api";
 import { CardRefs, ResultThumb } from "../../components/media/CardMedia";
+import { useViewer } from "../../components/media/Viewer";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ConfirmFooter, Modal } from "../../components/ui/Modal";
@@ -18,7 +19,6 @@ import { estimateRemaining } from "../../lib/eta";
 import { formatElapsed } from "../../lib/format";
 import { TONE_CLASS, toneOf } from "../../lib/status";
 import { refresh } from "../../state/store";
-import { Player } from "./Player";
 
 /**
  * 任务中心：按 lovart 的层级——顶栏只留标题/计数/菜单，正文分处理中 / 排队中 / 已结束。
@@ -81,8 +81,8 @@ export function TaskCenter({
   onLoadExample,
 }: TaskCenterProps) {
   const toast = useToast();
+  const viewer = useViewer();
   const [retryId, setRetryId] = useState<string | null>(null);
-  const [playing, setPlaying] = useState<TaskView | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [queuedOpen, setQueuedOpen] = useState(false);
@@ -229,7 +229,7 @@ export function TaskCenter({
         className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--color-line)] bg-[var(--color-surface)] p-3 [content-visibility:auto] [contain-intrinsic-size:auto_220px]"
       >
         <div className="flex items-stretch gap-2">
-          <CardRefs images={task.images} />
+          <CardRefs images={task.images} prompt={task.prompt} />
           <div className="flex min-w-0 flex-1 flex-col gap-1.5">
             <div className="flex min-w-0 items-center gap-1.5">
               <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_CLASS[tone].dot}`} />
@@ -306,7 +306,16 @@ export function TaskCenter({
 
         <ResultThumb
           files={task.files}
-          onPlay={task.actions.canPlay ? () => setPlaying(task) : undefined}
+          onPlay={
+            task.actions.canPlay
+              ? () => {
+                  const src = assetUrl(
+                    task.files.find((file) => file.present)?.absPath ?? null,
+                  );
+                  if (src) viewer.open({ src, kind: "video", prompt: task.prompt });
+                }
+              : undefined
+          }
         />
       </article>
     );
@@ -520,17 +529,6 @@ export function TaskCenter({
             : null}
         </div>
       ) : null}
-
-      <Player
-        open={playing !== null}
-        src={
-          playing
-            ? assetUrl(playing.files.find((file) => file.present)?.absPath ?? null)
-            : null
-        }
-        title={playing?.prompt ?? "播放"}
-        onClose={() => setPlaying(null)}
-      />
 
       <Modal
         open={retryId !== null}

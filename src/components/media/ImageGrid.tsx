@@ -116,13 +116,13 @@ export function ImageGrid({
                 onClick={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
-                  viewer.open({ src, title: `垫图 ${index + 1}` });
+                  viewer.open({ src, kind: "image", absPath: path });
                 }}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();
                   event.stopPropagation();
-                  viewer.open({ src, title: `垫图 ${index + 1}` });
+                  viewer.open({ src, kind: "image", absPath: path });
                 }}
                 className="absolute bottom-1 right-1 z-10 flex h-5 w-5 cursor-pointer items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100"
               >
