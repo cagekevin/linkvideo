@@ -1,24 +1,40 @@
 @import "tailwindcss";
 
-/* 设计令牌：只在这里定义颜色与圆角，组件里不许再写 `#007AFF` 这类字面量（plan §6.6）。 */
+/* 设计令牌：值直接取 lovart（ui/style.css 的 :root[data-theme="light"]）。
+ * 只在这里定义颜色，组件里不许再写 `#007AFF` 这类字面量（plan §6.6）。 */
 @theme {
-  --color-page: #f5f5f7;
-  --color-surface: #ffffff;
-  --color-subtle: #fafafc;
-  --color-ink: #1d1d1f;
-  --color-muted: #6e6e73;
-  --color-faint: #8e8e93;
-  --color-line: rgba(0, 0, 0, 0.07);
-  --color-line-strong: rgba(0, 0, 0, 0.12);
-  --color-primary: #007aff;
-  --color-primary-hover: #0066d6;
-  --color-primary-soft: rgba(0, 122, 255, 0.08);
-  --color-danger: #ff3b30;
-  --color-warning: #a35a00;
-  --color-warning-soft: rgba(255, 159, 10, 0.12);
+  /* 底色：页面 / 面板 / 控件 / hover */
+  --color-page: #fafafa; /* lovart --bg-sunken，左栏底 */
+  --color-surface: #ffffff; /* lovart --bg */
+  --color-subtle: #f4f4f5; /* lovart --bg-sub：工具条 / 控件底 */
+  --color-hover: #ececee; /* lovart --bg-hover */
+
+  /* 文字：主 / 次 / 弱 */
+  --color-ink: #18181b; /* lovart --ink */
+  --color-muted: #6f6f78; /* lovart --ink-2 */
+  --color-faint: #a6a6ae; /* lovart --ink-3 */
+
+  /* 线：主分隔 / 次级分隔 */
+  --color-line: #e7e7e9; /* lovart --line */
+  --color-line-strong: #d4d4d8;
+  --color-line-soft: #f1f1f3; /* lovart --line-soft */
+
+  /* 语义色：运行 / 成功 / 警告 / 危险 + 各自的浅底 */
+  --color-primary: #2563eb; /* lovart --run */
+  --color-primary-hover: #1d4ed8;
+  --color-primary-soft: #eff4ff; /* lovart --run-bg */
+  --color-success: #15803d; /* lovart --ok */
+  --color-warning: #b45309; /* lovart --warn */
+  --color-warning-soft: #fdf6e8; /* lovart --warn-bg */
+  --color-danger: #b91c1c; /* lovart --bad */
+  --color-danger-soft: #fdeeed; /* lovart --bad-bg */
+
+  /* 阴影：卡片 / 弹层 */
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 5%);
+  --shadow-dialog: 0 14px 44px rgb(0 0 0 / 24%);
 
   /* 三档字号：说明 / 表单标签 / 正文。组件里不再写 text-[11.5px] 这类一次性数值。 */
-  --text-caption: 11.5px;
+  --text-caption: 11px;
   --text-caption--line-height: 16px;
   --text-label: 12px;
   --text-label--line-height: 16px;

@@ -174,24 +174,7 @@ impl Service {
             Ok(input) => input,
             Err(problems) => return (None, problems),
         };
-        let Some(model) = find_model(&catalog, &input.model) else {
-            return (
-                None,
-                vec![Problem::not_found_at(
-                    now,
-                    format!("模型 {} 不在目录里", input.model),
-                )],
-            );
-        };
-        let plan = Plan {
-            ratio: canonical_ratio(&model, input.ratio.as_deref()),
-            model,
-            resolution: input.resolution,
-            duration: input.duration,
-            prompt: input.prompt,
-            voice: input.voice,
-        };
-        match crate::domain::pricing::price(&plan, &catalog, now) {
+        match price_input(&input, &catalog, now) {
             Ok(points) => (Some(points), Vec::new()),
             Err(problems) => (None, problems),
         }
@@ -278,7 +261,7 @@ impl Service {
 
     /// GUI 全量投影：`get_state` 的唯一产出（plan §6.1）。
     ///
-    /// 任务按快照顺序（含 draft）给看板；`drafts` 另按 `seq` 升序给发布顺序。
+    /// `tasks` 按快照倒序给看板（新发布在前，含 draft 供外层过滤）；`drafts` 另按 `seq` 升序给发布顺序。
     pub fn ui_state(&self) -> Result<Value, Problem> {
         let records = self.state.snapshot.load();
         let config = self.state.config.get();
@@ -293,7 +276,7 @@ impl Service {
         let ready = self.ready.load(Ordering::SeqCst);
 
         let mut tasks = Vec::with_capacity(records.len());
-        for record in records.iter() {
+        for record in records.iter().rev() {
             tasks.push(view::view(record, &catalog, &output_dir)?);
         }
 
@@ -1304,7 +1287,7 @@ impl Service {
         };
 
         let unresolved: Vec<String> = (0..record.images.len())
-            .map(|index| format!("image{}, #{}", if record.images.len() == 1 { "Url" } else { "List" }, index + 1))
+            .map(|index| format!("imageList, #{}", index + 1))
             .collect();
         let request = crate::adapters::http::CreateTaskRequest {
             api_code: model.api_code.clone(),
@@ -1554,7 +1537,15 @@ fn prepare_all(
     {
         problems.append(&mut found);
         match prepare(state, wish, catalog) {
-            Ok(input) => inputs.push(input),
+            Ok(input) => match price_input(&input, catalog, state.clock.wall_ms()) {
+                Ok(_) => inputs.push(input),
+                Err(mut found) => {
+                    for problem in &mut found {
+                        problem.subject = Some(Subject::RequestIndex(index));
+                    }
+                    problems.append(&mut found);
+                }
+            },
             Err(mut found) => {
                 for problem in &mut found {
                     problem.subject = Some(Subject::RequestIndex(index));
@@ -1565,6 +1556,26 @@ fn prepare_all(
     }
 
     (inputs, problems)
+}
+
+/// 单条入队输入的报价：模型解析 → `Plan` → `price()`。
+/// 报价与入队共用这一条判据，算不出价在写盘前停住。
+fn price_input(input: &DraftInput, catalog: &Catalog, now: u64) -> Result<u32, Vec<Problem>> {
+    let Some(model) = find_model(catalog, &input.model) else {
+        return Err(vec![Problem::not_found_at(
+            now,
+            format!("模型 {} 不在目录里", input.model),
+        )]);
+    };
+    let plan = Plan {
+        ratio: canonical_ratio(&model, input.ratio.as_deref()),
+        model,
+        resolution: input.resolution.clone(),
+        duration: input.duration,
+        prompt: input.prompt.clone(),
+        voice: input.voice,
+    };
+    crate::domain::pricing::price(&plan, catalog, now)
 }
 
 fn empty_wish() -> Wish {
@@ -1954,7 +1965,9 @@ mod tests {
         let tasks = state["tasks"].as_array().unwrap();
         assert_eq!(drafts.len(), 2);
         assert_eq!(tasks.len(), 2, "看板含待发");
-        assert_eq!(drafts[0]["id"], tasks[0]["id"], "同一条快照、同一顺序");
+        let draft_ids: Vec<&str> = drafts.iter().map(|d| d["id"].as_str().unwrap()).collect();
+        let task_ids: Vec<&str> = tasks.iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(task_ids, draft_ids.iter().rev().copied().collect::<Vec<_>>(), "任务新在前、待发仍按 seq");
 
         assert_eq!(state["counts"]["total"], 0, "counts 不含待发");
         assert_eq!(state["counts"]["finished"], 0);
@@ -2668,6 +2681,28 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "发布后待发清空"
+        );
+    }
+
+    #[test]
+    fn create_tasks_rejects_unpriced_wish_without_writing() {
+        let harness = harness();
+        let mut wish = wish_from(&valid_body(&harness, 1));
+        wish.model = Some("NO_PRICE".into());
+
+        let (ids, problems) = harness.service.create_tasks(vec![wish]);
+
+        assert!(ids.is_empty(), "算不出价不能产生待发条目");
+        assert!(
+            problems.iter().any(|problem| problem.field.as_deref() == Some("price")),
+            "拒绝理由要带 price 字段，界面据此提示：{problems:?}"
+        );
+        assert!(
+            harness.service.ui_state().unwrap()["drafts"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "写盘前就停住"
         );
     }
 

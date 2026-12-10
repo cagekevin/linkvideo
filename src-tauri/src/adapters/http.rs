@@ -8,7 +8,7 @@
 //! - 成功只看业务码 `code == 200` —— 整数与字符串两种形态都出现过，HTTP 2xx 不代表成功。
 //! - 目录 GET 不带鉴权，但请求头必须带 `Referer` 与浏览器 UA。
 //! - 建单的 `videoType` 要用目录里的 `api_code`，不是展示用的 `code`。
-//! - `imageUrl`（单张）与 `imageList`（多张）互斥，同一次只能出一个。
+//! - 图片一律走 `imageList`：单张也是单项数组；部分模型只认这个字段。
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -505,7 +505,7 @@ impl Http {
     }
 }
 
-/// 建单请求体：`videoType` 必须是 `api_code`；`imageUrl` / `imageList` 互斥。
+/// 建单请求体：`videoType` 必须是 `api_code`；图片一律 `imageList`，一张也是单项数组。
 pub(crate) fn create_body(request: &CreateTaskRequest) -> Value {
     let mut body = serde_json::Map::new();
     body.insert("videoType".into(), json!(request.api_code));
@@ -513,16 +513,7 @@ pub(crate) fn create_body(request: &CreateTaskRequest) -> Value {
     body.insert("prompt".into(), json!(request.prompt));
     body.insert("resolution".into(), json!(request.resolution));
     body.insert("aspectRatio".into(), json!(request.ratio));
-
-    match request.image_urls.len() {
-        1 => {
-            body.insert("imageUrl".into(), json!(request.image_urls[0]));
-        }
-        n if n >= 2 => {
-            body.insert("imageList".into(), json!(request.image_urls));
-        }
-        _ => {}
-    }
+    body.insert("imageList".into(), json!(request.image_urls));
 
     if request.voice {
         body.insert("voice".into(), json!(true));
@@ -753,13 +744,13 @@ mod tests {
     }
 
     #[test]
-    fn create_body_uses_api_code_and_exclusive_image_fields() {
+    fn create_body_always_uses_image_list() {
         let one = create_body(&request(vec!["https://a"]));
         assert_eq!(one["videoType"], "doubao-seedance-2-0-mini");
         assert_eq!(one["videoTime"], 5);
         assert_eq!(one["aspectRatio"], "9:16");
-        assert_eq!(one["imageUrl"], "https://a");
-        assert!(one.get("imageList").is_none());
+        assert_eq!(one["imageList"][0], "https://a");
+        assert!(one.get("imageUrl").is_none());
         assert!(one.get("voice").is_none());
 
         let two = create_body(&request(vec!["https://a", "https://b"]));

@@ -239,21 +239,12 @@ export function AppShell() {
 
       <div className="flex min-h-0 flex-1">
         <aside
-          className="flex min-h-0 shrink-0 flex-col border-r border-black/[0.06] bg-[var(--color-surface)]"
+          className="flex min-h-0 shrink-0 flex-col border-r border-[var(--color-line)] bg-[var(--color-page)]"
           style={{ width: sidebarWidth }}
         >
-          <div className="flex h-9 shrink-0 items-center justify-between px-3">
-            <span className="text-[11.5px] font-medium tracking-wide text-[var(--color-faint)]">
-              任务中心
-            </span>
-            {state?.publish ? (
-              <span className="text-[11px] text-[var(--color-muted)]">
-                发布中 {state.publish.done}/{state.publish.total}
-              </span>
-            ) : null}
-          </div>
           <TaskCenter
             tasks={published}
+            total={state?.counts.total ?? 0}
             spentTotal={state?.counts.spentTotal ?? 0}
             concurrency={state?.config.concurrency ?? 1}
             onLoadIntoEditor={loadIntoEditor}
@@ -265,10 +256,13 @@ export function AppShell() {
           role="separator"
           aria-orientation="vertical"
           onMouseDown={onWidthHandle}
-          className="w-px shrink-0 cursor-col-resize bg-black/[0.06] transition-colors hover:bg-[var(--color-primary)]/40"
+          className="w-px shrink-0 cursor-col-resize bg-[var(--color-line)] transition-colors hover:bg-[var(--color-primary)]/40"
         />
 
-        <div ref={rightRef} className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div
+          ref={rightRef}
+          className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--color-surface)]"
+        >
           <section className="flex min-h-0 shrink-0 flex-col" style={{ height: editorHeight }}>
             <div className="min-h-0 flex-1 overflow-y-auto">
               {error ? (

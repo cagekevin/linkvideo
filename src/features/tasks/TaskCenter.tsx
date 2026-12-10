@@ -1,14 +1,5 @@
-import { useEffect, useState } from "react";
-import {
-  Archive,
-  Copy,
-  Download,
-  FolderOpen,
-  Pencil,
-  Play,
-  RotateCcw,
-  Trash2,
-} from "lucide-react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { ChevronRight, Copy, EllipsisVertical } from "lucide-react";
 import {
   assetUrl,
   deleteTasks,
@@ -18,29 +9,29 @@ import {
   saveTaskToLibrary,
   type TaskView,
 } from "../../api";
+import { CardRefs, ResultThumb } from "../../components/media/CardMedia";
 import { Button } from "../../components/ui/Button";
-import { Card } from "../../components/ui/Card";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ConfirmFooter, Modal } from "../../components/ui/Modal";
-import { StatusBadge } from "../../components/ui/StatusBadge";
 import { useToast } from "../../components/ui/Toast";
 import { estimateRemaining } from "../../lib/eta";
 import { formatElapsed } from "../../lib/format";
-import { toneOf } from "../../lib/status";
-import type { TaskStage } from "../../api";
+import { TONE_CLASS, toneOf } from "../../lib/status";
 import { refresh } from "../../state/store";
 import { Player } from "./Player";
 
 /**
- * 任务中心：已发布记录的状态、耗时、花费、ETA 与动作。
+ * 任务中心：按 lovart 的层级——顶栏只留标题/计数/菜单，正文分处理中 / 排队中 / 已结束。
  *
- * 动作资格只读后端给的 `actions`，不在这里按状态推；分组只读 `task.stage`，
- * 颜色只走 `toneOf`，文字一律用 `statusLabel`（plan 09 §0.3）。
+ * 动作资格只读后端 `actions`；分组只读后端 `stage`；异常只渲染已有的 `error` 一份，
+ * 不另造 `abnormal`。颜色只走 `TONE_CLASS`，文字一律用 `statusLabel`。
  */
 
 export type TaskCenterProps = {
   /** 已发布记录（`tasks` 减去 `drafts` 的 id），由外层算好。 */
   tasks: TaskView[];
+  /** 顶部计数：全部已发布记录（不含待发）。 */
+  total: number;
   spentTotal: number;
   concurrency: number;
   onLoadIntoEditor: (id: string) => void;
@@ -48,14 +39,8 @@ export type TaskCenterProps = {
   onLoadExample?: () => void;
 };
 
-type Filter = "all" | TaskStage;
-
-const FILTERS: { key: Filter; label: string }[] = [
-  { key: "all", label: "全部" },
-  { key: "running", label: "在跑" },
-  { key: "queued", label: "排队" },
-  { key: "finished", label: "已结束" },
-];
+/** 异常块用黄还是红：内容审核 / 未产出 / 失效 / 上游 4xx 用警示色，其余用危险色。 */
+const WARN_KINDS = new Set(["content_review", "no_artifact", "expired", "upstream4xx"]);
 
 function elapsedSeconds(task: TaskView, now: number, finished: boolean): number | null {
   if (task.submittedAt == null) return null;
@@ -63,21 +48,56 @@ function elapsedSeconds(task: TaskView, now: number, finished: boolean): number 
   return Math.max(0, (end - task.submittedAt) / 1000);
 }
 
+function clockText(wallMs: number): string {
+  const date = new Date(wallMs);
+  const pad = (value: number) => value.toString().padStart(2, "0");
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fileName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
+/** 固定定位菜单：右对齐贴按钮，下方不够就翻到上方。 */
+function menuStyle(rect: DOMRect, width: number): CSSProperties {
+  const below = window.innerHeight - rect.bottom;
+  return {
+    position: "fixed",
+    right: Math.max(8, window.innerWidth - rect.right),
+    width,
+    zIndex: 60,
+    ...(below > 240
+      ? { top: rect.bottom + 4 }
+      : { bottom: window.innerHeight - rect.top + 4 }),
+  };
+}
+
 export function TaskCenter({
   tasks,
+  total,
   spentTotal,
   concurrency,
   onLoadIntoEditor,
   onLoadExample,
 }: TaskCenterProps) {
   const toast = useToast();
-  const [filter, setFilter] = useState<Filter>("all");
-  const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [retryId, setRetryId] = useState<string | null>(null);
   const [playing, setPlaying] = useState<TaskView | null>(null);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [queuedOpen, setQueuedOpen] = useState(false);
+  const [doneOpen, setDoneOpen] = useState(false);
+  const [bulkKind, setBulkKind] = useState<"done" | "failed" | null>(null);
+  const [boardMenu, setBoardMenu] = useState<DOMRect | null>(null);
+  const [cardMenu, setCardMenu] = useState<{ task: TaskView; rect: DOMRect } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const running = tasks.filter((task) => task.stage === "running");
+  const queued = tasks.filter((task) => task.stage === "queued");
+  const finished = tasks.filter((task) => task.stage === "finished");
+  const doneIds = tasks.filter((task) => task.status === "done").map((task) => task.id);
+  const failedIds = tasks.filter((task) => task.status === "failed").map((task) => task.id);
+  const bulkIds = bulkKind === "done" ? doneIds : bulkKind === "failed" ? failedIds : [];
 
   // 耗时与 ETA 每 30 秒重算一次，不每秒跳（plan §6.5）。
   useEffect(() => {
@@ -85,15 +105,31 @@ export function TaskCenter({
     return () => window.clearInterval(timer);
   }, []);
 
-  const keyword = query.trim().toLowerCase();
-  const visible = tasks.filter((task) => {
-    if (filter !== "all" && task.stage !== filter) return false;
-    if (!keyword) return true;
-    return (
-      task.prompt.toLowerCase().includes(keyword) ||
-      task.id.toLowerCase().includes(keyword) ||
-      task.modelName.toLowerCase().includes(keyword)
-    );
+  const closeMenus = () => {
+    setBoardMenu(null);
+    setCardMenu(null);
+  };
+
+  // 菜单点外部关闭；滚动 / 改窗宽 / Esc 也关。
+  useEffect(() => {
+    if (boardMenu === null && cardMenu === null) return;
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current?.contains(event.target as Node)) return;
+      closeMenus();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeMenus();
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("scroll", closeMenus, true);
+    window.addEventListener("resize", closeMenus);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("scroll", closeMenus, true);
+      window.removeEventListener("resize", closeMenus);
+    };
   });
 
   const eta = estimateRemaining(tasks, concurrency, now);
@@ -110,7 +146,6 @@ export function TaskCenter({
     }
   };
 
-  // 复制提示词：剪贴板写失败要明确报错，不能静默当成功。
   const copyPrompt = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -120,12 +155,19 @@ export function TaskCenter({
     }
   };
 
-  const toggle = (id: string) => {
-    setExpanded((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
+  const confirmBulkDelete = () => {
+    if (bulkIds.length === 0) return;
+    void run(async () => {
+      const result = await deleteTasks(bulkIds);
+      const skipped = result.skipped.length;
+      toast.push(
+        skipped > 0
+          ? `已删除 ${result.deleted.length} 条，跳过 ${skipped} 条（上游还在跑）`
+          : `已删除 ${result.deleted.length} 条`,
+        skipped > 0 ? "error" : "success",
+      );
+      setBulkKind(null);
+      closeMenus();
     });
   };
 
@@ -139,41 +181,166 @@ export function TaskCenter({
     });
   };
 
+  const item = (label: string, onClick: () => void, danger = false) => (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`block w-full px-2 py-1.5 text-left text-[12px] hover:bg-[var(--color-hover)] ${
+        danger ? "text-[var(--color-danger)]" : "text-[var(--color-ink)]"
+      }`}
+    >
+      {label}
+    </button>
+  );
+
+  const renderCard = (task: TaskView) => {
+    const elapsed = elapsedSeconds(task, now, task.stage === "finished");
+    const tone = toneOf(task.status);
+    const facts: ReactNode[] = [];
+
+    if (task.stage === "finished") {
+      facts.push(<span key="end">结束 {clockText(task.stateSinceWall)}</span>);
+    } else if (elapsed != null) {
+      facts.push(
+        <span key="since" className="tabular-nums">
+          已持续 {formatElapsed(elapsed)}
+        </span>,
+      );
+    }
+    if (task.attemptCount > 1) {
+      facts.push(<span key="attempt">第 {task.attemptCount} 次尝试</span>);
+    }
+    if (task.timeoutCount > 0) {
+      facts.push(<span key="timeout">超时 {task.timeoutCount} 次</span>);
+    }
+    for (const file of task.files) {
+      facts.push(
+        <span key={`file-${file.path}`} className={file.present ? "" : "text-[var(--color-danger)]"}>
+          {fileName(file.path)}
+          {file.present ? "" : "（缺失）"}
+        </span>,
+      );
+    }
+    const warn = task.error ? WARN_KINDS.has(task.error.kind) : false;
+
+    return (
+      <article
+        key={task.id}
+        className="flex flex-col gap-1.5 rounded-[12px] border border-[var(--color-line)] bg-[var(--color-surface)] p-3 [content-visibility:auto] [contain-intrinsic-size:auto_220px]"
+      >
+        <div className="flex items-stretch gap-2">
+          <CardRefs images={task.images} />
+          <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_CLASS[tone].dot}`} />
+              <span className="shrink-0 text-[11px] font-medium text-[var(--color-ink)]">
+                {task.statusLabel}
+              </span>
+              <span className="shrink-0 text-[11px] text-[var(--color-faint)]">·</span>
+              <span className="min-w-0 truncate text-[11px] text-[var(--color-faint)]">
+                {task.modelName} · {task.resolution}
+                {task.ratio ? ` ${task.ratio}` : ""}
+              </span>
+              <div className="ml-auto flex shrink-0 items-center gap-0.5">
+                <Button
+                  variant="icon"
+                  size="sm"
+                  className="h-[26px] w-[26px]"
+                  icon={<Copy size={13} />}
+                  onClick={() => void copyPrompt(task.prompt)}
+                >
+                  复制提示词
+                </Button>
+                <Button
+                  variant="icon"
+                  size="sm"
+                  className="h-[26px] w-[26px]"
+                  icon={<EllipsisVertical size={13} />}
+                  onClick={(event) => {
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    setBoardMenu(null);
+                    setCardMenu({ task, rect });
+                  }}
+                >
+                  更多
+                </Button>
+              </div>
+            </div>
+
+            <p className="min-h-[3em] flex-1 overflow-hidden text-[12px] leading-[1.5] whitespace-pre-wrap text-[var(--color-ink)]">
+              {task.prompt}
+            </p>
+
+            {facts.length > 0 ? (
+              <div className="flex flex-wrap gap-x-3 gap-y-1.5 text-[11px] text-[var(--color-faint)]">
+                {facts}
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {task.error ? (
+          <>
+            <div
+              className={`flex items-center gap-2 rounded-[8px] px-2 py-1.5 text-[11px] leading-[1.5] ${
+                warn
+                  ? "bg-[var(--color-warning-soft)] text-[var(--color-warning)]"
+                  : "bg-[var(--color-danger-soft)] text-[var(--color-danger)]"
+              }`}
+            >
+              {task.error.message}
+            </div>
+            {task.error.detail ? (
+              <details className="group text-[11px] leading-[1.5]">
+                <summary className="flex cursor-pointer list-none select-none items-center gap-1 text-[var(--color-faint)] [&::-webkit-details-marker]:hidden">
+                  <ChevronRight size={10} className="transition-transform group-open:rotate-90" />
+                  上游原文
+                </summary>
+                <pre className="mt-0.5 max-h-40 select-text overflow-auto rounded-[6px] bg-[var(--color-subtle)] p-1.5 text-[10.5px] leading-[15px] break-all whitespace-pre-wrap">
+                  {task.error.detail}
+                </pre>
+              </details>
+            ) : null}
+          </>
+        ) : null}
+
+        <ResultThumb
+          files={task.files}
+          onPlay={task.actions.canPlay ? () => setPlaying(task) : undefined}
+        />
+      </article>
+    );
+  };
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-col gap-1.5 border-b border-black/[0.06] px-3 py-2">
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--color-muted)]">
-          <span>已花约 {spentTotal} 点（估算）</span>
-          <span>
-            {eta ? `预计剩余 ${formatElapsed(eta.seconds)}` : "预计时间暂时算不出"}
-          </span>
-        </div>
-        <div className="flex items-center gap-1">
-          {FILTERS.map((item) => (
-            <Button
-              key={item.key}
-              size="sm"
-              variant={filter === item.key ? "secondary" : "ghost"}
-              onClick={() => setFilter(item.key)}
-            >
-              {item.label}
-            </Button>
-          ))}
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索"
-            className="ml-auto w-36 rounded-[8px] border border-black/[0.1] bg-white px-2 py-1 text-[11.5px] placeholder:text-[var(--color-faint)] focus:border-[var(--color-primary)]/60 focus:outline-none"
-          />
+      <div className="flex h-[46px] shrink-0 items-center gap-2 border-b border-[var(--color-line)] px-3">
+        <span className="text-[13px] font-semibold text-[var(--color-ink)]">任务中心</span>
+        <span className="text-[11px] tabular-nums text-[var(--color-faint)]">{total} 条</span>
+        <div className="ml-auto">
+          <Button
+            variant="icon"
+            size="sm"
+            className="h-[26px] w-[26px]"
+            icon={<EllipsisVertical size={14} />}
+            aria-label="任务中心菜单"
+            onClick={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              setCardMenu(null);
+              setBoardMenu(rect);
+            }}
+          >
+            更多
+          </Button>
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-        {visible.length === 0 ? (
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4 pt-2">
+        {tasks.length === 0 ? (
           <EmptyState
-            title={tasks.length === 0 ? "还没有任务" : "没有匹配的任务"}
+            title="还没有任务"
             action={
-              tasks.length === 0 && onLoadExample ? (
+              onLoadExample ? (
                 <Button variant="secondary" onClick={onLoadExample}>
                   看一个示例
                 </Button>
@@ -181,180 +348,178 @@ export function TaskCenter({
             }
           />
         ) : (
-          <div className="flex flex-col gap-1.5">
-            {visible.map((task) => {
-              const elapsed = elapsedSeconds(task, now, task.stage === "finished");
-              const open = expanded.has(task.id);
-              return (
-                <Card key={task.id} className="group px-2.5 py-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <StatusBadge
-                      tone={toneOf(task.status)}
-                      label={task.statusLabel}
-                      variant="plain"
-                    />
-                    <span className="shrink-0 text-[11px] text-[var(--color-faint)]">
-                      {elapsed == null ? "—" : formatElapsed(elapsed)} · {task.spent} 点
-                    </span>
+          <>
+            <div className="flex items-center gap-1.5 pb-2 pl-1.5 pr-1 pt-3 text-[11px] font-semibold text-[var(--color-muted)]">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  running.length > 0 ? "bg-[var(--color-primary)]" : "bg-[var(--color-faint)]"
+                }`}
+              />
+              <span>{running.length > 0 ? "处理中" : "未完成"}</span>
+              <span className="ml-auto font-normal tabular-nums text-[var(--color-faint)]">
+                {running.length} 在跑 · {queued.length} 排队
+              </span>
+            </div>
+            <div className="flex flex-col gap-2">
+              {running.map(renderCard)}
+              {running.length === 0 ? (
+                <div className="py-5 text-center text-[12px] text-[var(--color-faint)]">
+                  无进行中任务
+                </div>
+              ) : null}
+            </div>
+
+            {queued.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setQueuedOpen((value) => !value)}
+                className="mt-2 flex w-full items-center gap-2 rounded-[12px] border border-dashed border-[var(--color-line)] p-3 text-left text-[12px] text-[var(--color-faint)] hover:border-[var(--color-faint)] hover:text-[var(--color-muted)]"
+              >
+                <ChevronRight
+                  size={12}
+                  className={`shrink-0 transition-transform ${queuedOpen ? "rotate-90" : ""}`}
+                />
+                <span className="flex-1">
+                  排队中 <b className="font-medium text-[var(--color-muted)]">{queued.length}</b> 条
+                </span>
+                <span>{queuedOpen ? "收起" : "展开"}</span>
+              </button>
+            ) : null}
+            {queuedOpen ? (
+              <div className="mt-2 flex flex-col gap-2">{queued.map(renderCard)}</div>
+            ) : null}
+
+            <div className="mt-3 flex items-center gap-2 border-t border-[var(--color-line)] pr-1">
+              <button
+                type="button"
+                onClick={() => setDoneOpen((value) => !value)}
+                className="flex flex-1 items-center gap-1.5 pb-2 pl-1.5 pr-1 pt-3 text-left text-[11px] font-semibold text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+              >
+                <ChevronRight
+                  size={12}
+                  className={`shrink-0 transition-transform ${doneOpen ? "rotate-90" : ""}`}
+                />
+                <span>已结束</span>
+                <span className="rounded-full bg-[var(--color-subtle)] px-1.5 text-[11px] font-normal tabular-nums text-[var(--color-faint)]">
+                  {finished.length}
+                </span>
+              </button>
+            </div>
+            {doneOpen ? (
+              <div className="flex flex-col gap-2">
+                {finished.length === 0 ? (
+                  <div className="py-5 text-center text-[12px] text-[var(--color-faint)]">
+                    暂无已结束任务
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => toggle(task.id)}
-                    className="mt-1 block w-full text-left"
-                  >
-                    <p
-                      className={`text-[12px] leading-[17px] text-[var(--color-ink)] ${
-                        open ? "whitespace-pre-wrap" : "line-clamp-2"
-                      }`}
-                    >
-                      {task.prompt}
-                    </p>
-                  </button>
-
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[var(--color-faint)]">
-                    <span className="truncate">
-                      {task.modelName} · {task.resolution} · {task.duration}s
-                    </span>
-                    <span className="flex shrink-0 items-center gap-0.5">
-                      <span className="font-mono">{task.id}</span>
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        className="h-5 w-5"
-                        icon={<Copy size={12} />}
-                        onClick={() => void copyPrompt(task.prompt)}
-                      >
-                        复制提示词
-                      </Button>
-                    </span>
-                  </div>
-
-                  {open ? (
-                    <div className="mt-1.5 flex flex-col gap-0.5 text-[11px] text-[var(--color-muted)]">
-                      <span>
-                        尝试 {task.attemptCount} 次 · 下载 {task.downloadAttempts} 次 · 超时{" "}
-                        {task.timeoutCount} 次
-                      </span>
-                      <span>
-                        {task.images.length} 张图 · 比例 {task.ratio ?? "默认"} · 语音{" "}
-                        {task.voice ? "开" : "关"}
-                      </span>
-                      {task.error ? (
-                        <div className="flex flex-col gap-0.5">
-                          <span className="text-[var(--color-danger)]">{task.error.message}</span>
-                          {/* 人话在卡片上，原文是证据（PRD §14）：默认收起，等宽显示。 */}
-                          {task.error.detail ? (
-                            <details>
-                              <summary className="cursor-pointer select-none">查看上游原文</summary>
-                              <pre className="mt-0.5 max-h-40 select-text overflow-auto rounded-[6px] bg-[var(--color-subtle)] p-1.5 text-[10.5px] leading-[15px] break-all whitespace-pre-wrap">
-                                {task.error.detail}
-                              </pre>
-                            </details>
-                          ) : null}
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  <div className="mt-1.5 flex flex-wrap items-center justify-end gap-0.5 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
-                    {task.actions.canPlay ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        icon={<Play size={13} />}
-                        onClick={() => setPlaying(task)}
-                      >
-                        播放
-                      </Button>
-                    ) : null}
-                    {task.actions.canOpenFolder ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        disabled={busy}
-                        icon={<FolderOpen size={13} />}
-                        onClick={() => void run(async () => void (await revealTask(task.id)))}
-                      >
-                        打开文件夹
-                      </Button>
-                    ) : null}
-                    {task.actions.canLoadIntoEditor ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        icon={<Pencil size={13} />}
-                        onClick={() => onLoadIntoEditor(task.id)}
-                      >
-                        载入编辑区
-                      </Button>
-                    ) : null}
-                    {task.actions.canDownload ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        disabled={busy}
-                        icon={<Download size={13} />}
-                        onClick={() =>
-                          void run(async () => {
-                            await downloadTask(task.id);
-                            toast.push("下载完成", "success");
-                          })
-                        }
-                      >
-                        下载
-                      </Button>
-                    ) : null}
-                    {task.actions.canRetry ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        disabled={busy}
-                        icon={<RotateCcw size={13} />}
-                        onClick={() => setRetryId(task.id)}
-                      >
-                        重试
-                      </Button>
-                    ) : null}
-                    {task.actions.canSaveToLibrary ? (
-                      <Button
-                        variant="icon"
-                        size="sm"
-                        disabled={busy}
-                        icon={<Archive size={13} />}
-                        onClick={() =>
-                          void run(async () => {
-                            const saved = await saveTaskToLibrary(task.id);
-                            toast.push(`已存进素材库：${saved.name}`, "success");
-                          })
-                        }
-                      >
-                        存进素材库
-                      </Button>
-                    ) : null}
-                    {task.actions.canDelete ? (
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        disabled={busy}
-                        icon={<Trash2 size={13} />}
-                        onClick={() =>
-                          void run(async () => {
-                            await deleteTasks([task.id]);
-                            toast.push("已删除", "success");
-                          })
-                        }
-                      >
-                        删除
-                      </Button>
-                    ) : null}
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
+                ) : (
+                  finished.map(renderCard)
+                )}
+              </div>
+            ) : null}
+          </>
         )}
       </div>
+
+      {boardMenu ? (
+        <div
+          ref={menuRef}
+          className="rounded-[8px] border border-[var(--color-line)] bg-[var(--color-surface)] py-1.5 shadow-[var(--shadow-dialog)]"
+          style={menuStyle(boardMenu, 190)}
+        >
+          <div className="px-2 py-1 text-[11px] tabular-nums text-[var(--color-faint)]">
+            已花约 {spentTotal} 点
+          </div>
+          <div className="px-2 pb-1 text-[11px] tabular-nums text-[var(--color-faint)]">
+            预计剩余 {eta ? formatElapsed(eta.seconds) : "—"}
+          </div>
+          <div className="my-1 border-t border-[var(--color-line)]" />
+          <button
+            type="button"
+            disabled={doneIds.length === 0}
+            onClick={() => {
+              setBulkKind("done");
+              closeMenus();
+            }}
+            className="block w-full px-2 py-1.5 text-left text-[12px] text-[var(--color-danger)] hover:bg-[var(--color-hover)] disabled:opacity-45"
+          >
+            删除已完成
+          </button>
+          <button
+            type="button"
+            disabled={failedIds.length === 0}
+            onClick={() => {
+              setBulkKind("failed");
+              closeMenus();
+            }}
+            className="block w-full px-2 py-1.5 text-left text-[12px] text-[var(--color-danger)] hover:bg-[var(--color-hover)] disabled:opacity-45"
+          >
+            删除失败
+          </button>
+        </div>
+      ) : null}
+
+      {cardMenu ? (
+        <div
+          ref={menuRef}
+          className="rounded-[8px] border border-[var(--color-line)] bg-[var(--color-surface)] py-1.5 shadow-[var(--shadow-dialog)]"
+          style={menuStyle(cardMenu.rect, 168)}
+        >
+          {cardMenu.task.actions.canOpenFolder
+            ? item("打开所在位置", () => {
+                closeMenus();
+                void run(async () => void (await revealTask(cardMenu.task.id)));
+              })
+            : null}
+          {item("复制提示词", () => {
+            closeMenus();
+            void copyPrompt(cardMenu.task.prompt);
+          })}
+          <div className="my-1 border-t border-[var(--color-line)]" />
+          {cardMenu.task.actions.canLoadIntoEditor
+            ? item("载入编辑区", () => {
+                closeMenus();
+                onLoadIntoEditor(cardMenu.task.id);
+              })
+            : null}
+          {cardMenu.task.actions.canSaveToLibrary
+            ? item("存进素材库", () => {
+                closeMenus();
+                void run(async () => {
+                  const saved = await saveTaskToLibrary(cardMenu.task.id);
+                  toast.push(`已存进素材库：${saved.name}`, "success");
+                });
+              })
+            : null}
+          {cardMenu.task.actions.canDownload
+            ? item("下载", () => {
+                closeMenus();
+                void run(async () => {
+                  await downloadTask(cardMenu.task.id);
+                  toast.push("下载完成", "success");
+                });
+              })
+            : null}
+          {cardMenu.task.actions.canRetry
+            ? item("重试", () => {
+                closeMenus();
+                setRetryId(cardMenu.task.id);
+              })
+            : null}
+          {cardMenu.task.actions.canDelete
+            ? item(
+                "删除",
+                () => {
+                  closeMenus();
+                  void run(async () => {
+                    await deleteTasks([cardMenu.task.id]);
+                    toast.push("已删除", "success");
+                  });
+                },
+                true,
+              )
+            : null}
+        </div>
+      ) : null}
 
       <Player
         open={playing !== null}
@@ -379,6 +544,22 @@ export function TaskCenter({
             disabled={busy}
             onCancel={() => setRetryId(null)}
             onConfirm={confirmRetry}
+          />
+        }
+      />
+
+      <Modal
+        open={bulkKind !== null}
+        title={bulkKind === "done" ? "删除已完成任务" : "删除失败任务"}
+        description={`将删除 ${bulkIds.length} 条记录（产物文件保留）；上游还在跑的会跳过。`}
+        dismissible={!busy}
+        onClose={() => setBulkKind(null)}
+        footer={
+          <ConfirmFooter
+            confirmLabel="删除"
+            disabled={busy}
+            onCancel={() => setBulkKind(null)}
+            onConfirm={confirmBulkDelete}
           />
         }
       />

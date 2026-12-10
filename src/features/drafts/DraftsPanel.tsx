@@ -19,6 +19,7 @@ import {
   type Problem,
   type TaskView,
 } from "../../api";
+import { CardRefs } from "../../components/media/CardMedia";
 import { Button } from "../../components/ui/Button";
 import { Card } from "../../components/ui/Card";
 import { EmptyState } from "../../components/ui/EmptyState";
@@ -289,6 +290,7 @@ export function DraftsPanel({
                       aria-label="选择这条待发"
                       className="mt-1 shrink-0"
                     />
+                    <CardRefs images={draft.images} compact />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
                         <StatusBadge

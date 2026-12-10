@@ -37,7 +37,7 @@ export function ShellBanners({
       {/* 离线灰条：只读 `UiState.online`；目录 problems 不参与（plan 07 §0.7）。 */}
       {state && !state.online ? (
         <div className="flex shrink-0 items-center gap-2 bg-black/[0.04] px-3 py-1 text-[11.5px] text-[var(--color-muted)]">
-          <span className="h-1.5 w-1.5 rounded-full bg-[#8e8e93]" />
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-faint)]" />
           离线 · 历史记录和待发正常可用，发布需要联网
         </div>
       ) : null}
@@ -50,7 +50,7 @@ export function ShellBanners({
       ) : null}
 
       {state?.paused ? (
-        <div className="flex shrink-0 items-center gap-2 bg-[#ff9f0a]/10 px-3 py-1 text-[11.5px] text-[#a35a00]">
+        <div className="flex shrink-0 items-center gap-2 bg-[var(--color-warning-soft)] px-3 py-1 text-[11.5px] text-[var(--color-warning)]">
           <span>队列已暂停：{pauseText(state.paused)}</span>
           <span className="flex-1" />
           <Button
@@ -64,7 +64,7 @@ export function ShellBanners({
       ) : null}
 
       {state?.abnormalExit && !abnormalDismissed ? (
-        <div className="flex shrink-0 items-center gap-2 bg-[var(--color-danger)]/[0.08] px-3 py-1 text-[11.5px] text-[var(--color-danger)]">
+        <div className="flex shrink-0 items-center gap-2 bg-[var(--color-danger-soft)] px-3 py-1 text-[11.5px] text-[var(--color-danger)]">
           <span>
             上次运行异常结束：{state.abnormalExit.rolledBack} 条停在「提交中」，已回退为「排队中」
             {state.abnormalExit.mayDoubleCharge > 0

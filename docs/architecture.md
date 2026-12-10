@@ -131,7 +131,7 @@ domain ◀── app ──▶ adapters
 - 动作只有一个计算点：`app::view::actions`。违反时：`app` / `commands` 里出现 `can_*` 组合判断（允许 `view::actions(...)?.can_x` 单字段读），或 `domain::status::actions` 在 `view.rs` 之外被调用。
 - API Key 真源是 `data/.env`：`Http` 只存根、每次请求现读；唯一写入口是 `adapters::http::write_api_key`（原子写、保留其它行、Unix 0600）；任何投影、日志、事件只出 `hasApiKey`。违反时：`Http` 里出现 key 字段、出现第二处写 `.env`、或投影/日志里出现 `LINKFOX_API_KEY`。
 - 异常退出只有一份：`.running` 由生产入口 `boot_with_events` 先读后写，正常退出（`ExitRequested`）删；`abnormalExit` 由 `finish` 在 `recover` **之前**数 `Submitting` 得到，只由 `Service` 持有并投影。违反时：`boot_at` 写标记、或除 `Service` 之外第二次产出这两个数。
-- 播放只有一条路：`<video>` / `<img>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；`setup` 里 `allow_directory` 的目录清单只由 `root::asset_roots(root, output_dir)` 一处给出（输出根、`data/library`、`data/cache/thumbs`、`data/paste`、`data/presets`）。违反时：组件里出现 `convertFileSrc`，或出现第二种本地文件加载方式；`lib.rs` 里出现第二个手写目录清单。
+- 播放只有一条路：`<video>` / `<img>` 只吃 `asset://`，URL 由 `src/api/files.ts` 的 `assetUrl` 生成；可读范围由 `tauri.conf.json` 的 `assetProtocol.scope` 一处给出（`["**"]`，素材可能在任意盘符）。违反时：组件里出现 `convertFileSrc`，或出现第二种本地文件加载方式；`lib.rs` / `root.rs` 里重新出现运行时 `allow_directory` 或目录清单。
 - 任务中心只读派生：`tasks` 减去 `drafts` 的 id，分组只读后端 `TaskView.stage`（Rust `StatusRow.stage` 一列），颜色只走 `toneOf`。违反时：`src/features` 里出现 `status ===` 或状态归类 `switch`，或前端自己维护第二份任务列表。
 - 素材库不建索引：`data/library/` 只在 `app/library.rs` 被枚举，目录里只有素材文件（`add` / `save_task` 复制进来的、用户丢进来的），没有任何程序生成的清单。违反时：`app/library.rs` 出现 `write_atomic` / `fs::write`；库目录出现 `.json` 清单。
 - 库条目能不能用只读 `usable`：`kind` 只决定占位图，`usable = kind == image` 由 Rust 给；前端不写 `kind === "image"` 判断可用性。违反时：`src/` 里出现 `kind ===` 的可用性判断（占位图 `switch` 不算）。

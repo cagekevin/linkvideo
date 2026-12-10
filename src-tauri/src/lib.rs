@@ -10,7 +10,7 @@ use adapters::log::Level;
 use app::events::{Event, EventSink};
 use app::notify::NotifySink;
 use serde_json::json;
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 use tauri_plugin_notification::NotificationExt;
 
 /// 事件 → Tauri 通道（plan §0.6 / §5.2）。
@@ -154,10 +154,8 @@ pub fn run() {
     let runner = Arc::clone(&boot.runner);
     let shutdown = Arc::clone(&boot.runner);
     let service = Arc::clone(&boot.service);
-    let scope_service = Arc::clone(&boot.service);
     let marker_root = boot.root.clone();
     let marker_log = boot.state.log.clone();
-    let scope_root = boot.root.clone();
     let notifier = Arc::new(TauriNotifier::default());
     let sink_for_setup = Arc::clone(&sink);
 
@@ -210,34 +208,8 @@ pub fn run() {
             // 事件与通知都等窗口就绪后再装 handle：`boot` 阶段还没有 `AppHandle`。
             let _ = sink_for_setup.handle.set(app.handle().clone());
 
-            // 本地图片 / 视频的读取 scope 按真实目录授权（plan §0.8、§5.3）：
-            // 静态配置表达不了便携根与自定义输出目录。
-            // 目录清单只在 `root::asset_roots` 一处（plan 09 §0.4）：漏一个就是整片破图。
-            let scope_dirs = adapters::root::asset_roots(&scope_root, &scope_service.output_dir());
-
-            for dir in scope_dirs {
-                match std::fs::create_dir_all(&dir)
-                    .and_then(|()| std::fs::canonicalize(&dir))
-                {
-                    Ok(resolved) => {
-                        if let Err(error) = app.asset_protocol_scope().allow_directory(resolved, true)
-                        {
-                            log.line(
-                                Level::Warn,
-                                "",
-                                "cleanup",
-                                &[("detail", &format!("scope 授权失败 {}: {error}", dir.display()))],
-                            );
-                        }
-                    }
-                    Err(error) => log.line(
-                        Level::Warn,
-                        "",
-                        "cleanup",
-                        &[("detail", &format!("scope 目录不可用 {}: {error}", dir.display()))],
-                    ),
-                }
-            }
+            // 本地图片 / 视频的可读范围由 `tauri.conf.json` 的 `assetProtocol.scope` 一处给出
+            // （`["**"]`，素材可能在任意盘符）；不再有运行时的第二份目录授权。
             // 通知只在队列从「忙」转到「闲」时发；这里把系统通道交给 Runner。
             if notifier.handle.set(app.handle().clone()).is_ok() {
                 runner.set_notify_sink(notifier.clone());

@@ -29,7 +29,7 @@ export function EmptyState({
       {icon ? (
         <div
           className={`mb-3 flex h-10 w-10 items-center justify-center rounded-[12px] ${
-            tone === "error" ? "bg-[#ff3b30]/10 text-[var(--color-danger)]" : "bg-black/[0.04] text-[var(--color-faint)]"
+            tone === "error" ? "bg-[var(--color-danger-soft)] text-[var(--color-danger)]" : "bg-black/[0.04] text-[var(--color-faint)]"
           }`}
         >
           {icon}

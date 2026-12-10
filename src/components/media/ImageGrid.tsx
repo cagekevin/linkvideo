@@ -1,7 +1,9 @@
 import { useRef, useState } from "react";
-import { X } from "lucide-react";
+import { Maximize2, X } from "lucide-react";
 import { assetUrl, type Spec } from "../../api";
+import { imageSrc } from "../../lib/media";
 import { ImageAddButton } from "./ImageAddButton";
+import { useViewer } from "./Viewer";
 
 /**
  * 素材槽：缩略图 + 删除 + 编号 + 拖拽排序 + 公共「加图」块。
@@ -48,6 +50,7 @@ export function ImageGrid({
   onPick,
   disabled = false,
 }: ImageGridProps) {
+  const viewer = useViewer();
   const [dragging, setDragging] = useState<number | null>(null);
   const dragIndex = useRef<number | null>(null);
   const draggable = Boolean(onReorder) && !disabled;
@@ -56,6 +59,7 @@ export function ImageGrid({
     <div className="flex flex-wrap items-start gap-2">
       {images.map((spec, index) => {
         const path = localPath(spec);
+        const src = imageSrc(spec);
         return (
           <div
             key={`${index}-${path ?? "url"}`}
@@ -104,6 +108,27 @@ export function ImageGrid({
             <span className="pointer-events-none absolute bottom-1 left-1 rounded-[4px] bg-black/55 px-1 text-[10px] leading-[14px] text-white">
               {index + 1}
             </span>
+            {src ? (
+              <span
+                role="button"
+                tabIndex={0}
+                title={`看第 ${index + 1} 张大图`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  viewer.open({ src, title: `垫图 ${index + 1}` });
+                }}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" && event.key !== " ") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  viewer.open({ src, title: `垫图 ${index + 1}` });
+                }}
+                className="absolute bottom-1 right-1 z-10 flex h-5 w-5 cursor-pointer items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity group-hover:opacity-100"
+              >
+                <Maximize2 size={11} />
+              </span>
+            ) : null}
             <button
               type="button"
               disabled={disabled}

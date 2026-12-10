@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Bookmark, Check, ChevronDown, ChevronUp, Ellipsis, Images, Plus } from "lucide-react";
+import {
+  Bookmark,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  EllipsisVertical,
+  Images,
+  Plus,
+} from "lucide-react";
 import {
   applyDraftParams,
   createTasks,
@@ -230,11 +238,17 @@ export function Composer({
     });
   };
 
-  // 入队的唯一判据是 Rust 的 `collect` + `admit`（problems）；价算不出来只挡发布，不挡入队（PRD §7）。
-  const blocked = shownProblems.filter((problem) => problem.field !== "price");
+  // 算不出价也是入队错误（PRD §6/§7）：后端会把 price 问题一并返回，前端不过滤。
+  const blocked = shownProblems;
   const canSubmit = isBatch
     ? !busy && Boolean(model) && Boolean(resolution) && duration > 0
-    : !busy && wish !== null && prompt.trim() !== "" && images.length > 0 && blocked.length === 0;
+    : !busy &&
+      wish !== null &&
+      prompt.trim() !== "" &&
+      images.length > 0 &&
+      blocked.length === 0 &&
+      points !== null &&
+      !pending;
 
   const submit = async () => {
     if (!canSubmit) return;
@@ -335,7 +349,7 @@ export function Composer({
                 size="sm"
                 onClick={onSavePreset}
                 title="存为预设"
-                icon={<Ellipsis size={15} />}
+                icon={<EllipsisVertical size={15} />}
               >
                 存为预设
               </Button>
@@ -390,16 +404,16 @@ export function Composer({
               <div className="flex flex-col border-l border-[var(--color-line)]">
                 <button
                   type="button"
-                  onClick={() => stepDuration(-1)}
-                  disabled={duration <= durationMin}
+                  onClick={() => stepDuration(1)}
+                  disabled={duration >= durationMax}
                   className="flex h-3.5 w-6 items-center justify-center text-[var(--color-muted)] hover:bg-black/[0.04] disabled:opacity-30"
                 >
                   <ChevronUp size={11} />
                 </button>
                 <button
                   type="button"
-                  onClick={() => stepDuration(1)}
-                  disabled={duration >= durationMax}
+                  onClick={() => stepDuration(-1)}
+                  disabled={duration <= durationMin}
                   className="flex h-3.5 w-6 items-center justify-center border-t border-[var(--color-line)] text-[var(--color-muted)] hover:bg-black/[0.04] disabled:opacity-30"
                 >
                   <ChevronDown size={11} />

@@ -41,10 +41,11 @@ export function pauseText(reason: PauseReason): string {
 
 /** tone → 圆点 / 文字颜色。只有 `StatusBadge` 与 `toneOf` 的消费者用它。 */
 export const TONE_CLASS: Record<StatusTone, { dot: string; text: string }> = {
-  neutral: { dot: "bg-[#8e8e93]", text: "text-[#6e6e73]" },
-  info: { dot: "bg-[#007aff]", text: "text-[#007aff]" },
-  running: { dot: "bg-[#34c759]", text: "text-[#1d8f3d]" },
-  warn: { dot: "bg-[#ff9f0a]", text: "text-[#a35a00]" },
-  danger: { dot: "bg-[#ff3b30]", text: "text-[#c4271d]" },
-  success: { dot: "bg-[#34c759]", text: "text-[#1d8f3d]" },
+  neutral: { dot: "bg-[var(--color-faint)]", text: "text-[var(--color-muted)]" },
+  info: { dot: "bg-[var(--color-primary)]", text: "text-[var(--color-primary)]" },
+  // 运行 = lovart 的 --run 蓝；成功才是 --ok 绿。
+  running: { dot: "bg-[var(--color-primary)]", text: "text-[var(--color-primary)]" },
+  warn: { dot: "bg-[var(--color-warning)]", text: "text-[var(--color-warning)]" },
+  danger: { dot: "bg-[var(--color-danger)]", text: "text-[var(--color-danger)]" },
+  success: { dot: "bg-[var(--color-success)]", text: "text-[var(--color-success)]" },
 };

@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { FileQuestion, ImageOff, Video } from "lucide-react";
+import { FileQuestion, ImageOff, Maximize2, Video } from "lucide-react";
 import { assetUrl, type LibraryKind } from "../../api";
+import { useViewer } from "./Viewer";
 
 /**
- * 库条目 / 预设素材的缩略图：有图就显示，解不出来给占位。
+ * 库条目 / 预设素材的缩略图：有图就显示，解不出来给占位；右下角可点看大图。
  *
  * 为什么单独一个组件：破图占位要在三处一致（库网格、预设卡、预设编辑态），
  * 各写一遍就会出现三种「裂图」。
@@ -17,6 +18,7 @@ export type ThumbProps = {
 };
 
 export function Thumb({ absPath, kind, className = "" }: ThumbProps) {
+  const viewer = useViewer();
   const [broken, setBroken] = useState(false);
   const url = absPath ? assetUrl(absPath) : null;
   const box = `flex items-center justify-center overflow-hidden bg-[var(--color-subtle)] ${className}`;
@@ -29,8 +31,14 @@ export function Thumb({ absPath, kind, className = "" }: ThumbProps) {
     );
   }
 
+  const zoom = (event: { preventDefault: () => void; stopPropagation: () => void }) => {
+    event.preventDefault();
+    event.stopPropagation();
+    viewer.open({ src: url, title: "图片" });
+  };
+
   return (
-    <div className={box}>
+    <div className={`group/thumb relative ${box}`}>
       <img
         src={url}
         alt=""
@@ -38,6 +46,18 @@ export function Thumb({ absPath, kind, className = "" }: ThumbProps) {
         className="h-full w-full object-cover"
         onError={() => setBroken(true)}
       />
+      <span
+        role="button"
+        tabIndex={0}
+        title="看大图"
+        onClick={zoom}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") zoom(event);
+        }}
+        className="absolute bottom-1 right-1 flex h-6 w-6 cursor-pointer items-center justify-center rounded-[6px] bg-black/55 text-white opacity-0 transition-opacity group-hover/thumb:opacity-100"
+      >
+        <Maximize2 size={12} />
+      </span>
     </div>
   );
 }

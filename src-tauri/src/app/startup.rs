@@ -360,16 +360,17 @@ fn finish(
 
     // 必须在 `recover` 之前数：`recover` 会把它们改掉（plan §0.12）。
     // 磁盘上「`submitting` + `task_id`」不合法（装载已跳过），所以两个数相等。
-    let abnormal_exit = was_running.then(|| {
-        let submitting = report
-            .records
-            .iter()
-            .filter(|record| record.status == crate::domain::status::TaskStatus::Submitting)
-            .count() as u32;
-        AbnormalExit {
+    // 0 条没有可报告的重复扣点风险，不产出横幅（PRD §程序被强制关掉会怎样）。
+    let submitting = report
+        .records
+        .iter()
+        .filter(|record| record.status == crate::domain::status::TaskStatus::Submitting)
+        .count() as u32;
+    let abnormal_exit = was_running.then_some(()).and_then(|()| {
+        (submitting > 0).then_some(AbnormalExit {
             rolled_back: submitting,
             may_double_charge: submitting,
-        }
+        })
     });
 
     let config =
@@ -668,6 +669,20 @@ mod tests {
             boot.state.load_one(&id).unwrap().status,
             TaskStatus::Pending,
             "recover 已把它拉回排队中"
+        );
+    }
+
+    #[test]
+    fn abnormal_exit_with_zero_submitting_reports_nothing() {
+        let dir = TempDir::new("startup-abnormal-zero");
+        // 上次留下标记，但没有任务停在「提交中」：没有可报告的重复扣点风险。
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/.running"), b"running\n").unwrap();
+        let boot = boot_at(dir.path()).unwrap();
+
+        assert!(
+            boot.service.ui_state().unwrap()["abnormalExit"].is_null(),
+            "0 条停在提交中时不显示异常退出横幅"
         );
     }
 

@@ -24,7 +24,7 @@ const ToastContext = createContext<ToastApi | null>(null);
 
 const TONE = {
   info: { icon: Info, color: "text-[var(--color-muted)]" },
-  success: { icon: CheckCircle2, color: "text-[#1d8f3d]" },
+  success: { icon: CheckCircle2, color: "text-[var(--color-success)]" },
   error: { icon: TriangleAlert, color: "text-[var(--color-danger)]" },
 } as const;
 
@@ -79,7 +79,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           return (
             <div
               key={item.id}
-              className="pointer-events-auto flex max-w-[70ch] items-start gap-2 rounded-[10px] bg-[#1d1d1f]/92 px-3 py-2 text-[12px] text-white shadow-[0_8px_24px_rgba(0,0,0,0.25)] backdrop-blur"
+              className="pointer-events-auto flex max-w-[70ch] items-start gap-2 rounded-[10px] bg-[var(--color-ink)] px-3 py-2 text-[12px] text-white shadow-[var(--shadow-dialog)] backdrop-blur"
             >
               <Icon size={14} className={`mt-0.5 shrink-0 ${color}`} />
               <span className="leading-[17px]">{item.message}</span>
