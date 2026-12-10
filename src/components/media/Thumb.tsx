@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { FileQuestion, ImageOff, Maximize2, Video } from "lucide-react";
-import { assetUrl, type LibraryKind } from "../../api";
+import { assetUrl, type LibraryKind, type Spec } from "../../api";
+import { justPulled, startSpecPull } from "../../lib/refPull";
 import { useViewer } from "./Viewer";
 
 /**
@@ -32,10 +33,16 @@ export function Thumb({ absPath, kind, className = "" }: ThumbProps) {
   }
 
   const zoom = (event: { preventDefault: () => void; stopPropagation: () => void }) => {
+    if (justPulled()) return;
     event.preventDefault();
     event.stopPropagation();
     viewer.open({ src: url, kind: "image", absPath });
   };
+
+  const spec: Spec | null =
+    kind === "image" && absPath
+      ? { source: { type: "local", path: absPath }, kind: "image", sizeAtAdmit: null }
+      : null;
 
   return (
     <div className={`group/thumb relative ${box}`}>
@@ -45,6 +52,9 @@ export function Thumb({ absPath, kind, className = "" }: ThumbProps) {
         draggable={false}
         className="h-full w-full object-cover"
         onError={() => setBroken(true)}
+        onPointerDown={(event) => {
+          if (spec) startSpecPull(event, spec);
+        }}
       />
       <span
         role="button"

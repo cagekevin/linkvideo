@@ -114,13 +114,13 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
       {children}
       {item ? (
         <div
-          className="fixed inset-0 z-[70] bg-black/85"
+          className="fixed inset-0 z-[70] flex flex-col bg-black/85"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) close();
           }}
         >
           <div
-            className={`flex h-full w-full items-center justify-center p-[22px] ${
+            className={`flex min-h-0 w-full flex-1 items-center justify-center p-[22px] ${
               isImage && actual ? "items-start justify-start overflow-auto" : "overflow-hidden"
             }`}
             onMouseDown={(event) => {
@@ -155,7 +155,11 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
           </div>
 
           {dims ? (
-            <span className="absolute bottom-4 right-4 rounded-[6px] bg-black/70 px-2 py-0.5 text-[11px] tabular-nums text-white">
+            <span
+              className={`absolute rounded-[6px] bg-black/70 px-2 py-0.5 text-[11px] tabular-nums text-white ${
+                isImage ? "bottom-4 right-4" : "left-4 top-4"
+              }`}
+            >
               {dims}
             </span>
           ) : null}
@@ -169,7 +173,13 @@ export function ViewerProvider({ children }: { children: ReactNode }) {
             ×
           </button>
 
-          <div className="absolute bottom-[22px] left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-black/55 px-2 py-1.5 backdrop-blur-[6px]">
+          <div
+            className={`flex items-center gap-1.5 rounded-full bg-black/55 px-2 py-1.5 backdrop-blur-[6px] ${
+              isImage
+                ? "absolute bottom-[22px] left-1/2 -translate-x-1/2"
+                : "relative mx-auto mb-[22px] shrink-0"
+            }`}
+          >
             {isImage ? (
               <>
                 <button

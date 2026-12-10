@@ -24,6 +24,7 @@ import { CONTROL_CLASS } from "../../components/ui/Field";
 import { useToast } from "../../components/ui/Toast";
 import { ImageGrid } from "../../components/media/ImageGrid";
 import { insertReference, removeImage, reorderImages } from "../../lib/prompt";
+import { registerRefZone } from "../../lib/refPull";
 import { useImageIntake } from "../../hooks/useImageIntake";
 import { initialParams, useParams } from "./useParams";
 import { useQuote } from "./useQuote";
@@ -187,6 +188,9 @@ export function Composer({
     if (specs.length > 0) setImages((previous) => [...previous, ...specs]);
     setIntakeProblems(found);
   }, []);
+
+  // 从任意缩略图拖进编辑区就加垫图；落点是整块编辑区（照 lovart）。
+  useEffect(() => registerRefZone(composerRef.current, (specs) => addSpecs(specs, [])), [addSpecs]);
 
   // 文件框 / 粘贴 / 拖入三条入口共用这一个汇合点；扩展名交给 Rust `admit` 判。
   const { onPick, onPasteInText } = useImageIntake(addSpecs, {

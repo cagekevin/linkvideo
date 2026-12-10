@@ -6,7 +6,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { HelpCircle, KeyRound, ListChecks, RefreshCw, Settings } from "lucide-react";
-import type { DraftParams, Spec, UiState } from "../../api";
+import type { DraftParams, Spec } from "../../api";
 import { Button } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { startStore, refresh, useUiSnapshot } from "../../state/store";
@@ -40,21 +40,6 @@ function clampWidth(width: number): number {
 function clampEditor(height: number, total: number): number {
   const max = Math.max(MIN_EDITOR, total - 180);
   return Math.min(max, Math.max(MIN_EDITOR, height));
-}
-
-function Counts({ state }: { state: UiState }) {
-  const { counts } = state;
-  return (
-    <span className="flex items-center gap-2 text-[11.5px] text-[var(--color-muted)]">
-      <span>{counts.total} 条</span>
-      <span className="text-[var(--color-faint)]">·</span>
-      <span>{counts.running} 在跑</span>
-      <span className="text-[var(--color-faint)]">·</span>
-      <span>{counts.queued} 排队</span>
-      <span className="text-[var(--color-faint)]">·</span>
-      <span>{counts.finished} 已结束</span>
-    </span>
-  );
 }
 
 export function AppShell() {
@@ -202,9 +187,7 @@ export function AppShell() {
         <span data-tauri-drag-region className="text-[13px] font-semibold tracking-tight">
           link-video
         </span>
-        <span data-tauri-drag-region className="flex-1">
-          {state ? <Counts state={state} /> : null}
-        </span>
+        <span data-tauri-drag-region className="flex-1" />
         <Button
           variant="icon"
           size="sm"

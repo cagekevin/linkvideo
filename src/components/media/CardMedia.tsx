@@ -3,6 +3,7 @@ import { Film } from "lucide-react";
 import { assetUrl } from "../../api/files";
 import type { FileView, Spec } from "../../api";
 import { imageSrc } from "../../lib/media";
+import { justPulled, startSpecPull } from "../../lib/refPull";
 import { useViewer } from "./Viewer";
 
 /**
@@ -40,9 +41,10 @@ export function CardRefs({
           <button
             key={`${index}-${spec.source.type}`}
             type="button"
-            title={src ? `${label}（点击看大图）` : label}
+            title={src ? `${label}（点击看大图，拖到编辑区可复用）` : label}
+            onPointerDown={(event) => startSpecPull(event, spec)}
             onClick={() => {
-              if (!src) return;
+              if (justPulled() || !src) return;
               viewer.open({
                 src,
                 kind: "image",
