@@ -2,6 +2,8 @@
 
 > 数据源：`GET /image/video/model/config/list?bizType=30`（只用这个值，原因见 `PRINCIPLES.md` §一）
 > 要查任意时长的准确价格，跑 `--dry-run`。
+>
+> 另有一条 `POST /image/v3/make/aiVideoGen` 入口，支持 Seedance / MiniMax H3 / 万相3.0 等模型的**按秒连续时长**，但**不含 Omni Flash**；见 `ai-video-gen-v3.md`。
 
 ## 能力
 
